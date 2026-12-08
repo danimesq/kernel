@@ -52,7 +52,7 @@ mod arch;
 // fall back to another architecture's context implementation.
 #[cfg(target_arch = "arm")]
 compile_error!(
-    "ARMv7 context support is not implemented: add and validate src/context/arch/armv7.rs      before enabling the kernel on AArch32"
+    "ARMv7 context support is not implemented: add and validate src/context/arch/armv7.rs before enabling AArch32"
 );
 
 /// Context struct

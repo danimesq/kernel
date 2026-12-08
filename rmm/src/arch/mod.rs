@@ -23,7 +23,7 @@ mod x86_shared;
 // representation before exposing an ARMv7 Arch implementation.
 #[cfg(target_arch = "arm")]
 compile_error!(
-    "ARMv7 RMM support is not implemented: generic page-table entries and level geometry      must be extended for AArch32 before the kernel can use RMM"
+    "ARMv7 RMM support is not implemented: generic page-table entries and per-level geometry must be extended for AArch32"
 );
 
 pub trait Arch: Clone + Copy {
