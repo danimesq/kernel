@@ -6,3 +6,6 @@
 
 pub mod consts;
 pub mod start;
+
+/// RMM backend: ARMv7-A long-descriptor translation tables (LPAE).
+pub use ::rmm::armv7::Armv7LpaeArch as CurrentRmmArch;
