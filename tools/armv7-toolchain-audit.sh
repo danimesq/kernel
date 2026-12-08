@@ -79,7 +79,6 @@ with open(path, encoding="utf-8") as spec_file:
 expected = {
     "arch": "arm",
     "target-pointer-width": 32,
-    "target-endian": "little",
     "os": "none",
 }
 for key, value in expected.items():
@@ -90,8 +89,17 @@ for key, value in expected.items():
             f"expected {value!r}, got {actual!r}"
         )
 
+# rustc's target-spec JSON may omit target-endian as a separate field.
+# The cfg check above is authoritative; the LLVM data layout must also
+# begin with "e-" to encode little-endian layout.
+data_layout = spec.get("data-layout")
+if not isinstance(data_layout, str) or not data_layout.startswith("e-"):
+    raise SystemExit(
+        f"[armv7-audit] ERROR: expected little-endian data layout, got {data_layout!r}"
+    )
+
 print("[armv7-audit] Target specification fields:")
-for key in ("llvm-target", "arch", "target-pointer-width", "target-endian", "os", "env"):
+for key in ("llvm-target", "arch", "target-pointer-width", "data-layout", "os", "env"):
     if key in spec:
         print(f"  {key}: {spec[key]}")
 PY
