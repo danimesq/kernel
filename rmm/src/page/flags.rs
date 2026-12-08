@@ -49,7 +49,8 @@ impl<A: Arch> PageFlags<A> {
 
     #[must_use]
     #[inline(always)]
-    pub fn custom_flag(mut self, flag: u64, value: bool) -> Self {
+    pub fn custom_flag(mut self, flag: impl Into<u64>, value: bool) -> Self {
+        let flag = flag.into();
         if value {
             self.data |= flag;
         } else {
@@ -77,7 +78,8 @@ impl<A: Arch> PageFlags<A> {
     }
 
     #[inline(always)]
-    pub fn has_flag(&self, flag: u64) -> bool {
+    pub fn has_flag(&self, flag: impl Into<u64>) -> bool {
+        let flag = flag.into();
         self.data & flag == flag
     }
 
