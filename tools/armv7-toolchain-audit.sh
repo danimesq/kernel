@@ -41,7 +41,9 @@ rustc "+${TOOLCHAIN}" --version --verbose
 
 # Verify that this exact compiler knows the selected built-in target.
 TARGET_LIST="$(rustc "+${TOOLCHAIN}" --print target-list)"
-grep -Fxq "${TARGET}" <<< "${TARGET_LIST}"     || fail "${TARGET} is not present in ${TOOLCHAIN}'s target list"
+if ! grep -Fxq "${TARGET}" <<< "${TARGET_LIST}"; then
+    fail "${TARGET} is not present in ${TOOLCHAIN}'s target list"
+fi
 log "Target listed: ${TARGET}"
 
 # Check the cfg values that the kernel will use for architecture selection.
@@ -50,9 +52,11 @@ for EXPECTED in \
     'target_arch="arm"' \
     'target_pointer_width="32"' \
     'target_endian="little"' \
-    'target_os="none"
+    'target_os="none"'
 do
-    grep -Fxq "${EXPECTED}" <<< "${TARGET_CFG}"         || fail "missing expected target cfg: ${EXPECTED}"
+    if ! grep -Fxq "${EXPECTED}" <<< "${TARGET_CFG}"; then
+        fail "missing expected target cfg: ${EXPECTED}"
+    fi
 done
 
 log "Target cfg:"
