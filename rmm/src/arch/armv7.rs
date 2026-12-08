@@ -43,6 +43,8 @@ impl Arch for Armv7LpaeArch {
     const ENTRY_FLAG_EXEC_U64: u64 = 0;
     const ENTRY_FLAG_DEFAULT_PAGE_U64: u64 =
         Self::ENTRY_FLAG_DEFAULT_PAGE as u64 | Self::ENTRY_FLAG_NO_EXEC_U64;
+    const ENTRY_FLAG_DEFAULT_TABLE_U64: u64 =
+        Self::ENTRY_FLAG_DEFAULT_TABLE as u64 | Self::ENTRY_FLAG_TABLE_NO_EXEC_U64;
     const ENTRY_FLAG_TABLE_NO_EXEC_U64: u64 = (1u64 << 60) | (1u64 << 59); // XNTable | PXNTable
     const ENTRY_FLAG_TABLE_NO_GLOBAL_U64: u64 = 0;
 
