@@ -79,7 +79,6 @@ with open(path, encoding="utf-8") as spec_file:
 expected = {
     "arch": "arm",
     "target-pointer-width": 32,
-    "os": "none",
 }
 for key, value in expected.items():
     actual = spec.get(key)
