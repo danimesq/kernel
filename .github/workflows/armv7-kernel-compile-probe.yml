@@ -8,6 +8,7 @@ on:
       - "rmm/src/arch/**"
       - "src/arch/**"
       - "src/context/**"
+      - "syscall/**"
       - "docs/ARMV7-*.md"
       - ".github/workflows/armv7-kernel-compile-probe.yml"
   workflow_dispatch:
@@ -25,6 +26,13 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@v4
 
+      - name: Check the AArch32 syscall ABI crate
+        id: syscall_check
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          cargo check --manifest-path syscall/Cargo.toml --target armv7a-none-eabi -Z build-std=core 2>&1 | tee armv7-syscall-check.log
+
       - name: Attempt the real kernel check
         id: kernel_check
         continue-on-error: true
@@ -36,8 +44,12 @@ jobs:
         if: always()
         env:
           CHECK_OUTCOME: ${{ steps.kernel_check.outcome }}
+          SYSCALL_OUTCOME: ${{ steps.syscall_check.outcome }}
         run: |
           {
+            echo "## ARMv7 syscall ABI compile attempt"
+            echo "Syscall crate result: $SYSCALL_OUTCOME"
+            echo
             echo "## ARMv7 kernel compile attempt"
             if [[ "$CHECK_OUTCOME" == "success" ]]; then
               echo "The kernel type-check completed. This is compile evidence only; ELF linking and boot are separate gates."
@@ -52,7 +64,9 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: armv7-kernel-check-log
-          path: armv7-kernel-check.log
+          name: armv7-kernel-check-logs
+          path: |
+            armv7-kernel-check.log
+            armv7-syscall-check.log
           if-no-files-found: warn
           retention-days: 7
