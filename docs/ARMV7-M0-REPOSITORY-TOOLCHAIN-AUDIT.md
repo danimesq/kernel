@@ -1,6 +1,6 @@
 # 🌈 ARMv7-A M0: Repository and Toolchain Audit
 
-> **Status:** static repository audit recorded; pinned-nightly execution is delegated to the new CI probe.
+> **Status:** static audit recorded; the pinned-nightly ARMv7-A `core` + `alloc` probe passed in [GitHub Actions run #48155143629](https://github.com/danimesq/kernel/actions/runs/48155143629).
 >
 > **Baseline:** `master` at `2c59bc084c81497b4a7ddfb937023c7a10647cfc` (2026-12-08).
 >
@@ -141,6 +141,28 @@ The GitHub Actions job runs for relevant pull requests, pushes to `master`, and 
 A green result proves only that the pinned nightly recognizes the built-in target, reports the expected target shape, and can type-check a minimal `no_std` crate using `core` and `alloc` through the selected `build-std` path.
 
 It does **not** prove that the Redox kernel compiles, links, boots, or runs on QEMU or physical hardware.
+
+### 🌈 4.2 Recorded CI result
+
+The pinned toolchain probe passed on 2026-12-08:
+
+| Check | Observed result |
+| --- | --- |
+| Rust toolchain | `1.98.0-nightly (23a3312d9, 2026-05-23)` |
+| LLVM | `22.1.6` |
+| Built-in target | `armv7a-none-eabi` present in `rustc --print target-list` |
+| Rust architecture cfg | `target_arch="arm"` |
+| Pointer width | `target_pointer_width="32"` |
+| Endianness / OS cfg | `target_endian="little"`, `target_os="none"` |
+| ABI cfg | `target_abi="eabi"` |
+| Target specification | `llvm-target=armv7a-none-eabi`, `arch=arm`, width 32 |
+| LLVM data layout | `e-m:e-p:32:32-Fi8-i64:64-v128:64:128-a:0:32-n32-S64` |
+| `build-std` | `compiler_builtins`, `core`, and `alloc` compiled successfully |
+| Probe crate | `cargo check` passed for the temporary `no_std` crate |
+
+The target cfg also advertises `soft-float`, alongside `fpregs`, `vfp2`, and `vfp3`. The selected target therefore confirms the EABI soft-float calling convention, but the presence of VFP target features means we must **not** infer that every possible kernel build is guaranteed to avoid VFP instructions. Before early startup can safely assume that VFP is unavailable or uninitialized, M1 must explicitly constrain target features or inspect generated code and establish the CPU's FP state.
+
+The passing check is linked here: [ARMv7 toolchain audit, run #48155143629](https://github.com/danimesq/kernel/actions/runs/48155143629).
 
 ## 🌈 5. Explicitly out of scope for M0
 
