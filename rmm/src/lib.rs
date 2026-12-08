@@ -29,29 +29,49 @@ pub enum TableKind {
 /// Physical memory address
 #[derive(Clone, Copy, Eq, Hash, Ord, PartialEq, PartialOrd)]
 #[repr(transparent)]
-pub struct PhysicalAddress(usize);
+pub struct PhysicalAddress(u64);
 
 impl PhysicalAddress {
     #[inline(always)]
     pub const fn new(address: usize) -> Self {
+        Self(address as u64)
+    }
+
+    /// Construct a physical address without truncating LPAE's 40-bit address space.
+    #[inline(always)]
+    pub const fn new_u64(address: u64) -> Self {
         Self(address)
     }
 
+    /// Return the address as a native pointer-sized value.
+    ///
+    /// This is intentionally checked: AArch32 can describe 40-bit LPAE output
+    /// addresses, but cannot directly dereference a physical address above 4 GiB.
     #[inline(always)]
     pub fn data(&self) -> usize {
+        usize::try_from(self.0).expect("physical address does not fit in usize")
+    }
+
+    /// Return the complete physical address, including bits above the native pointer width.
+    #[inline(always)]
+    pub const fn data_u64(&self) -> u64 {
         self.0
     }
 
     #[expect(clippy::should_implement_trait)]
     #[inline(always)]
     pub fn add(self, offset: usize) -> Self {
-        Self(self.0 + offset)
+        Self(
+            self.0
+                .checked_add(offset as u64)
+                .expect("physical address addition overflow"),
+        )
     }
 }
 
 impl core::fmt::Debug for PhysicalAddress {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "[phys {:#0x}]", self.data())
+        write!(f, "[phys {:#0x}]", self.data_u64())
     }
 }
 
