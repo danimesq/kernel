@@ -3,6 +3,9 @@
 //! This backend describes 32-bit virtual addresses and 64-bit descriptors.
 //! It does not enable the MMU; the boot path must program TTBCR/TTBR and
 //! invalidate translations before using these tables.
+//!
+//! The selected regime is TTBR0 with TTBCR.N=0: the L1 table therefore has
+//! four entries and spans the complete 32-bit virtual address space.
 
 use core::num::NonZeroU8;
 
