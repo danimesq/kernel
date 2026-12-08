@@ -6,6 +6,10 @@ extern crate core;
 
 pub use self::{arch::*, data::*, error::*, flag::*, io::*, number::*};
 
+#[cfg(target_arch = "arm")]
+#[path = "arch/arm.rs"]
+mod arch;
+
 #[cfg(target_arch = "aarch64")]
 #[path = "arch/aarch64.rs"]
 mod arch;

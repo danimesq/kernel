@@ -105,6 +105,14 @@ The architecture team must compare:
 
 The choice must be validated against the Cortex-A7 configuration used by QEMU and the Allwinner H3. Do not infer hardware support solely from a compiler target.
 
+## 🌈 4. Syscall ABI boundary
+
+The local `redox_syscall` crate now has an AArch32 userspace-call veneer using the selected ARM EABI convention: `SVC #0`, syscall number in `r7`, arguments in `r0-r5`, and result in `r0`. The architecture module also defines the initial integer, floating-point, environment, and exception register records used by the syscall API.
+
+This is the userspace-facing half of the ABI only. The kernel's AArch32 SVC/exception vector and saved-register frame must implement the exact same contract before syscall execution can work. Register-frame layout and VFP state ownership must be validated together with the future `src/context/arch/armv7.rs` implementation.
+
+The compile probe also exposed a word-size bug in `NumaMemoryPolicy::try_from(&[u8])`: it sized the input buffer using the target's C enum representation but unconditionally decoded it as a four-byte integer. The conversion now normalizes the native-endian enum bytes into a `u64` buffer before decoding. This supports the target's one-byte enum representation without reading or assuming bytes that are not present.
+
 ## 🌈 4. Kernel context blocker
 
 The kernel's `src/context/mod.rs` currently selects context implementations for AArch64, x86, x86_64, and RISC-V 64. There is no AArch32 context implementation.
