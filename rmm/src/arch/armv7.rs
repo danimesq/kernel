@@ -39,8 +39,10 @@ impl Arch for Armv7LpaeArch {
     const ENTRY_FLAG_UNCACHEABLE: usize = 0b010 << 2; // AttrIndx=2
     const ENTRY_FLAG_WRITE_COMBINING: usize = 0b010 << 2; // AttrIndx=2
 
-    const ENTRY_FLAG_NO_EXEC_U64: u64 = 1u64 << 54; // UXN
+    const ENTRY_FLAG_NO_EXEC_U64: u64 = (1u64 << 54) | (1u64 << 53); // UXN | PXN
     const ENTRY_FLAG_EXEC_U64: u64 = 0;
+    const ENTRY_FLAG_DEFAULT_PAGE_U64: u64 =
+        Self::ENTRY_FLAG_DEFAULT_PAGE as u64 | Self::ENTRY_FLAG_NO_EXEC_U64;
     const ENTRY_FLAG_TABLE_NO_EXEC_U64: u64 = (1u64 << 54) | (1u64 << 53); // UXNTable | PXNTable
     const ENTRY_FLAG_TABLE_NO_GLOBAL_U64: u64 = 0;
 
@@ -114,13 +116,15 @@ impl Arch for Armv7LpaeArch {
     fn table(_table_kind: TableKind) -> PhysicalAddress {
         #[cfg(target_arch = "arm")]
         unsafe {
-            let value: u32;
+            let low: u32;
+            let high: u32;
             core::arch::asm!(
-                "mrc p15, 0, {value}, c2, c0, 0",
-                out(reg) value,
+                "mrrc p15, 0, {low}, {high}, c2",
+                low = out(reg) low,
+                high = out(reg) high,
                 options(nostack, preserves_flags)
             );
-            return PhysicalAddress::new(value as usize);
+            return PhysicalAddress::new_u64(u64::from(low) | (u64::from(high) << 32));
         }
         #[cfg(not(target_arch = "arm"))]
         {
@@ -132,13 +136,14 @@ impl Arch for Armv7LpaeArch {
     unsafe fn set_table(_table_kind: TableKind, address: PhysicalAddress) {
         #[cfg(target_arch = "arm")]
         unsafe {
-            let value = u32::try_from(address.data_u64())
-                .expect("AArch32 TTBR base must be addressable in 32 bits");
+            let low = address.data_u64() as u32;
+            let high = (address.data_u64() >> 32) as u32;
             core::arch::asm!(
                 "dsb ishst",
-                "mcr p15, 0, {value}, c2, c0, 0",
+                "mcrr p15, 0, {low}, {high}, c2",
                 "isb",
-                value = in(reg) value,
+                low = in(reg) low,
+                high = in(reg) high,
                 options(nostack, preserves_flags)
             );
             Self::invalidate_all();
@@ -159,3 +164,53 @@ const _: () = {
     assert!(Armv7LpaeArch::PAGE_ADDRESS_SIZE == 0x1_0000_0000);
     assert!(Armv7LpaeArch::ENTRY_ADDRESS_MASK_U64 == 0x0FFF_FFFF);
 };
+
+
+#[cfg(test)]
+mod tests {
+    use crate::{Arch, PageEntry, PageFlags, PhysicalAddress};
+    use super::Armv7LpaeArch;
+
+    #[test]
+    fn descriptor_preserves_40_bit_output_address() {
+        let physical = 0xAB_1234_5000u64;
+        let entry = PageEntry::<Armv7LpaeArch>::try_new(
+            physical,
+            Armv7LpaeArch::ENTRY_FLAG_DEFAULT_PAGE_U64,
+        ).expect("aligned 40-bit address must fit LPAE");
+        assert_eq!(entry.address().unwrap().data_u64(), physical);
+        assert_eq!(entry.data() >> 32, 0xAB);
+    }
+
+    #[test]
+    fn block_descriptor_uses_lpae_type_bit() {
+        let page = PageEntry::<Armv7LpaeArch>::try_new(
+            0x4000_0000,
+            Armv7LpaeArch::ENTRY_FLAG_DEFAULT_PAGE_U64,
+        ).unwrap();
+        let block = PageEntry::<Armv7LpaeArch>::from_data(
+            Armv7LpaeArch::entry_set_large(core::num::NonZeroU8::new(2).unwrap(), page.data()).unwrap()
+        );
+        assert_eq!(block.data() & 0b11, 0b01);
+        assert!(Armv7LpaeArch::entry_is_large(core::num::NonZeroU8::new(2).unwrap(), block.data()));
+        assert!(!Armv7LpaeArch::entry_is_large(core::num::NonZeroU8::new(2).unwrap(), page.data()));
+    }
+
+    #[test]
+    fn descriptor_rejects_unaligned_and_over_40_bit_addresses() {
+        assert!(PageEntry::<Armv7LpaeArch>::try_new(0x1001, 0).is_none());
+        assert!(PageEntry::<Armv7LpaeArch>::try_new(1u64 << 40, 0).is_none());
+    }
+
+    #[test]
+    fn page_flags_include_privileged_and_unprivileged_xn() {
+        let flags = PageFlags::<Armv7LpaeArch>::new();
+        assert_eq!(flags.data() & ((1u64 << 53) | (1u64 << 54)), (1u64 << 53) | (1u64 << 54));
+    }
+
+    #[test]
+    fn physical_address_round_trips_full_width() {
+        let address = PhysicalAddress::new_u64(0xFF_FFFF_F000);
+        assert_eq!(address.data_u64(), 0xFF_FFFF_F000);
+    }
+}
