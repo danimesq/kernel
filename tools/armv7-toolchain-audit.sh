@@ -78,7 +78,7 @@ with open(path, encoding="utf-8") as spec_file:
 
 expected = {
     "arch": "arm",
-    "target-pointer-width": "32",
+    "target-pointer-width": 32,
     "target-endian": "little",
     "os": "none",
 }
