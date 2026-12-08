@@ -1,0 +1,25 @@
+# 🌈 ARMv7 Port Documentation
+
+This directory contains the engineering plan for bringing Redox OS to 32-bit ARMv7-A, with QEMU Cortex-A7 as the virtual development target and Orange Pi One / Allwinner H3 as the first physical board.
+
+## 🌈 Documents
+
+| Document | Scope |
+| --- | --- |
+| [ARMV7-KERNEL-PORT-PLAN.md](ARMV7-KERNEL-PORT-PLAN.md) | Kernel architecture, target integration, boot contract, MMU, exceptions, interrupts, scheduler, QEMU, H3, testing, and kernel milestones |
+| [ARMV7-TOOLCHAIN-AND-ABI.md](ARMV7-TOOLCHAIN-AND-ABI.md) | Rust targets, ARM compiler backend, 32-bit target naming, soft-float versus hard-float, VFP state, and ELF validation |
+| [ARMV7-REDOX-OS-PORT-ROADMAP.md](ARMV7-REDOX-OS-PORT-ROADMAP.md) | End-to-end OS port across kernel, Relibc, bootloader, build system, cookbook, initfs, packages, drivers, and console/desktop milestones |
+
+The repository's original [AArch64 port outline](../ARM-AARCH64-PORT-OUTLINE.md) remains a useful architecture-port reference. ARMv7-A is a distinct AArch32 implementation and must not reuse AArch64 register, exception, or page-table code without an explicit compatibility layer.
+
+## 🌈 Recommended reading order
+
+1. Read the toolchain/ABI document first to understand what Rust already provides and what the OS still needs to implement.
+2. Follow the kernel plan for the first QEMU boot and subsequent kernel runtime.
+3. Follow the full OS roadmap for Relibc, userspace, package/build integration, and Orange Pi One system support.
+
+## 🌈 Scope and status
+
+These files describe a proposed implementation and its acceptance criteria. They do not claim that ARMv7 support has been implemented or tested. Update the milestone checklists only when the corresponding build or runtime evidence exists.
+
+The initial target is a headless serial-console system. Graphics, Wi-Fi, audio, accelerated video, and other peripherals are later projects, not prerequisites for the first usable Redox ARMv7 system.

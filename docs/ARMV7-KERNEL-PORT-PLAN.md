@@ -1,178 +1,558 @@
-# 🌈 ARMv7 Redox Kernel Port Plan
+# 🌈 ARMv7-A Redox Kernel Port Plan
 
-## 🌈 Purpose and scope
+> **Status:** planning document; implementation has not started.
+>
+> **Scope:** the Redox kernel in this repository, from a 32-bit ARMv7-A linkable image through a repeatable QEMU boot, kernel runtime, and Orange Pi One bring-up.
+>
+> **Companion documents:** [toolchain and ABI decisions](ARMV7-TOOLCHAIN-AND-ABI.md), [full Redox OS roadmap](ARMV7-REDOX-OS-PORT-ROADMAP.md), and the [documentation index](README.md).
 
-This document describes an incremental port of the **Redox kernel** to 32-bit ARMv7-A.
+## 🌈 1. Purpose
 
-The first objective is deliberately narrow: build a kernel image, boot it in QEMU, and verify that execution reaches a known kernel entry point and produces a reliable serial-console message. This effort is **kernel-first**. It does not initially target a complete Redox OS image, a userspace environment, a login shell, or general-purpose SBC support.
+This document is the implementation roadmap for adding **ARMv7-A in AArch32 state** to the Redox kernel.
 
-The work will take place in the `danimesq/kernel` repository, initially as an experimental architecture port. The existing AArch64 implementation is the primary in-tree reference for ARM-specific organization and concepts, but ARMv7 requires its own 32-bit entry code, exception model, register handling, memory translation setup, and linker configuration. Code should only be shared where the underlying interfaces and semantics genuinely match.
+The development sequence is intentionally kernel-first:
 
-## 🌈 Initial decisions
+1. Prove the Rust/LLVM target and project build path.
+2. Produce a valid 32-bit kernel ELF.
+3. Enter the kernel in QEMU and print a serial success message.
+4. Establish memory management, exceptions, interrupts, timers, and context switching.
+5. Run the kernel on the physical Orange Pi One / Allwinner H3.
+6. Only then integrate the kernel with a complete ARMv7 Redox system.
 
-| Area | Initial decision |
+A successful compile, a linked ELF, or QEMU opening a window is not a boot milestone. The first boot milestone requires execution at the intended kernel entry point and a visible, repeatable serial message.
+
+## 🌈 2. Project decisions
+
+| Topic | Current decision |
 | --- | --- |
-| Architecture | ARMv7-A, AArch32 execution state |
-| Initial ABI/code generation | Soft-float |
-| Initial execution environment | QEMU `virt` machine |
-| Initial boot goal | Reach the kernel entry point and print a serial message |
-| Physical development board | Orange Pi One |
-| Physical board SoC | Allwinner H3, quad-core Cortex-A7 |
-| Physical board boot chain | U-Boot |
-| Initial implementation scope | Kernel only |
-| Future ABI direction | Consider separate soft-float and hard-float builds after the first boot milestone |
-| Future OS scope | Port the remaining Redox components only after kernel boot is demonstrated |
+| ISA | ARMv7-A |
+| Execution state | AArch32, initially ARM instruction state |
+| Endianness | Little-endian |
+| Pointer width | 32 bits |
+| Initial kernel ABI | EABI soft-float, Rust target armv7a-none-eabi |
+| First virtual platform | QEMU virt |
+| First QEMU CPU | Cortex-A7, to match the physical CPU family |
+| First boot output | QEMU serial console |
+| Physical target | Orange Pi One |
+| SoC / CPU | Allwinner H3 / quad-core Cortex-A7 |
+| Physical boot chain | Board firmware and U-Boot |
+| Memory description | FDT/DTB, validated before use |
+| First physical success criterion | Reach the kernel and print the same serial marker |
+| Initial CPU topology | One CPU; SMP comes later |
+| Userspace | Deferred until kernel runtime milestones are stable |
+| ARMv6 | Out of scope |
+| Hard-float | A later ABI build, not a separate ISA port |
 
-Soft-float is selected to keep the first ARMv7 bring-up independent of floating-point calling conventions and FPU context management. This is an ABI and code-generation choice; it does not mean that the Cortex-A7 lacks VFP/NEON hardware. The initial milestone should avoid depending on floating-point instructions or saving/restoring floating-point state.
+The target is ARMv7-A, not ARM Linux, ARMv6, Thumb-only Cortex-M, or AArch64. The Rust target and ABI details are specified in [ARMV7-TOOLCHAIN-AND-ABI.md](ARMV7-TOOLCHAIN-AND-ABI.md).
 
-The eventual Orange Pi H3 build may add a hard-float configuration or maintain both ABI variants. That decision is intentionally deferred until the basic kernel boots reliably.
+### 🌈 2.1 Why Cortex-A7 in QEMU
 
-## 🌈 Why QEMU first
+QEMU's virt machine supports 32-bit Cortex-A7 guests as well as Cortex-A15 guests. Cortex-A7 is the better default because it is the CPU family of the intended H3 board. This reduces the chance that early kernel code accidentally depends on a feature only exposed by the initial A15 configuration.
 
-QEMU provides a repeatable development and debugging environment without requiring an ARM64 board or risking the physical Orange Pi during early experiments.
+The QEMU machine and CPU model are separate choices:
 
-The initial virtual target is QEMU's ARM `virt` machine with a Cortex-A15 CPU model. The exact machine options, memory layout, UART device, interrupt controller, and boot-loading mechanism must be verified against the QEMU version used by the project.
+- virt supplies a generic virtual board, including a PL011 UART, interrupt-controller options, and a generated device tree.
+- cortex-a7 selects the emulated CPU model.
+- Neither one emulates the Allwinner H3 peripheral map.
 
-The first boot path should be as small and observable as possible. Evaluate QEMU's generic loader/direct ELF loading for a bare-metal kernel image rather than assuming that the Linux kernel boot protocol is automatically applicable. A bootloader can be introduced if it makes the hand-off more deterministic, but the first milestone should not be blocked on a full bootloader integration.
+A second QEMU run on Cortex-A15 may be useful as a compatibility check, but it must not replace the Cortex-A7 baseline.
 
-QEMU's generated Flattened Device Tree (FDT) should be used where practical to discover platform information. The kernel must not silently rely on hard-coded addresses that only happen to match one QEMU version.
+## 🌈 3. What exists today in this repository
 
-## 🌈 Kernel-only milestones
+This is a source-tree reconnaissance, not a claim that ARMv7 support already exists.
 
-### 🌈 M0: Repository and toolchain reconnaissance
+| Area | Current state | ARMv7 implication |
+| --- | --- | --- |
+| src/arch/mod.rs | Dispatch for AArch64, x86, x86_64, and RISC-V 64 | Add an explicit target_arch = arm path and exports |
+| src/arch/aarch64 | Existing 64-bit ARM implementation | Useful design reference, not reusable AArch32 code |
+| rmm/src/arch/mod.rs | Some architecture modules are selected by pointer width | The current 32-bit x86 gate must not select x86 for ARM |
+| rmm/src/arch/aarch64.rs | AArch64 page-table and CPU-register implementation | ARMv7 needs its own page-table and control-register implementation |
+| build.rs | Enables DTB cfg for AArch64 and RISC-V 64 | Add ARM to the DTB build path if it receives FDT |
+| Makefile | Derives project ARCH, target-spec path, linker script, and GNU tool prefix from target naming | ARM Rust naming and project naming need an explicit mapping |
+| targets | Custom kernel targets exist for AArch64, i586, RISC-V 64, and x86_64 | Evaluate built-in Rust ARM first; add a project spec only if required |
+| linkers | No ARMv7 linker script | Add a dedicated 32-bit ARM linker script |
+| src/context/arch | Context implementations are architecture-specific | Add and validate AArch32 register frames and switch code |
+| FDT dependency and src/dtb | FDT support is already part of the kernel | Reuse parser code where it is architecture-independent |
+| config.toml.example | Architecture-specific feature settings | Add ARMv7 feature policy without changing other defaults |
 
-- Map the existing AArch64 entry path, architecture module registration, linker script, target specification, build script, and serial/debug facilities.
-- Identify assumptions in shared kernel code that currently depend on 64-bit pointers, registers, page-table formats, or architecture-specific constants.
-- Confirm the available Rust/LLVM target support for a custom ARMv7-A bare-metal target.
-- Add no userspace or full-OS porting work to this milestone.
+Two integration hazards deserve special attention:
 
-**Exit criteria:** a written implementation map and a reproducible ARMv7 target/toolchain configuration proposal.
+1. **Pointer width is not architecture identity.** In rmm/src/arch/mod.rs, the 32-bit condition currently selects the x86 page-table module. ARM is also 32-bit, so dispatch must be redesigned around target_arch, not merely target_pointer_width.
+2. **Rust names the architecture arm.** The project may call the port armv7, but compiler cfg checks use target_arch = "arm". The Makefile and config layout must not assume the first component of a Rust target triple equals the compiler's target_arch.
 
-### 🌈 M1: ARMv7 target and linkable kernel image
+## 🌈 4. Architecture scope
 
-- Add a custom 32-bit ARMv7-A kernel target specification, initially using soft-float.
-- Add the ARMv7 linker script and architecture module skeleton.
-- Wire the target into the build system without changing existing architecture builds.
-- Implement only the minimum entry/assembly glue needed to produce a valid image.
-- Keep the first image independent of userspace, filesystem, and Redox distribution packaging.
+This port is not just a new folder named armv7. It is a complete implementation of the architecture contracts used by the kernel and memory manager.
 
-**Exit criteria:** the kernel builds and links for the ARMv7 target. A successful cross-build is not yet considered a successful boot.
+### 🌈 4.1 Rust/LLVM target versus Redox kernel architecture
 
-### 🌈 M2: First QEMU boot and serial output
+The Rust compiler already has an ARM backend and built-in bare-metal ARMv7-A targets. We do **not** need to create an LLVM backend or teach Rust a new instruction set.
 
-- Define and document the QEMU machine, CPU, RAM, serial device, and image-loading options.
-- Establish the expected entry address and processor state at hand-off.
-- Add a minimal ARM-state or Thumb-state entry stub as deliberately selected by the implementation; keep the choice consistent with the linker and target configuration.
-- Establish a known-good stack and a minimal execution environment before entering Rust.
-- Initialize the emulated UART in polling mode.
-- Print a unique message such as `Redox ARMv7 kernel: booted`.
-- Halt safely after the message; do not start scheduler or userspace code.
+We do need to implement the Redox kernel's AArch32-specific mechanisms:
 
-**Exit criteria:** QEMU reaches the intended kernel entry point and displays the expected serial message. Record the exact QEMU command and observed output.
+- startup and exception-entry assembly;
+- CPU mode, status-register, and banked-register handling;
+- virtual-memory and page-table operations;
+- interrupt controller and timer support;
+- context switching and syscall entry;
+- CPU discovery and optional SMP startup;
+- debug output and platform hand-off.
 
-### 🌈 M3: Minimal architectural foundations
+The Rust compiler target answers how to generate ARMv7 machine code. The kernel architecture answers how this operating system enters, controls, and safely schedules an ARMv7 CPU.
 
-Only after M2 succeeds:
+### 🌈 4.2 Proposed source layout
 
-- Establish a controlled exception/vector setup.
-- Document the incoming CPU mode, interrupt mask, and privilege assumptions.
-- Implement the minimum ARMv7-A memory translation setup required by the kernel.
-- Define the physical/virtual address assumptions and memory map.
-- Add basic exception diagnostics to make early faults observable.
-- Keep interrupt-controller, timer, SMP, and floating-point context support out of scope until required by a later milestone.
+The expected architecture boundary is src/arch/armv7/. Exact filenames should follow existing conventions after implementation reconnaissance.
 
-**Exit criteria:** the kernel can establish its intended execution environment and continue running without relying on undocumented bootloader state.
+| Area | Responsibility |
+| --- | --- |
+| consts.rs | Virtual-address layout, page constants, CPU limits, architecture constants |
+| debug.rs | Early and regular serial/debug output |
+| device/ | CPU and platform-specific initialization |
+| interrupt.rs | IRQ/FIQ masking, enabling, dispatch |
+| ipi.rs | Inter-processor interrupts when SMP is introduced |
+| misc.rs | CPU identification, barriers, cache/TLB helpers, initialization |
+| paging.rs | MMU enablement and page-table initialization |
+| start.rs | Entry stub, early state, transition into common Rust startup |
+| stop.rs | CPU halt and power-state primitives |
+| time.rs | Architected or platform timer interface |
+| vectors/ | Exception vector table and exception-entry glue |
+| context assembly | Register save/restore and context switching |
 
-### 🌈 M4: QEMU kernel runtime foundations
+The implementation may choose a different internal decomposition. Architectural interfaces and testable behaviors matter more than copying these filenames exactly.
 
-After stable single-core boot:
+### 🌈 4.3 Register state and ABI
 
-- Add the architecture-specific exception and interrupt plumbing required by existing kernel abstractions.
-- Add a basic timer implementation.
-- Implement context switching and process/thread state only when the shared kernel integration requires it.
-- Evaluate SMP separately; begin with one CPU and add multicore support only after single-core behavior is stable.
-- Expand automated build and QEMU smoke tests.
+AArch32 has a different programmer-visible register set and exception model from AArch64. Do not translate AArch64 code mechanically by replacing x-registers with r-registers.
 
-**Exit criteria:** a documented, repeatable kernel runtime baseline. This still does not imply a complete Redox OS port.
+The port must define and test:
 
-## 🌈 Orange Pi One bring-up
+- general-purpose register save/restore;
+- banked SP/LR and exception-mode behavior;
+- CPSR/SPSR preservation;
+- exception return semantics;
+- ARM/Thumb state preservation, even if the first kernel is ARM-state only;
+- stack alignment required by the selected procedure-call standard;
+- syscall argument and return registers;
+- user/kernel transition state;
+- fault recovery for user-memory access;
+- signal, ptrace, and process register snapshots.
 
-The physical follow-up target is the Orange Pi One using the Allwinner H3 SoC and its quad-core Cortex-A7 CPU.
+One authoritative AArch32 register-frame definition should be shared by exception entry, context switching, ptrace, signal delivery, and userspace runtime code where appropriate. Duplicated layouts are a long-term ABI bug.
 
-The board is an ARMv7-A target, not an AArch64 target. It provides a practical way to validate the same architecture port on real hardware after QEMU succeeds.
+### 🌈 4.4 Memory-management design gate
 
-The board-specific phase will use U-Boot to load the kernel and pass the platform's FDT/DTB to it. The implementation must verify the exact U-Boot hand-off state and the board's memory map instead of assuming that the QEMU boot contract also applies to the H3.
+The memory manager is likely to be one of the largest porting tasks.
 
-Suggested bring-up order:
+Evaluate **ARMv7 LPAE first** because the Cortex-A7 family supports Large Physical Address Extensions and LPAE uses 4 KiB granules with 64-bit descriptors. This may fit the existing generic RMM abstractions better than the classic short-descriptor format.
 
-1. Confirm the board revision, serial header pinout, voltage level, and working U-Boot environment.
-2. Obtain a 3.3 V USB-to-TTL serial adapter and verify the existing boot log.
-3. Load the kernel from a medium supported by the existing U-Boot setup.
-4. Pass the correct Orange Pi One/H3 DTB to the kernel.
-5. Confirm the ARMv7 entry point and print the same unique boot message over UART.
-6. Add H3-specific interrupt, timer, SD/MMC, and other drivers only as later requirements demand.
+This is a candidate, not an assumption that the current RMM can already use LPAE. Before committing, prove:
 
-Do not assume that every peripheral is required to prove the first physical boot. UART output is the initial success criterion.
+- the QEMU Cortex-A7 CPU exposes the required feature;
+- the H3 implementation supports the selected mode;
+- the translation regime and address widths are valid;
+- the number and shape of translation-table levels fit the RMM mapper;
+- TTBR0/TTBR1 split and the kernel/user virtual-address policy work with 32-bit pointers;
+- descriptor attributes correctly represent user/kernel, read/write, executable, device, cacheable, and global mappings;
+- TLB invalidation, barriers, and table-walk cache behavior are correct.
 
-## 🌈 ARMv7 architecture work areas
+If generic RMM cannot represent the LPAE layout cleanly, decide whether to extend RMM or use a separate architecture-specific mapper. Do not force ARMv7 into AArch64's table code because both can use 64-bit descriptors.
 
-The implementation is expected to require architecture-specific work in at least these areas:
+Classic ARMv7 short-descriptor translation is the fallback design to investigate if LPAE is unavailable or unsuitable. It has materially different table geometry and descriptor semantics.
 
-- **Target and ABI:** 32-bit pointers, ARMv7-A CPU features, soft-float ABI, and compatible Rust/LLVM code generation.
-- **Entry and boot:** AArch32 assembly entry, processor-mode assumptions, stack setup, and bootloader/QEMU hand-off.
-- **Exceptions:** ARM exception vectors, exception modes, and register save/restore conventions.
-- **Memory management:** ARMv7 short-descriptor translation tables initially, with LPAE considered only if a concrete target requirement justifies it.
-- **Address-space integration:** adapt existing kernel abstractions to 32-bit address and page-table constraints.
-- **Debug output:** early polling UART support for QEMU and later the H3 UART.
-- **Interrupts and timers:** platform-appropriate interrupt-controller and timer drivers, introduced after first boot.
-- **Context switching:** AArch32 register context and ABI-compliant stack handling.
-- **Build integration:** target selection, linker script, architecture module selection, and CI/build checks.
+### 🌈 4.5 32-bit kernel-wide audit
 
-The existing AArch64 code is a reference, not a source of drop-in 32-bit implementations. In particular, AArch64 exception levels, system registers, vector layout, translation tables, and register widths must not be copied into ARMv7 code.
+An architecture folder alone will not make the kernel compile or behave correctly on 32-bit.
 
-## 🌈 Reuse strategy
+Audit architecture-independent code for:
 
-Prefer reuse of architecture-independent kernel code and existing abstractions. Review the following before implementation:
+- assumptions that usize or pointers are 64-bit;
+- pointer-to-integer conversions and truncation;
+- high-half virtual-address conventions;
+- signed-address tests, including VirtualAddress::kind();
+- shifts that become invalid at 32 bits;
+- alignment and page-size assumptions;
+- 64-bit atomics and lock-free assumptions;
+- integer overflow in physical-memory sizing and allocator metadata;
+- structure layouts crossing syscall or userspace boundaries;
+- ELF class, program headers, relocations, and symbol handling;
+- per-CPU data and stack-size assumptions;
+- debug formatting that assumes 64-bit addresses.
 
-- Architecture module dispatch and shared kernel interfaces.
-- Existing FDT parsing and memory-map discovery.
-- Existing serial/debug abstractions where they are not tied to AArch64 registers.
-- Generic allocator, scheduler, synchronization, and process code, subject to 32-bit correctness.
-- Existing linker/build conventions and target JSON specifications.
+Record the audit results in issues or follow-up commits. Fix real blockers and avoid unrelated cleanup.
 
-Keep ARMv7-specific mechanisms under a dedicated architecture module (for example, `src/arch/armv7/`) and use a separate linker script and target specification. Avoid broad refactors unrelated to making the kernel boot.
+## 🌈 5. Boot contract
 
-## 🌈 Explicitly out of scope for the first success criterion
+The first boot must establish an explicit contract between QEMU/firmware and the kernel.
 
-- Porting the complete Redox OS distribution.
-- Porting Relibc or building a userspace shell.
-- Linux binary compatibility.
-- ARMv6 / ARMhfv6 support.
-- Hard-float as the initial ABI.
-- FPU/NEON context switching.
-- Graphics, desktop, audio, Wi-Fi, USB, and Ethernet.
-- Full Orange Pi H3 peripheral support.
-- SMP before stable single-core boot.
+### 🌈 5.1 Required entry invariants
 
-These may become follow-up projects, but they must not obscure the first measurable goal: a 32-bit ARMv7 Redox kernel image that boots in QEMU and reports success through the serial console.
+Before entering Rust, low-level entry code must establish or validate:
 
-## 🌈 Success definition
+- execution is in AArch32 state;
+- the CPU is in a privileged mode selected by the boot contract;
+- IRQ and FIQ state is known and documented;
+- MMU/cache state is known and documented;
+- the stack pointer is valid and correctly aligned;
+- the kernel image and entry address are executable;
+- BSS is zeroed before Rust relies on zero-initialized statics;
+- initialized data is available at its linked address;
+- the FDT pointer is validated before dereference;
+- generated code does not use uninitialized FPU/NEON state.
 
-The initial port is considered to have achieved its first milestone only when all of the following are true:
+Do not assume QEMU, U-Boot, or a future bootloader hands off the same CPU state. Document each supported contract and keep transition code explicit.
 
-1. The ARMv7 soft-float kernel target builds and links.
-2. The resulting image is loaded by the documented QEMU setup.
-3. Execution reaches the intended ARMv7 kernel entry point.
-4. The kernel emits its unique boot-success message through the emulated serial console.
-5. The procedure is repeatable and documented.
+### 🌈 5.2 FDT hand-off
 
-A successful compile, a linker output, or QEMU starting without an early crash is not sufficient evidence of a successful kernel boot.
+The first platform interface should accept an FDT pointer from the boot environment and validate its header, total size, alignment, and memory bounds before parsing.
 
-## 🌈 References
+Use the device tree to discover memory, reserved regions, chosen console, interrupt controller, timer, and devices. Early boot may need a minimal pre-MMU mapping to read the FDT safely.
 
-- [Redox kernel AArch64 port outline](../ARM-AARCH64-PORT-OUTLINE.md)
-- [QEMU Arm system emulator](https://www.qemu.org/docs/master/system/target-arm.html)
-- [QEMU Arm `virt` machine](https://www.qemu.org/docs/master/system/arm/virt.html)
-- [Arm Architecture Reference Manual for A-profile architecture](https://developer.arm.com/documentation/ddi0406/latest/)
+The FDT is platform input, not trusted kernel code. Validate every address/size pair before creating mappings or touching MMIO.
+
+### 🌈 5.3 QEMU loading strategy
+
+Do not assume the Linux -kernel boot protocol is automatically the right protocol for a Redox kernel ELF.
+
+At M1/M2, test and document a deterministic loading path. Evaluate QEMU's generic loader for ELF/raw images and a small boot stub. Record the chosen load address, entry point, FDT location, UART, and QEMU version.
+
+Only add the final command to a checked-in script or test target after it has been run successfully.
+
+## 🌈 6. Platform plan
+
+### 🌈 6.1 QEMU virt
+
+| Component | First implementation |
+| --- | --- |
+| CPU | Cortex-A7 |
+| Serial | PL011 UART, polling mode first |
+| Device discovery | QEMU-generated FDT |
+| Interrupt controller | GICv2-compatible configuration if selected by the machine |
+| Timer | Select a timer exposed by the selected CPU/platform and described by FDT |
+| RAM | Small fixed size for reproducibility |
+| Storage/network | Not required for first kernel boot |
+
+The UART should use the smallest possible code path and no interrupts. First boot must not depend on the scheduler, heap, filesystem, or device-driver framework.
+
+### 🌈 6.2 Orange Pi One / Allwinner H3
+
+The Orange Pi One is the physical validation target, not the first development environment.
+
+The H3 platform is expected to use:
+
+- a quad-core ARM Cortex-A7 cluster;
+- an ARM Generic Interrupt Controller compatible with the GIC-400 family;
+- Allwinner-specific clock, reset, pin-control, timer, and peripheral blocks;
+- a board-specific DTB;
+- a boot chain that ultimately hands control to the kernel through U-Boot or a board-compatible loader.
+
+Linux H3 device-tree sources and Allwinner technical documentation are useful references, but Linux driver code must not be copied without checking its assumptions and license.
+
+Initial H3 device priorities:
+
+1. chosen console and UART used by the board's boot environment;
+2. FDT and RAM discovery;
+3. GIC CPU interface/distributor setup;
+4. a reliable timer source;
+5. clock/reset/pinctrl support needed by selected devices;
+6. SD/MMC storage for a practical bootable system;
+7. USB and Ethernet as later core-system capabilities;
+8. graphics, audio, Wi-Fi, and other features only after the core system is stable.
+
+The H3 UART address and pin routing must come from the actual board DTB and hardware documentation. Do not hard-code a guessed UART or assume every Orange Pi board revision exposes the same connector configuration.
+
+### 🌈 6.3 Board hand-off requirements
+
+Before physical boot:
+
+- confirm the exact Orange Pi One revision and working boot medium;
+- preserve a recoverable SD-card image;
+- verify the existing U-Boot prompt and serial console;
+- obtain the correct DTB for this board;
+- record U-Boot version and environment;
+- identify the actual kernel load address and available RAM;
+- avoid overlaps between kernel, DTB, initramfs, firmware, and reserved memory;
+- document CPU mode, MMU/cache state, and register hand-off;
+- add a serial recovery path before changing boot defaults.
+
+A failed kernel experiment must not leave the board in an unrecoverable state.
+
+## 🌈 7. Implementation milestones
+
+Milestones are ordered by dependencies. Some audit and documentation work can happen in parallel, but later runtime work must not be treated as complete before prerequisites pass.
+
+### 🌈 M0 — Repository and toolchain audit
+
+- [ ] Confirm the pinned nightly can build built-in armv7a-none-eabi with core and alloc.
+- [ ] Check rustc --print target-list and the effective target specification.
+- [ ] Inspect CPU features available to the pinned compiler.
+- [ ] Determine whether the custom kernel-target convention can use the built-in target directly.
+- [ ] Record whether a project-specific target JSON is actually needed.
+- [ ] Map every architecture dispatch point in kernel and RMM.
+- [ ] Audit pointer-width and address-space assumptions.
+- [ ] Identify architecture assembly embedded in shared code.
+- [ ] Define the initial boot contract and debug output path.
+
+**Exit criteria:** reviewed implementation map, validated toolchain proposal, and explicit compile-blocker list.
+
+### 🌈 M1 — Target wiring and linkable ELF
+
+- [ ] Add ARMv7 project target naming without changing existing targets.
+- [ ] Add or select the linker script.
+- [ ] Add the ARM architecture module skeleton.
+- [ ] Add the RMM ARM architecture boundary and fix target dispatch.
+- [ ] Update Makefile target parsing and object-copy tool selection.
+- [ ] Add ARM-specific configuration defaults.
+- [ ] Compile far enough to expose genuine architecture blockers.
+- [ ] Link a 32-bit ARM ELF and inspect its ELF class, machine, entry, sections, symbols, and relocations.
+
+**Exit criteria:** reproducible build produces a valid AArch32 ELF. This is a compile/link milestone, not a boot milestone.
+
+### 🌈 M2 — First QEMU boot
+
+- [ ] Implement the minimal AArch32 entry stub.
+- [ ] Establish a valid stack and clear BSS.
+- [ ] Preserve and validate the FDT hand-off.
+- [ ] Initialize QEMU PL011 UART in polling mode.
+- [ ] Print Redox ARMv7 kernel: booted.
+- [ ] Halt safely after the marker.
+- [ ] Record exact QEMU version, machine, CPU, loader method, and command.
+- [ ] Repeat from a clean build.
+
+**Exit criteria:** the expected message appears on serial from the intended kernel entry point on repeated runs.
+
+### 🌈 M3 — Exception vectors and fault diagnostics
+
+- [ ] Define exception vector table and vector base.
+- [ ] Implement a minimal exception-entry frame.
+- [ ] Capture CPSR/SPSR, fault address/status, LR, and general-purpose registers.
+- [ ] Add diagnostics for undefined instruction, prefetch abort, data abort, SVC, IRQ, and FIQ.
+- [ ] Validate exception return and ARM/Thumb state handling.
+- [ ] Make a deliberate panic/fault produce useful serial output.
+
+**Exit criteria:** controlled exception tests produce correct diagnostics without corrupting saved context.
+
+### 🌈 M4 — MMU and memory manager
+
+- [ ] Select LPAE or short-descriptor format based on M0/M3 evidence.
+- [ ] Implement translation-table creation and activation.
+- [ ] Define physical/virtual address regions and kernel/user split.
+- [ ] Implement mapping attributes and permission checks.
+- [ ] Implement TLB invalidation and required barriers.
+- [ ] Reserve kernel image, FDT, initramfs, firmware, and MMIO ranges.
+- [ ] Connect ARM to RMM or document why a separate mapper is required.
+- [ ] Test map, unmap, remap, permission faults, and address-space transitions.
+
+**Exit criteria:** kernel runs with its intended MMU configuration and memory-manager tests pass.
+
+### 🌈 M5 — Allocators and common kernel initialization
+
+- [ ] Parse and validate available RAM from FDT.
+- [ ] Exclude reserved ranges and loaded image.
+- [ ] Initialize frame allocator without overflowing 32-bit metadata.
+- [ ] Initialize kernel heap.
+- [ ] Initialize per-CPU data for CPU 0.
+- [ ] Verify zeroed/initialized sections and static data.
+- [ ] Exercise common synchronization and atomic primitives.
+
+**Exit criteria:** common initialization can allocate and free memory reliably under QEMU.
+
+### 🌈 M6 — Interrupts and time
+
+- [ ] Implement selected QEMU interrupt-controller path.
+- [ ] Add interrupt registration, dispatch, masking, and acknowledgement.
+- [ ] Implement selected timer and monotonic time source.
+- [ ] Connect timer interrupts to existing kernel time abstractions.
+- [ ] Validate interrupt nesting and exception-frame integrity.
+- [ ] Add H3 GIC-400 and timer differences as platform-specific code.
+
+**Exit criteria:** periodic timer interrupt fires reliably and drives kernel timekeeping under QEMU.
+
+### 🌈 M7 — Execution contexts and processes
+
+- [ ] Implement AArch32 kernel and user context layouts.
+- [ ] Implement stack creation and context switching.
+- [ ] Implement task entry/exit and return-to-user paths.
+- [ ] Implement user-memory copy routines with fault recovery.
+- [ ] Implement SVC-based syscall entry with a documented Redox-specific register convention.
+- [ ] Integrate signal and ptrace register snapshots.
+- [ ] Test preemption and switching between at least two kernel tasks.
+
+**Exit criteria:** multiple kernel tasks run and switch without register, stack, or address-space corruption.
+
+### 🌈 M8 — Core kernel runtime
+
+- [ ] Connect existing scheduler and process abstractions.
+- [ ] Validate process creation, teardown, and address-space lifecycle.
+- [ ] Validate syscalls needed by the first userspace process.
+- [ ] Validate IPC and scheme interactions.
+- [ ] Verify ELF32 executable loading and required relocations.
+- [ ] Run kernel tests and stress tests on QEMU.
+
+**Exit criteria:** kernel can support the minimal userspace boot path in the full OS roadmap.
+
+### 🌈 M9 — Orange Pi One first boot
+
+- [ ] Boot board firmware and U-Boot reliably.
+- [ ] Load ARMv7 kernel and H3 DTB into non-overlapping RAM.
+- [ ] Confirm actual boot register and CPU state.
+- [ ] Initialize correct early UART from the DTB.
+- [ ] Print the same boot marker used by QEMU.
+- [ ] Validate RAM reservations and MMIO mappings.
+- [ ] Record board commands and recovery steps.
+
+**Exit criteria:** repeatable physical boot to kernel marker, without requiring storage or userspace.
+
+### 🌈 M10 — H3 runtime and SMP
+
+- [ ] Implement H3-specific interrupt, timer, clock, and reset requirements.
+- [ ] Bring up SD/MMC after memory and interrupt paths are stable.
+- [ ] Identify secondary-core release mechanism from firmware/platform contract.
+- [ ] Implement secondary-core startup and per-CPU initialization.
+- [ ] Validate cache coherency, barriers, TLB shootdown, and IPI handling.
+- [ ] Enable SMP only after single-core tests pass.
+- [ ] Exercise four-core scheduling and synchronization.
+
+**Exit criteria:** stable H3 runtime with verified multicore behavior. A four-core CPU does not imply SMP support.
+
+### 🌈 M11 — Floating-point state and hard-float validation
+
+- [ ] Keep first kernel/userspace baseline on soft-float until ABI and context rules are tested.
+- [ ] Decide whether kernel itself needs VFP/NEON code generation.
+- [ ] Implement eager or lazy VFP state save/restore before tasks use FPU concurrently.
+- [ ] Verify H3 VFP/NEON feature set and control-register configuration.
+- [ ] Build a separate armv7a-none-eabihf userspace/toolchain configuration.
+- [ ] Verify ELF attributes and cross-object ABI compatibility.
+- [ ] Run floating-point context-switch and signal tests.
+
+**Exit criteria:** hard-float processes can be scheduled, interrupted, signalled, and resumed without FP-state corruption. Soft-float must continue to work.
+
+## 🌈 8. Build-system integration checklist
+
+The target must be integrated through the repository's real build path, not maintained as a one-off rustc command.
+
+| File / area | Planned work |
+| --- | --- |
+| targets/ | Reuse built-in Rust ARMv7-A target initially; add custom kernel JSON only if required |
+| linkers/ | Add armv7.ld with explicit entry, load address, section boundaries, and alignment |
+| Makefile | Map project armv7 to Rust target_arch = arm, target spec, linker script, and valid objcopy |
+| build.rs | Enable DTB cfg for ARM; leave unrelated architecture branches unchanged |
+| src/arch/mod.rs | Add ARM module dispatch |
+| rmm/src/arch/mod.rs | Select ARM by architecture, not pointer width alone |
+| rmm/src/arch/ | Add ARMv7 page-table register and invalidation implementation |
+| config.toml.example | Define safe ARM feature defaults |
+| CI | Add compile/link checks first; QEMU boot smoke test when stable |
+
+Keep new target support isolated. Do not rewrite existing x86, AArch64, or RISC-V paths to make the first ARM build convenient.
+
+## 🌈 9. Testing and evidence
+
+### 🌈 9.1 Build validation
+
+For each target/ABI variant:
+
+- build with the repository's pinned nightly;
+- use the same build-std path as the kernel;
+- inspect the ELF with readelf/LLVM tools;
+- verify 32-bit little-endian ARM machine type and expected EABI attributes;
+- verify entry symbol and loadable segments;
+- inspect disassembly for unsupported instructions;
+- check undefined symbols and compiler-builtins requirements.
+
+### 🌈 9.2 Runtime validation
+
+| Test | What it proves |
+| --- | --- |
+| Serial boot marker | Entry code, stack, image layout, UART |
+| BSS/data test | Linker boundaries and early initialization |
+| Undefined instruction | Vector routing and saved context |
+| Memory abort | MMU permissions and abort diagnostics |
+| Allocate/free stress | Frame and heap allocator correctness |
+| Map/unmap test | Page-table format and TLB invalidation |
+| Timer tick | Interrupt controller, timer, timekeeping |
+| Two-task switch | Context switching and scheduler integration |
+| User syscall smoke test | SVC path and userspace ABI |
+| ELF32 launch | Executable loader and relocation support |
+| FP task switch | VFP context preservation |
+| Four-core stress | SMP, IPI, cache coherency, synchronization |
+
+Every test needs a reproducible command, expected output, and failure signature. Label tests that were only run manually.
+
+### 🌈 9.3 CI strategy
+
+Add CI in layers:
+
+1. host-side tests that do not require ARM execution;
+2. ARM target compile checks;
+3. ARM ELF link and metadata checks;
+4. QEMU serial boot smoke test;
+5. QEMU runtime tests as they become deterministic;
+6. physical Orange Pi tests documented as manual until hardware is available to CI.
+
+Do not make physical-board success a required CI job unless a reliable board runner exists.
+
+## 🌈 10. Risks and mitigations
+
+| Risk | Mitigation |
+| --- | --- |
+| Rust target works but project build convention cannot address it | Validate built-in target and custom-target wrapper in M0 |
+| 32-bit ARM accidentally selects x86 RMM code | Replace pointer-width architecture dispatch with explicit architecture cfgs |
+| Shared code assumes 64-bit pointers | Audit and fix concrete 32-bit blockers |
+| Page-table model does not match RMM | Evaluate LPAE early and keep short-descriptor fallback explicit |
+| QEMU protocol is mistaken for Linux protocol | Define and test the Redox boot hand-off |
+| FDT/reserved memory overlaps the kernel | Validate every FDT range and linker/load address |
+| Unsupported FPU instructions appear in soft-float build | Inspect target features and disassembly |
+| AArch64 assembly is copied into AArch32 | Keep ARMv7 assembly independent and document register contracts |
+| Syscall ABI drifts between kernel and relibc | Define register convention once and test both sides |
+| H3 requires undocumented clocks or pin setup | Use board DTB, U-Boot evidence, and SoC documentation |
+| SMP exposes races before single-core is stable | Keep one CPU until context, interrupts, and MMU are proven |
+| Hard-float corrupts tasks across preemption | Require VFP context save/restore before enabling task FPU use |
+
+## 🌈 11. Definition of done
+
+These are separate levels of completion, not one ambiguous “ARM support” label.
+
+### Kernel booted
+
+- [ ] 32-bit ARMv7-A ELF builds and links.
+- [ ] QEMU Cortex-A7 reaches the intended entry point.
+- [ ] Serial boot marker is visible and repeatable.
+
+### Kernel runtime
+
+- [ ] MMU and memory manager work.
+- [ ] Exceptions, interrupts, and timer work.
+- [ ] Context switching, processes, and syscalls work.
+- [ ] Required ELF32 userspace ABI is defined and tested.
+
+### Orange Pi One kernel support
+
+- [ ] U-Boot hand-off and H3 DTB are documented.
+- [ ] Physical boot marker is repeatable.
+- [ ] H3 memory, UART, GIC, and timer work.
+- [ ] SMP is explicitly tested before being advertised.
+
+### ABI variants
+
+- [ ] Soft-float remains supported.
+- [ ] Hard-float builds are separate and metadata-verified.
+- [ ] VFP/NEON state is preserved across scheduling when used.
+
+### Complete Redox OS
+
+Complete OS support is tracked in [ARMV7-REDOX-OS-PORT-ROADMAP.md](ARMV7-REDOX-OS-PORT-ROADMAP.md). Kernel boot alone does not imply Relibc, bootloader, package recipes, userspace, or board drivers are ready.
+
+## 🌈 12. Reference material
+
+- [Rust: ARMv7-A bare-metal targets](https://doc.rust-lang.org/nightly/rustc/platform-support/armv7a-none-eabi.html)
+- [Rust: generic Arm bare-metal targets and float ABI](https://doc.rust-lang.org/rustc/platform-support/arm-none-eabi.html)
+- [QEMU: Arm system emulator](https://www.qemu.org/docs/master/system/target-arm.html)
+- [QEMU: virt machine](https://www.qemu.org/docs/master/system/arm/virt.html)
+- [Arm Architecture Reference Manual, Armv7-A and Armv7-R](https://developer.arm.com/documentation/ddi0406/latest/)
+- [Arm Cortex-A7 product information](https://www.arm.com/products/silicon-ip-cpu/cortex-a/cortex-a7)
 - [U-Boot documentation](https://docs.u-boot.org/)
-- [Allwinner H3 documentation and community resources](https://linux-sunxi.org/H3)
+- [Linux device tree: Allwinner H3/H5](https://github.com/torvalds/linux/blob/master/arch/arm/boot/dts/allwinner/sunxi-h3-h5.dtsi)
+- [Allwinner H3 technical documentation](https://linux-sunxi.org/H3)
+- [Existing Redox AArch64 port outline](../ARM-AARCH64-PORT-OUTLINE.md)
+- [Redox kernel source](https://github.com/redox-os/kernel)
+- [Redox bootloader source](https://github.com/redox-os/bootloader)
