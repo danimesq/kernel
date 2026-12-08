@@ -117,7 +117,7 @@ impl<A: Arch> PageTable<A> {
 #[cfg(test)]
 mod tests {
     use super::PageTable;
-    use crate::{armv7::Armv7LpaeArch, PhysicalAddress, VirtualAddress};
+    use crate::{armv7::Armv7LpaeArch, Arch, PhysicalAddress, VirtualAddress};
 
     #[test]
     fn lpae_uses_level_specific_table_geometry() {
