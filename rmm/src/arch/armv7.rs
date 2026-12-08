@@ -12,7 +12,7 @@ use crate::{Arch, PhysicalAddress, TableKind, VirtualAddress};
 pub struct Armv7LpaeArch;
 
 impl Arch for Armv7LpaeArch {
-    const KERNEL_SEPARATE_TABLE: bool = true;
+    const KERNEL_SEPARATE_TABLE: bool = false;
 
     const PAGE_SHIFT: usize = 12;
     const PAGE_ENTRY_SHIFT: usize = 9;
@@ -43,7 +43,7 @@ impl Arch for Armv7LpaeArch {
     const ENTRY_FLAG_EXEC_U64: u64 = 0;
     const ENTRY_FLAG_DEFAULT_PAGE_U64: u64 =
         Self::ENTRY_FLAG_DEFAULT_PAGE as u64 | Self::ENTRY_FLAG_NO_EXEC_U64;
-    const ENTRY_FLAG_TABLE_NO_EXEC_U64: u64 = (1u64 << 54) | (1u64 << 53); // UXNTable | PXNTable
+    const ENTRY_FLAG_TABLE_NO_EXEC_U64: u64 = (1u64 << 60) | (1u64 << 59); // XNTable | PXNTable
     const ENTRY_FLAG_TABLE_NO_GLOBAL_U64: u64 = 0;
 
     const PAGE_ADDRESS_SHIFT: usize = 32;
@@ -51,6 +51,8 @@ impl Arch for Armv7LpaeArch {
     const PAGE_ADDRESS_MASK: usize = 0xFFFF_F000;
     const PAGE_NEGATIVE_MASK: usize = 0;
 
+    // Match the kernel's high-half mapping convention: VA = PA + 0x8000_0000.
+    // This offset must be reconciled with the final ARMv7 linker map before boot.
     const PHYS_OFFSET: usize = 0x8000_0000;
 
     fn page_entries(level: usize) -> usize {
@@ -119,7 +121,7 @@ impl Arch for Armv7LpaeArch {
             let low: u32;
             let high: u32;
             core::arch::asm!(
-                "mrrc p15, 0, {low}, {high}, c2",
+                "mrrc p15, 0, {low}, {high}, c2", // TTBR0; TTBCR.N must be zero.
                 low = out(reg) low,
                 high = out(reg) high,
                 options(nostack, preserves_flags)
@@ -140,7 +142,7 @@ impl Arch for Armv7LpaeArch {
             let high = (address.data_u64() >> 32) as u32;
             core::arch::asm!(
                 "dsb ishst",
-                "mcrr p15, 0, {low}, {high}, c2",
+                "mcrr p15, 0, {low}, {high}, c2", // TTBR0; TTBCR.N must be zero.
                 "isb",
                 low = in(reg) low,
                 high = in(reg) high,
