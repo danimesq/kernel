@@ -9,6 +9,12 @@ else
 	ARCH?=$(shell echo "$(TARGET)" | cut -d - -f1)
 endif
 
+# The built-in Rust target is named armv7a-none-eabi, while the project
+# architecture and linker-script name are armv7.
+ifeq ($(ARCH),armv7a)
+	override ARCH:=armv7
+endif
+
 BUILD?=$(CURDIR)/build/$(ARCH)
 DESTDIR?=./sysroot
 
@@ -18,6 +24,8 @@ ifeq ($(ARCH),riscv64gc)
 else ifeq ($(ARCH),i686)
 	override ARCH:=i586
 	GNU_TARGET=i686-unknown-redox
+else ifeq ($(ARCH),armv7)
+	GNU_TARGET=arm-none-eabi
 else
 	GNU_TARGET=$(ARCH)-unknown-redox
 endif
@@ -31,19 +39,31 @@ LOCKFILE=$(SOURCE)/Cargo.lock
 MANIFEST=$(SOURCE)/Cargo.toml
 TARGET_SPEC=$(RUST_TARGET_PATH)/$(ARCH)-unknown-kernel.json
 
+# ARMv7-A starts with Rust's built-in target. Other architectures continue
+# using the repository's custom JSON target specifications.
+ifeq ($(ARCH),armv7)
+	RUST_TARGET=armv7a-none-eabi
+	TARGET_SPEC_DEP=
+	RUST_TARGET_SPEC_ARGS=
+else
+	RUST_TARGET=$(TARGET_SPEC)
+	TARGET_SPEC_DEP=$(TARGET_SPEC)
+	RUST_TARGET_SPEC_ARGS=-Z json-target-spec
+endif
+
 KERNEL_CARGO_FEATURES?=
 
 $(BUILD):
 	mkdir -p "$@"
 
-$(BUILD)/kernel.all: $(LD_SCRIPT) $(LOCKFILE) $(MANIFEST) $(TARGET_SPEC) $(shell find $(SOURCE) -name "*.rs" -type f) | $(BUILD)
+$(BUILD)/kernel.all: $(LD_SCRIPT) $(LOCKFILE) $(MANIFEST) $(TARGET_SPEC_DEP) $(shell find $(SOURCE) -name "*.rs" -type f) | $(BUILD)
 	cargo rustc \
 		--bin kernel \
 		--manifest-path "$(MANIFEST)" \
-		--target "$(TARGET_SPEC)" \
+		--target "$(RUST_TARGET)" \
 		--release \
 		-Z build-std=core,alloc -Zbuild-std-features=compiler-builtins-mem \
-		-Z json-target-spec \
+		$(RUST_TARGET_SPEC_ARGS) \
 		--features=$(KERNEL_CARGO_FEATURES) \
 		-- \
 		-C link-arg=-T -Clink-arg="$(LD_SCRIPT)" \
@@ -68,9 +88,9 @@ check:
 	cargo check \
 		--bin kernel \
 		--manifest-path "$(MANIFEST)" \
-		--target "$(TARGET_SPEC)" \
+		--target "$(RUST_TARGET)" \
 		-Z build-std=core,alloc -Zbuild-std-features=compiler-builtins-mem \
-		-Z json-target-spec \
+		$(RUST_TARGET_SPEC_ARGS) \
 		--features=$(KERNEL_CHECK_FEATURES)
 
 clean:

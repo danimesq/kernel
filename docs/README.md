@@ -7,6 +7,7 @@ This directory contains the engineering plan for bringing Redox OS to 32-bit ARM
 | Document | Scope |
 | --- | --- |
 | [M0: Repository and toolchain audit](ARMV7-M0-REPOSITORY-TOOLCHAIN-AUDIT.md) | Pinned nightly validation, built-in ARMv7-A target, compiler ABI, repository integration points, and verified blockers |
+| [M1: Target and architecture integration](ARMV7-M1-ARCHITECTURE-INTEGRATION.md) | Makefile target mapping, linker layout, provisional AArch32 entry contract, and the RMM/context compile blockers |
 | [Kernel implementation plan](ARMV7-KERNEL-PORT-PLAN.md) | Kernel architecture, target integration, boot contract, MMU, exceptions, interrupts, scheduler, QEMU, H3, testing, and kernel milestones |
 | [Toolchain and ABI decisions](ARMV7-TOOLCHAIN-AND-ABI.md) | Rust targets, ARM compiler backend, 32-bit target naming, soft-float versus hard-float, VFP state, and ELF validation |
 | [Full Redox OS roadmap](ARMV7-REDOX-OS-PORT-ROADMAP.md) | End-to-end OS port across kernel, Relibc, bootloader, build system, cookbook, initfs, packages, drivers, and console/desktop milestones |
@@ -16,12 +17,13 @@ The repository's original [AArch64 port outline](../ARM-AARCH64-PORT-OUTLINE.md)
 ## 🌈 Recommended reading order
 
 1. Start with the [M0 repository and toolchain audit](ARMV7-M0-REPOSITORY-TOOLCHAIN-AUDIT.md) to see the pinned compiler probe and current blockers.
-2. Read the toolchain/ABI document to understand what Rust already provides and what the OS still needs to implement.
-3. Follow the kernel plan for the first QEMU boot and subsequent kernel runtime.
-4. Follow the full OS roadmap for Relibc, userspace, package/build integration, and Orange Pi One system support.
+2. Read the [M1 target and architecture integration note](ARMV7-M1-ARCHITECTURE-INTEGRATION.md) for the current build wiring and the concrete RMM/context blockers.
+3. Read the toolchain/ABI document to understand what Rust already provides and what the OS still needs to implement.
+4. Follow the kernel plan for the first QEMU boot and subsequent kernel runtime.
+5. Follow the full OS roadmap for Relibc, userspace, package/build integration, and Orange Pi One system support.
 
 ## 🌈 Scope and status
 
-These files describe a proposed implementation and its acceptance criteria. They do not claim that ARMv7 support has been implemented or tested. Update the milestone checklists only when the corresponding build or runtime evidence exists.
+These files describe the engineering plan and implementation evidence at each milestone. They do not claim that ARMv7 support has been implemented or tested. Update the milestone checklists only when the corresponding build or runtime evidence exists.
 
 The initial target is a headless serial-console system. Graphics, Wi-Fi, audio, accelerated video, and other peripherals are later projects, not prerequisites for the first usable Redox ARMv7 system.

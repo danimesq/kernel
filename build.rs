@@ -70,7 +70,8 @@ fn main() {
     let arch_str = env::var("CARGO_CFG_TARGET_ARCH").unwrap();
 
     match &*arch_str {
-        "aarch64" => {
+        // AArch32 also uses the generic FDT/DTB startup path.
+        "arm" | "aarch64" | "riscv64" => {
             println!("cargo::rustc-cfg=dtb");
         }
         "x86" => {
@@ -102,9 +103,6 @@ fn main() {
             if !status.success() {
                 panic!("nasm failed with exit status {}", status);
             }
-        }
-        "riscv64" => {
-            println!("cargo::rustc-cfg=dtb");
         }
         _ => (),
     }
