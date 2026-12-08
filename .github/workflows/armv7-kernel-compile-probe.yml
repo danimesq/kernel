@@ -33,6 +33,13 @@ jobs:
           set -o pipefail
           cargo check --manifest-path syscall/Cargo.toml --target armv7a-none-eabi -Z build-std=core 2>&1 | tee armv7-syscall-check.log
 
+      - name: Run RMM unit tests on the host
+        id: rmm_tests
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          cargo test --manifest-path rmm/Cargo.toml --lib 2>&1 | tee rmm-tests.log
+
       - name: Attempt the real kernel check
         id: kernel_check
         continue-on-error: true
@@ -47,7 +54,10 @@ jobs:
           SYSCALL_OUTCOME: ${{ steps.syscall_check.outcome }}
         run: |
           {
-            echo "## ARMv7 syscall ABI compile attempt"
+            echo "## RMM host unit tests"
+          echo "RMM test result: ${{ steps.rmm_tests.outcome }}"
+          echo
+          echo "## ARMv7 syscall ABI compile attempt"
             echo "Syscall crate result: $SYSCALL_OUTCOME"
             echo
             echo "## ARMv7 kernel compile attempt"
@@ -68,5 +78,6 @@ jobs:
           path: |
             armv7-kernel-check.log
             armv7-syscall-check.log
+            rmm-tests.log
           if-no-files-found: warn
           retention-days: 7
