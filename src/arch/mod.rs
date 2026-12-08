@@ -4,6 +4,12 @@ pub mod aarch64;
 #[cfg(target_arch = "aarch64")]
 pub use self::aarch64::*;
 
+#[cfg(target_arch = "arm")]
+#[macro_use]
+pub mod armv7;
+#[cfg(target_arch = "arm")]
+pub use self::armv7::*;
+
 #[cfg(target_arch = "x86")]
 #[macro_use]
 pub mod x86;

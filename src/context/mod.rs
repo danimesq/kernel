@@ -48,6 +48,13 @@ mod arch;
 #[path = "arch/riscv64.rs"]
 mod arch;
 
+// AArch32 has a different exception frame and register-switch contract. Do not
+// fall back to another architecture's context implementation.
+#[cfg(target_arch = "arm")]
+compile_error!(
+    "ARMv7 context support is not implemented: add and validate src/context/arch/armv7.rs before enabling AArch32"
+);
+
 /// Context struct
 pub mod context;
 

@@ -3,17 +3,28 @@ use core::{num::NonZeroU8, ptr};
 use crate::{PhysicalAddress, TableKind, VirtualAddress};
 
 //TODO: Support having all page tables compile on all architectures
-#[cfg(target_pointer_width = "64")]
+#[cfg(target_arch = "aarch64")]
 pub mod aarch64;
 #[cfg(all(feature = "std", target_pointer_width = "64"))]
 pub mod emulate;
-#[cfg(target_pointer_width = "64")]
+#[cfg(target_arch = "riscv64")]
 pub mod riscv64;
-#[cfg(target_pointer_width = "32")]
+#[cfg(target_arch = "x86")]
 pub mod x86;
-#[cfg(target_pointer_width = "64")]
+#[cfg(target_arch = "x86_64")]
 pub mod x86_64;
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 mod x86_shared;
+
+// ARMv7 is deliberately not routed to the 32-bit x86 implementation.
+// The current generic RMM table model cannot represent an AArch32 translation
+// regime safely: PageEntry stores descriptors in usize, and PageTable assumes
+// one entry geometry at every level. Add an explicit LPAE or short-descriptor
+// representation before exposing an ARMv7 Arch implementation.
+#[cfg(target_arch = "arm")]
+compile_error!(
+    "ARMv7 RMM support is not implemented: generic page-table entries and per-level geometry must be extended for AArch32"
+);
 
 pub trait Arch: Clone + Copy {
     /// Does the architecture use a separate page table for the kernel.

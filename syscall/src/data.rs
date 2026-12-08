@@ -532,9 +532,22 @@ impl TryFrom<&[u8]> for NumaMemoryPolicy {
         let mut buf = [0u8; size_of::<NumaMemoryPolicy>()];
         if buf.len() != value.len() {
             return Err(Error::new(EINVAL));
-        };
+        }
         buf.copy_from_slice(value);
-        NumaMemoryPolicy::try_from(u32::from_ne_bytes(buf) as u64)
+
+        // The C enum representation can have a different width across targets.
+        // Normalize its native-endian bytes before converting to the shared u64 value.
+        let mut normalized = [0u8; size_of::<u64>()];
+        if buf.len() > normalized.len() {
+            return Err(Error::new(EINVAL));
+        }
+        if cfg!(target_endian = "little") {
+            normalized[..buf.len()].copy_from_slice(&buf);
+        } else {
+            let start = normalized.len() - buf.len();
+            normalized[start..].copy_from_slice(&buf);
+        }
+        NumaMemoryPolicy::try_from(u64::from_ne_bytes(normalized))
     }
 }
 

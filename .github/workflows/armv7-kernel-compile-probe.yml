@@ -1,0 +1,72 @@
+name: ARMv7 kernel compile attempt (diagnostic)
+
+on:
+  pull_request:
+    paths:
+      - "Makefile"
+      - "build.rs"
+      - "rmm/src/arch/**"
+      - "src/arch/**"
+      - "src/context/**"
+      - "syscall/**"
+      - "docs/ARMV7-*.md"
+      - ".github/workflows/armv7-kernel-compile-probe.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  armv7-kernel-check:
+    name: AArch32 kernel check (non-gating diagnostic)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Check the AArch32 syscall ABI crate
+        id: syscall_check
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          cargo check --manifest-path syscall/Cargo.toml --target armv7a-none-eabi -Z build-std=core 2>&1 | tee armv7-syscall-check.log
+
+      - name: Attempt the real kernel check
+        id: kernel_check
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          make ARCH=armv7 check 2>&1 | tee armv7-kernel-check.log
+
+      - name: Explain the result
+        if: always()
+        env:
+          CHECK_OUTCOME: ${{ steps.kernel_check.outcome }}
+          SYSCALL_OUTCOME: ${{ steps.syscall_check.outcome }}
+        run: |
+          {
+            echo "## ARMv7 syscall ABI compile attempt"
+            echo "Syscall crate result: $SYSCALL_OUTCOME"
+            echo
+            echo "## ARMv7 kernel compile attempt"
+            if [[ "$CHECK_OUTCOME" == "success" ]]; then
+              echo "The kernel type-check completed. This is compile evidence only; ELF linking and boot are separate gates."
+            else
+              echo "The kernel type-check did not complete. Inspect the attached log for the current AArch32 blockers."
+              echo
+              echo "This diagnostic job is intentionally non-gating while the RMM descriptor model and AArch32 context implementation are pending."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload compiler log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: armv7-kernel-check-logs
+          path: |
+            armv7-kernel-check.log
+            armv7-syscall-check.log
+          if-no-files-found: warn
+          retention-days: 7
