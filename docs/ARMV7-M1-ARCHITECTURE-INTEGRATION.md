@@ -133,6 +133,18 @@ make ARCH=armv7 check
 
 The current source is **not claimed to pass this command or to link an ELF**. The explicit RMM stop is intentional, and the missing AArch32 context backend is independently documented. This keeps the architecture boundary honest while identifying the next code that must exist before a meaningful kernel compile can proceed.
 
+### 🌈 5.1 First full compile attempt
+
+GitHub Actions run [48163784635](https://github.com/danimesq/kernel/actions/runs/48163784635), on 2026-12-08, provides the first end-to-end compile evidence for this integration:
+
+- The standalone `redox_syscall` crate check completed successfully for `armv7a-none-eabi`.
+- The full `make ARCH=armv7 check` selected `armv7a-none-eabi`, compiled `redox_syscall`, and reached the RMM crate.
+- The full kernel check then stopped at the intentional ARMv7 RMM `compile_error!`. No AArch32 RMM backend has been implemented yet.
+- The kernel context module therefore has not yet been type-checked under ARMv7, and no linked ELF has been produced.
+
+The diagnostic workflow is non-gating by design. Its job conclusion can be successful while the logged compile attempt is unsuccessful; inspect the individual step outcomes and attached logs rather than treating the overall workflow status as a successful kernel build.
+
+
 After the RMM and context blockers are removed, the M1 validation must:
 
 1. Run `make ARCH=armv7 check` with the repository-pinned nightly.
