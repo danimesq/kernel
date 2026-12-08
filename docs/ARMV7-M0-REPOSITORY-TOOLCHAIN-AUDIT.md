@@ -124,7 +124,7 @@ The script:
 2. Installs that exact nightly with `rust-src`.
 3. Confirms that `armv7a-none-eabi` appears in the compiler target list.
 4. Confirms the compiler reports ARM, 32-bit pointers, little-endian, and `os = none`.
-5. Prints and validates the compiler's target specification.
+5. Prints and validates the compiler's target specification. The target's little-endian property is checked through `rustc --print cfg` and the LLVM `data-layout` string; the JSON need not expose a separate `target-endian` key.
 6. Creates a temporary, dependency-free `no_std` crate that references both `core` and `alloc`.
 7. Runs `cargo check` with the same `build-std` and `compiler-builtins-mem` flags used by this kernel.
 
