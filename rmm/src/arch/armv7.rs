@@ -4,14 +4,14 @@
 //! It does not enable the MMU; the boot path must program TTBCR/TTBR and
 //! invalidate translations before using these tables.
 //!
-//! The selected regime is TTBR0 with TTBCR.N=0: the L1 table therefore has
+//! The selected regime is TTBR0 with TTBCR.EAE=1 and TTBCR.T0SZ=0: the L1 table therefore has
 //! four entries and spans the complete 32-bit virtual address space.
 
 use core::num::NonZeroU8;
 
 use crate::{Arch, PhysicalAddress, TableKind, VirtualAddress};
 
-// With TTBCR.EAE=1 and TTBCR.N=0, TTBR0.BADDR occupies bits [39:5]. The ASID in
+// With TTBCR.EAE=1 and TTBCR.EAE=1 and TTBCR.T0SZ=0, TTBR0.BADDR occupies bits [39:5]. The ASID in
 // [55:48] and all reserved/alignment bits must not be treated as an address.
 const TTBR0_BASE_ADDRESS_MASK: u64 = 0x0000_00FF_FFFF_FFE0;
 
@@ -144,7 +144,7 @@ impl Arch for Armv7LpaeArch {
             let low: u32;
             let high: u32;
             core::arch::asm!(
-                "mrrc p15, 0, {low}, {high}, c2", // TTBR0; TTBCR.N must be zero.
+                "mrrc p15, 0, {low}, {high}, c2", // TTBR0; TTBCR.EAE must be one and TTBCR.T0SZ must be zero.
                 low = out(reg) low,
                 high = out(reg) high,
                 options(nostack, preserves_flags)
@@ -171,7 +171,7 @@ impl Arch for Armv7LpaeArch {
             let high = (table_base >> 32) as u32;
             core::arch::asm!(
                 "dsb ishst",
-                "mcrr p15, 0, {low}, {high}, c2", // TTBR0; TTBCR.N must be zero.
+                "mcrr p15, 0, {low}, {high}, c2", // TTBR0; TTBCR.EAE must be one and TTBCR.T0SZ must be zero.
                 "isb",
                 low = in(reg) low,
                 high = in(reg) high,
