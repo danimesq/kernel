@@ -1,5 +1,7 @@
 //! Per-CPU block and VFP access through AArch32 CP15 state.
 
+use core::sync::atomic::{AtomicBool, Ordering};
+
 use crate::{
     cpu_set::LogicalCpuId,
     memory::{Enomem, RaiiFrame, RmmA, RmmArch},
@@ -24,7 +26,15 @@ impl PercpuBlock {
     }
 }
 
-/// Enable the Cortex-A7 VFP/NEON coprocessor interface on the current PE.
+/// True when MVFR0 reports the optional high D16-D31 register bank.
+static VFP_D32: AtomicBool = AtomicBool::new(false);
+
+#[inline(always)]
+pub fn has_d32() -> bool {
+    VFP_D32.load(Ordering::Relaxed)
+}
+
+/// Enable the ARMv7 VFP/NEON coprocessor interface on the current PE.
 #[inline(always)]
 unsafe fn enable_vfp() {
     unsafe {
@@ -44,9 +54,24 @@ unsafe fn enable_vfp() {
 
         let fpexc: u32 = 1 << 30; // FPEXC.EN
         core::arch::asm!(
+            ".fpu neon",
             "vmsr fpexc, {value}",
             value = in(reg) fpexc,
             options(nostack, preserves_flags)
+        );
+
+        // MVFR0.A_SIMD registers: 0x1 means D0-D15; 0x2 means D0-D31.
+        let mvfr0: u32;
+        core::arch::asm!(
+            ".fpu neon",
+            "vmrs {value}, mvfr0",
+            value = out(reg) mvfr0,
+            options(nostack, preserves_flags)
+        );
+        VFP_D32.store((mvfr0 & 0xF) >= 2, Ordering::Relaxed);
+        info!(
+            "ARMv7 VFP enabled: {} D registers",
+            if has_d32() { 32 } else { 16 }
         );
 
         // Kernel code starts with a clean user TLS register; context switches
