@@ -148,21 +148,31 @@ extern "C" fn rust_main() -> ! {
     };
     let _ = compatible;
 
+    // QEMU virt describes register addresses and sizes with 64-bit FDT cells.
+    // Collect them as u64 even though this kernel target has 32-bit usize.
     let register = match uart_node
         .reg()
-        .and_then(|registers| registers.iter::<usize, usize>().next())
+        .and_then(|registers| registers.iter::<u64, u64>().next())
     {
         Some(Ok(register)) => register,
         _ => fail("FDT stdout device has no valid MMIO register range"),
     };
-    if register.address == 0
-        || !register.address.is_multiple_of(core::mem::size_of::<u32>())
-        || register.len < 0x30
+    let uart_base = match usize::try_from(register.address) {
+        Ok(address) => address,
+        Err(_) => fail("FDT stdout address does not fit in AArch32"),
+    };
+    let uart_size = match usize::try_from(register.len) {
+        Ok(size) => size,
+        Err(_) => fail("FDT stdout register size does not fit in AArch32"),
+    };
+    if uart_base == 0
+        || !uart_base.is_multiple_of(core::mem::size_of::<u32>())
+        || uart_size < 0x30
     {
         fail("FDT stdout MMIO range is invalid");
     }
 
-    UART_BASE.store(register.address, Ordering::Release);
+    UART_BASE.store(uart_base, Ordering::Release);
     let uart = current_uart();
     uart.initialize();
 
