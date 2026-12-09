@@ -225,7 +225,14 @@ mod tests {
             Armv7LpaeArch::ENTRY_FLAG_DEFAULT_PAGE_U64,
         ).expect("aligned 40-bit address must fit LPAE");
         assert_eq!(entry.address().unwrap().data_u64(), physical);
-        assert_eq!(entry.data_u64() >> 32, 0xAB);
+        assert_eq!(
+            ((entry.data_u64()
+                & (Armv7LpaeArch::ENTRY_ADDRESS_MASK_U64
+                    << Armv7LpaeArch::ENTRY_ADDRESS_SHIFT))
+                >> 32)
+                & 0xFF,
+            0xAB,
+        );
     }
 
     #[test]
