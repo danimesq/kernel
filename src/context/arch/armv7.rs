@@ -181,10 +181,9 @@ unsafe fn fp_save(regs: &mut FloatRegisters) {
     let base = ptr::from_mut(regs).cast::<u8>();
     let scratch: usize;
     unsafe {
-        // Cortex-A7 implements VFPv4-D32. Keep the VFP bank per context so
-        // preemption cannot leak floating-point state between processes.
+        // Save the implemented VFP register bank so preemption cannot leak
+        // floating-point state between processes.
         core::arch::asm!(
-            ".fpu neon",
             ".fpu neon",
             "vstmia {base}, {{d0-d15}}",
             "vmrs {scratch}, fpscr",
@@ -211,7 +210,6 @@ unsafe fn fp_load(regs: &mut FloatRegisters) {
     let scratch: usize;
     unsafe {
         core::arch::asm!(
-            ".fpu neon",
             ".fpu neon",
             "ldr {scratch}, [{base}, #256]",
             "vmsr fpscr, {scratch}",
