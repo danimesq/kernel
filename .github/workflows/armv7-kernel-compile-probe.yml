@@ -5,7 +5,7 @@ on:
     paths:
       - "Makefile"
       - "build.rs"
-      - "rmm/src/arch/**"
+      - "rmm/src/**"
       - "src/arch/**"
       - "src/context/**"
       - "syscall/**"
@@ -67,7 +67,7 @@ jobs:
             else
               echo "The kernel type-check did not complete. Inspect the attached log for the current AArch32 blockers."
               echo
-              echo "This diagnostic job is intentionally non-gating while the RMM descriptor model and AArch32 context implementation are pending."
+              echo "The kernel compile attempt remains diagnostic until AArch32 context, exception, interrupt, and device integration are complete."
             fi
           } >> "$GITHUB_STEP_SUMMARY"
 
