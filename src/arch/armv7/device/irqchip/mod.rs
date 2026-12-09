@@ -57,7 +57,7 @@ pub(crate) fn acknowledge_root() -> (u32, u32, Option<usize>) {
     }
 
     unsafe {
-        let index = super::super::ROOT_IC_IDX.load(core::sync::atomic::Ordering::Acquire);
+        let index = super::ROOT_IC_IDX.load(core::sync::atomic::Ordering::Acquire);
         let controller = &mut IRQ_CHIP.irq_chip_list.chips[index].ic;
         let raw = controller.irq_ack();
         (raw, raw, controller.irq_to_virq(raw))
@@ -69,7 +69,7 @@ pub(crate) fn end_root(raw_iar: u32) {
         return;
     }
     unsafe {
-        let index = super::super::ROOT_IC_IDX.load(core::sync::atomic::Ordering::Acquire);
+        let index = super::ROOT_IC_IDX.load(core::sync::atomic::Ordering::Acquire);
         IRQ_CHIP.irq_chip_list.chips[index].ic.irq_eoi(raw_iar);
     }
 }
