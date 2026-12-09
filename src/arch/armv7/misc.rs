@@ -1,4 +1,4 @@
-//! Per-CPU block installation using the AArch32 TPIDRPRW register.
+//! Per-CPU block and VFP access through AArch32 CP15 state.
 
 use crate::{
     cpu_set::LogicalCpuId,
@@ -24,6 +24,42 @@ impl PercpuBlock {
     }
 }
 
+/// Enable the Cortex-A7 VFP/NEON coprocessor interface on the current PE.
+#[inline(always)]
+unsafe fn enable_vfp() {
+    unsafe {
+        let mut cpacr: u32;
+        core::arch::asm!(
+            "mrc p15, 0, {value}, c1, c0, 2",
+            value = out(reg) cpacr,
+            options(nostack, preserves_flags)
+        );
+        cpacr |= 0x00F0_0000; // CP10=CP11=0b11: full access.
+        core::arch::asm!(
+            "mcr p15, 0, {value}, c1, c0, 2",
+            value = in(reg) cpacr,
+            options(nostack, preserves_flags)
+        );
+        core::arch::asm!("isb", options(nostack, preserves_flags));
+
+        let fpexc: u32 = 1 << 30; // FPEXC.EN
+        core::arch::asm!(
+            "vmsr fpexc, {value}",
+            value = in(reg) fpexc,
+            options(nostack, preserves_flags)
+        );
+
+        // Kernel code starts with a clean user TLS register; context switches
+        // install each process's TPIDRURW value.
+        let zero: u32 = 0;
+        core::arch::asm!(
+            "mcr p15, 0, {zero}, c13, c0, 2",
+            zero = in(reg) zero,
+            options(nostack, preserves_flags)
+        );
+    }
+}
+
 /// Allocate and install the boot CPU's per-CPU block.
 ///
 /// # Safety
@@ -32,6 +68,7 @@ impl PercpuBlock {
 #[cold]
 pub unsafe fn init(cpu_id: LogicalCpuId) {
     unsafe {
+        enable_vfp();
         let frame = prepare(cpu_id).expect("failed to allocate ARMv7 per-CPU memory");
         install(&frame);
         // The boot CPU owns this allocation for its lifetime.
@@ -64,7 +101,7 @@ pub(crate) unsafe fn install(frame: &RaiiFrame) {
 /// Installs an initialized block in TPIDRPRW.
 ///
 /// # Safety
-/// pointer must reference a live PercpuBlock for the current CPU.
+/// pointer must reference a live PercpuBlock for the executing PE.
 pub(crate) unsafe fn install_address(pointer: *mut PercpuBlock) {
     unsafe {
         core::arch::asm!(
