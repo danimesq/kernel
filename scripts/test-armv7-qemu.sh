@@ -46,7 +46,7 @@ set +e
     --target "$TARGET" \
     --release \
     --no-default-features \
-    -Z build-std=core \
+    -Z build-std=core,alloc -Zbuild-std-features=compiler-builtins-mem \
     -- \
     -C link-arg=-T \
     -C link-arg=linkers/armv7-qemu-smoke.ld \
