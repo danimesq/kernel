@@ -48,6 +48,25 @@ pub(crate) struct KernelArgs {
     bootstrap_size: u64,
 }
 
+// Keep this layout synchronized with redox-os/bootloader::KernelArgs.
+// The bootloader passes a pointer to this structure in r0 on AArch32.
+const _: () = {
+    assert!(core::mem::size_of::<KernelArgs>() == 96);
+    assert!(core::mem::align_of::<KernelArgs>() == 8);
+    assert!(core::mem::offset_of!(KernelArgs, kernel_base) == 0);
+    assert!(core::mem::offset_of!(KernelArgs, kernel_size) == 8);
+    assert!(core::mem::offset_of!(KernelArgs, stack_base) == 16);
+    assert!(core::mem::offset_of!(KernelArgs, stack_size) == 24);
+    assert!(core::mem::offset_of!(KernelArgs, env_base) == 32);
+    assert!(core::mem::offset_of!(KernelArgs, env_size) == 40);
+    assert!(core::mem::offset_of!(KernelArgs, hwdesc_base) == 48);
+    assert!(core::mem::offset_of!(KernelArgs, hwdesc_size) == 56);
+    assert!(core::mem::offset_of!(KernelArgs, areas_base) == 64);
+    assert!(core::mem::offset_of!(KernelArgs, areas_size) == 72);
+    assert!(core::mem::offset_of!(KernelArgs, bootstrap_base) == 80);
+    assert!(core::mem::offset_of!(KernelArgs, bootstrap_size) == 88);
+};
+
 impl KernelArgs {
     pub(crate) fn print(&self) {
         debug!(

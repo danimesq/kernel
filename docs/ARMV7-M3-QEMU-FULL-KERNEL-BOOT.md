@@ -1,6 +1,6 @@
 # 🌈 ARMv7 M3: full Redox kernel boot on QEMU
 
-> Status: planning and implementation hand-off for PR #7. This document records the next engineering steps; it is not evidence that a complete AArch32 Redox boot already works.
+> Status: implementation in progress. The kernel-side ABI assertions are now in code and are paired with [bootloader PR #1](https://github.com/danimesq/bootloader/pull/1). A complete AArch32 Redox boot is not yet proven.
 
 ## 🌈 Context
 
@@ -45,7 +45,7 @@ Do not invent a convenient QEMU-only structure and assume it is compatible. Veri
 
 Relevant implementation: `src/startup/mod.rs` and `src/startup/memory.rs`.
 
-The current `KernelArgs` is `#[repr(C, packed(8))]` and contains ten 64-bit fields: kernel base/size, stack base/size, environment base/size, hardware-description base/size, memory-area array base/size, and bootstrap/initfs base/size.
+The current `KernelArgs` is `#[repr(C, packed(8))]` and contains twelve 64-bit fields: kernel base/size, stack base/size, environment base/size, hardware-description base/size, memory-area array base/size, and bootstrap/initfs base/size.
 
 Important constraints to resolve and test:
 
@@ -84,11 +84,11 @@ For the later H3 milestone, investigate QEMU's `orangepi-pc` machine. It models 
 
 ### M3.1 — Freeze and verify the hand-off ABI
 
-1. Inspect the Redox bootloader source and identify the ARM/AArch32 loader path, if present, plus the canonical `KernelArgs` producer.
-2. Compare every field, alignment, physical-vs-virtual address convention, memory-map entry, and enum discriminant with the kernel definitions.
-3. Determine whether the existing bootloader can load this ELF and establish the required LPAE regime. If not, add the smallest maintainable AArch32 boot shim/loader path and document ownership of the ABI.
-4. Add compile-time size/alignment/offset assertions where practical, and host-side tests for the hand-off structure/serialization if it can be tested safely outside the kernel.
-5. Record the required entry CPU mode, CPSR state, MMU state, TTBR0/TTBR1 expectations, MAIR/TCR/TTBCR settings, cache coherency and mapping lifetime.
+1. The current bootloader's generic producer already creates this layout. [Bootloader PR #1](https://github.com/danimesq/bootloader/pull/1) renames the architecture-neutral hardware-description fields and adds matching compile-time ABI assertions.
+2. The kernel now asserts all twelve field offsets, total size and alignment, as well as the memory-area record layout and shared enum values.
+3. Still determine the physical-vs-virtual address contract for each AArch32 range and prove that the pointer passed in `r0` is mapped at entry.
+4. Add the smallest maintainable AArch32 loader/boot-shim path and configure LPAE, TTBR0, MAIR, cache coherency and the required identity/physical-offset mappings.
+5. Record the required SVC mode, CPSR state, translation regime and mapping lifetime.
 
 ### M3.2 — Build a real bootable QEMU image
 
