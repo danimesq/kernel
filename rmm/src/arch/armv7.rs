@@ -214,8 +214,8 @@ const _: () = {
 
 #[cfg(test)]
 mod tests {
-    use crate::{Arch, PageEntry, PageFlags, PhysicalAddress};
-    use super::Armv7LpaeArch;
+    use crate::{Arch, PageEntry, PageFlags, PhysicalAddress, VirtualAddress};
+    use super::{tlbi_mva_operand, ttbr0_base_address, Armv7LpaeArch};
 
     #[test]
     fn descriptor_preserves_40_bit_output_address() {
@@ -234,9 +234,15 @@ mod tests {
             0x4000_0000,
             Armv7LpaeArch::ENTRY_FLAG_DEFAULT_PAGE_U64,
         ).unwrap();
-        let block = PageEntry::<Armv7LpaeArch>::from_data_u64(
-            Armv7LpaeArch::entry_set_large(core::num::NonZeroU8::new(2).unwrap(), page.data_u64()).unwrap()
-        );
+        let block = unsafe {
+            PageEntry::<Armv7LpaeArch>::from_data_u64(
+                Armv7LpaeArch::entry_set_large(
+                    core::num::NonZeroU8::new(2).unwrap(),
+                    page.data_u64(),
+                )
+                .unwrap(),
+            )
+        };
         assert_eq!(block.data_u64() & 0b11, 0b01);
         assert!(Armv7LpaeArch::entry_is_large(core::num::NonZeroU8::new(2).unwrap(), block.data_u64()));
         assert!(!Armv7LpaeArch::entry_is_large(core::num::NonZeroU8::new(2).unwrap(), page.data_u64()));
