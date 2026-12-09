@@ -69,7 +69,7 @@ impl<A: Arch, F> PageMapper<A, F> {
                 (None, _) => return Some(f(&mut table, i)),
                 // leaf (large/huge page)
                 (Some(level), Some(entry))
-                    if A::entry_flag_large(level).is_some_and(|f| f & entry.data() != 0) =>
+                    if A::entry_is_large(level, entry.data_u64()) =>
                 {
                     return Some(f(&mut table, i))
                 }
@@ -95,10 +95,15 @@ impl<A: Arch, F> PageMapper<A, F> {
                 let old_phys = old_entry.address().ok()?;
                 let old_flags = old_entry.flags();
                 let (new_phys, new_flags) = f(old_phys, old_flags)?;
-                // TODO: Higher-level PageEntry::new interface?
-                // TODO: check this can't break alignment for large/huge pages
-                let new_entry = PageEntry::new(new_phys.data(), new_flags.data());
-                p1.set_entry(i, new_entry);
+                // A remapped block must retain the alignment required by its
+                // translation level (1 GiB at L1, 2 MiB at L2, 4 KiB at L3).
+                let required_align = A::PAGE_SHIFT + p1.level() * A::PAGE_ENTRY_SHIFT;
+                let alignment_mask = (1u64 << required_align) - 1;
+                if new_phys.data_u64() & alignment_mask != 0 {
+                    return None;
+                }
+                let new_entry = PageEntry::try_new_u64(new_phys.data_u64(), new_flags.data_u64())?;
+                p1.set_entry(i, new_entry)?;
                 Some((old_flags, old_phys, PageFlush::new(virt)))
             })
             .flatten()
@@ -136,23 +141,26 @@ impl<A: Arch, F: FrameAllocator> PageMapper<A, F> {
                 (TableKind::Kernel, false) => {
                     // Pre-allocate all kernel top-level page table entries so that when
                     // the page table is copied, these entries are synced between processes.
-                    for i in A::PAGE_ENTRIES / 2..A::PAGE_ENTRIES {
+                    let root_entries = table.table().entry_count();
+                    for i in root_entries / 2..root_entries {
                         let phys = table
                             .allocator
                             .allocate_one()
                             .expect("failed to map page table");
-                        let flags = A::ENTRY_FLAG_DEFAULT_TABLE;
-                        table
-                            .table()
-                            .set_entry(i, PageEntry::new(phys.data(), flags));
+                        let flags = A::ENTRY_FLAG_DEFAULT_TABLE_U64;
+                        table.table().set_entry(
+                            i,
+                            PageEntry::try_new_u64(phys.data_u64(), flags)?,
+                        )?;
                     }
                 }
                 (TableKind::User, false) => {
                     // Copy higher half (kernel) mappings
                     let active_ktable = PageMapper::current(TableKind::Kernel, ());
-                    for i in A::PAGE_ENTRIES / 2..A::PAGE_ENTRIES {
+                    let root_entries = table.table().entry_count();
+                    for i in root_entries / 2..root_entries {
                         if let Some(entry) = active_ktable.table().entry(i) {
-                            table.table().set_entry(i, entry);
+                            table.table().set_entry(i, entry)?;
                         }
                     }
                 }
@@ -177,6 +185,10 @@ impl<A: Arch, F: FrameAllocator> PageMapper<A, F> {
             // TODO: verify flags have correct bits, and that these are valid for the specific
             // level
 
+            if usize::from(requested_level) >= A::PAGE_LEVELS {
+                return None;
+            }
+
             let required_align = A::PAGE_SHIFT + usize::from(requested_level) * A::PAGE_ENTRY_SHIFT;
             assert_eq!(
                 (virt.data() >> required_align) << required_align,
@@ -184,16 +196,14 @@ impl<A: Arch, F: FrameAllocator> PageMapper<A, F> {
                 "unaligned virtual address"
             );
             assert_eq!(
-                (phys.data() >> required_align) << required_align,
-                phys.data(),
+                (phys.data_u64() >> required_align) << required_align,
+                phys.data_u64(),
                 "unaligned physical address"
             );
 
-            let mut entry = PageEntry::new(phys.data(), flags.data());
+            let mut entry = PageEntry::try_new_u64(phys.data_u64(), flags.data_u64())?;
             if let Some(level_nz) = NonZeroU8::new(requested_level) {
-                let flag = A::entry_flag_large(level_nz)
-                    .expect("trying to map at a level not supported by hw");
-                entry.set_flags(entry.flags().custom_flag(flag, true));
+                entry = PageEntry::from_data_u64(A::entry_set_large(level_nz, entry.data_u64())?);
             }
 
             let mut table = self.table();
@@ -201,17 +211,15 @@ impl<A: Arch, F: FrameAllocator> PageMapper<A, F> {
                 let i = table.index_of(virt)?;
                 if table.level() == usize::from(requested_level) {
                     //TODO: check for overwriting entry
-                    table.set_entry(i, entry);
+                    table.set_entry(i, entry)?;
                     return Some(PageFlush::new(virt));
                 }
 
                 if let Some(entry) = table.entry(i)
-                    && let Some(flag) = NonZeroU8::new(table.level().try_into().unwrap())
-                        .and_then(A::entry_flag_large)
+                    && let Some(level) = NonZeroU8::new(table.level().try_into().unwrap())
                 {
-                    assert_eq!(
-                        entry.flags().data() & flag,
-                        0,
+                    assert!(
+                        !A::entry_is_large(level, entry.data_u64()),
                         "trying to interpret huge page as subtable"
                     );
                 }
@@ -221,13 +229,16 @@ impl<A: Arch, F: FrameAllocator> PageMapper<A, F> {
                     None => {
                         let next_phys = self.allocator.allocate_one()?;
                         //TODO: correct flags?
-                        let flags = A::ENTRY_FLAG_DEFAULT_TABLE
+                        let flags = A::ENTRY_FLAG_DEFAULT_TABLE_U64
                             | if virt.kind() == TableKind::User {
-                                A::ENTRY_FLAG_TABLE_USER
+                                A::ENTRY_FLAG_TABLE_USER_U64
                             } else {
                                 0
                             };
-                        table.set_entry(i, PageEntry::new(next_phys.data(), flags));
+                        table.set_entry(
+                            i,
+                            PageEntry::try_new_u64(next_phys.data_u64(), flags)?,
+                        )?;
                         table.next(i)?
                     }
                 };
@@ -256,7 +267,8 @@ impl<A: Arch, F: FrameAllocator> PageMapper<A, F> {
         //TODO: verify virt is aligned
         let mut table = self.table();
 
-        let unmap_parents = A::KERNEL_SEPARATE_TABLE || table.index_of(virt)? < A::PAGE_ENTRIES / 2; // Is a userspace mapping
+        let unmap_parents = A::KERNEL_SEPARATE_TABLE
+            || table.index_of(virt)? < table.entry_count() / 2; // Is a userspace mapping
 
         unsafe {
             unmap_phys_inner(virt, &mut table, unmap_parents, &mut self.allocator)
@@ -278,15 +290,15 @@ unsafe fn unmap_phys_inner<A: Arch>(
 
         let mut subtable = match (NonZeroU8::new(table.level().try_into().unwrap()), entry_opt) {
             (None, _) => {
-                table.set_entry(i, PageEntry::new(0, 0));
+                table.set_entry(i, PageEntry::new(0, 0))?;
                 let entry = entry_opt?;
 
                 return Some((entry.address().ok()?, 0, entry.flags()));
             }
             (Some(lvl), Some(entry))
-                if A::entry_flag_large(lvl).is_some_and(|f| f & entry.flags().data() != 0) =>
+                if A::entry_is_large(lvl, entry.data_u64()) =>
             {
-                table.set_entry(i, PageEntry::new(0, 0));
+                table.set_entry(i, PageEntry::new(0, 0))?;
                 let entry = entry_opt?;
 
                 return Some((entry.address().ok()?, lvl.get(), entry.flags()));
@@ -299,13 +311,13 @@ unsafe fn unmap_phys_inner<A: Arch>(
         if unmap_parents {
             // TODO: Use a counter? This would reduce the remaining number of available bits, but could be
             // faster (benchmark is needed).
-            let is_still_populated = (0..A::PAGE_ENTRIES)
+            let is_still_populated = (0..subtable.entry_count())
                 .map(|j| subtable.entry(j).expect("must be within bounds"))
                 .any(|e| e.present());
 
             if !is_still_populated {
                 allocator.free_one(subtable.phys());
-                table.set_entry(i, PageEntry::new(0, 0));
+                table.set_entry(i, PageEntry::new(0, 0))?;
             }
         }
 

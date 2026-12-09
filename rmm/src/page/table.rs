@@ -31,8 +31,13 @@ impl<A: Arch> PageTable<A> {
         self.level
     }
 
+    /// Number of entries physically present in this level's table.
+    pub fn entry_count(&self) -> usize {
+        A::page_entries(self.level)
+    }
+
     pub fn entry_base(&self, i: usize) -> Option<VirtualAddress> {
-        if i < A::PAGE_ENTRIES {
+        if i < self.entry_count() {
             let level_shift = self.level * A::PAGE_ENTRY_SHIFT + A::PAGE_SHIFT;
             Some(self.base.add(i << level_shift))
         } else {
@@ -41,7 +46,7 @@ impl<A: Arch> PageTable<A> {
     }
 
     unsafe fn entry_virt(&self, i: usize) -> Option<VirtualAddress> {
-        if i < A::PAGE_ENTRIES {
+        if i < self.entry_count() {
             Some(A::phys_to_virt(self.phys).add(i * A::PAGE_ENTRY_SIZE))
         } else {
             None
@@ -51,14 +56,14 @@ impl<A: Arch> PageTable<A> {
     pub unsafe fn entry(&self, i: usize) -> Option<PageEntry<A>> {
         unsafe {
             let addr = self.entry_virt(i)?;
-            Some(PageEntry::from_data(A::read::<usize>(addr)))
+            Some(PageEntry::from_data_u64(A::read_entry(addr)))
         }
     }
 
     pub(super) unsafe fn set_entry(&mut self, i: usize, entry: PageEntry<A>) -> Option<()> {
         unsafe {
             let addr = self.entry_virt(i)?;
-            A::write::<usize>(addr, entry.data());
+            A::write_entry(addr, entry.data_u64());
             Some(())
         }
     }
@@ -69,11 +74,12 @@ impl<A: Arch> PageTable<A> {
         let level_shift = self.level * A::PAGE_ENTRY_SHIFT + A::PAGE_SHIFT;
         // Intentionally wraps around at last-level table to get all-ones mask on architectures
         // where addressable physical address space covers entire usized space (e.g. x86)
-        let level_mask = A::PAGE_ENTRIES
+        let entry_count = self.entry_count();
+        let level_mask = entry_count
             .wrapping_shl(level_shift as u32)
             .wrapping_sub(1);
         if address >= self.base && address <= self.base.add(level_mask) {
-            Some((address.data() >> level_shift) & A::PAGE_ENTRY_MASK)
+            Some((address.data() >> level_shift) & (entry_count - 1))
         } else {
             None
         }
@@ -85,21 +91,68 @@ impl<A: Arch> PageTable<A> {
         }
 
         unsafe {
+            let next_phys = self.entry(i)?.address().ok()?;
+            // Validate the actual direct-map conversion, not just usize width.
+            let _ = A::phys_to_virt(next_phys);
             Some(PageTable::new(
                 self.entry_base(i)?,
-                self.entry(i)?.address().ok()?,
+                next_phys,
                 self.level - 1,
             ))
         }
     }
 
     pub fn debug_entries(&self, f: impl Fn(fmt::Arguments<'_>)) {
-        for i in 0..A::PAGE_ENTRIES {
+        for i in 0..self.entry_count() {
             if let Some(entry) = unsafe { self.entry(i) }
                 && entry.present()
             {
-                f(format_args!("{}: {:X}", i, entry.data()));
+                f(format_args!("{}: {:X}", i, entry.data_u64()));
             }
         }
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::PageTable;
+    use crate::{armv7::Armv7LpaeArch, Arch, PhysicalAddress, VirtualAddress};
+
+    #[test]
+    fn lpae_uses_level_specific_table_geometry() {
+        let l1 = unsafe {
+            PageTable::<Armv7LpaeArch>::new(
+                VirtualAddress::new(0),
+                PhysicalAddress::new(0),
+                2,
+            )
+        };
+        assert_eq!(l1.entry_count(), 4);
+        assert_eq!(l1.index_of(VirtualAddress::new(0x0000_0000)), Some(0));
+        assert_eq!(l1.index_of(VirtualAddress::new(0x4000_0000)), Some(1));
+        assert_eq!(l1.index_of(VirtualAddress::new(0x8000_0000)), Some(2));
+        assert_eq!(l1.index_of(VirtualAddress::new(0xC000_0000)), Some(3));
+
+        let l2 = unsafe {
+            PageTable::<Armv7LpaeArch>::new(
+                VirtualAddress::new(0x8000_0000),
+                PhysicalAddress::new(0),
+                1,
+            )
+        };
+        assert_eq!(l2.entry_count(), 512);
+        assert_eq!(l2.index_of(VirtualAddress::new(0x8020_0000)), Some(1));
+
+        let l3 = unsafe {
+            PageTable::<Armv7LpaeArch>::new(
+                VirtualAddress::new(0x8020_0000),
+                PhysicalAddress::new(0),
+                0,
+            )
+        };
+        assert_eq!(l3.entry_count(), 512);
+        assert_eq!(l3.index_of(VirtualAddress::new(0x8020_1000)), Some(1));
+        assert_eq!(Armv7LpaeArch::PAGE_ENTRY_SIZE, 8);
     }
 }

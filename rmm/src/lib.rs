@@ -2,6 +2,9 @@
 #![allow(clippy::new_without_default)]
 #![feature(slice_shift)]
 
+#[cfg(test)]
+extern crate std;
+
 use core::ops::AddAssign;
 
 pub use crate::{allocator::*, arch::*, page::*};
@@ -29,29 +32,49 @@ pub enum TableKind {
 /// Physical memory address
 #[derive(Clone, Copy, Eq, Hash, Ord, PartialEq, PartialOrd)]
 #[repr(transparent)]
-pub struct PhysicalAddress(usize);
+pub struct PhysicalAddress(u64);
 
 impl PhysicalAddress {
     #[inline(always)]
     pub const fn new(address: usize) -> Self {
+        Self(address as u64)
+    }
+
+    /// Construct a physical address without truncating LPAE's 40-bit address space.
+    #[inline(always)]
+    pub const fn new_u64(address: u64) -> Self {
         Self(address)
     }
 
+    /// Return the address as a native pointer-sized value.
+    ///
+    /// This is intentionally checked: AArch32 can describe 40-bit LPAE output
+    /// addresses, but cannot directly dereference a physical address above 4 GiB.
     #[inline(always)]
     pub fn data(&self) -> usize {
+        usize::try_from(self.0).expect("physical address does not fit in usize")
+    }
+
+    /// Return the complete physical address, including bits above the native pointer width.
+    #[inline(always)]
+    pub const fn data_u64(&self) -> u64 {
         self.0
     }
 
     #[expect(clippy::should_implement_trait)]
     #[inline(always)]
     pub fn add(self, offset: usize) -> Self {
-        Self(self.0 + offset)
+        Self(
+            self.0
+                .checked_add(offset as u64)
+                .expect("physical address addition overflow"),
+        )
     }
 }
 
 impl core::fmt::Debug for PhysicalAddress {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "[phys {:#0x}]", self.data())
+        write!(f, "[phys {:#0x}]", self.data_u64())
     }
 }
 
@@ -119,7 +142,7 @@ impl DiscontiguousMemoryArea {
         };
 
         this.areas[..areas.len()].copy_from_slice(areas);
-        this.areas[..areas.len()].sort_unstable_by_key(|e| e.base.data());
+        this.areas[..areas.len()].sort_unstable_by_key(|e| e.base.data_u64());
         this.areas[0].size = this.areas[0].size - offset;
         this.areas[0].base = this.areas[0].base.add(offset);
         this
@@ -155,7 +178,10 @@ impl DiscontiguousMemoryArea {
                         && at >= new.areas[last].base
                         && at < new.areas[last].base.add(new.areas[last].size)
                     {
-                        new.areas[last].size = at.data() - new.areas[last].base.data();
+                        new.areas[last].size = usize::try_from(
+                            at.data_u64() - new.areas[last].base.data_u64(),
+                        )
+                        .expect("memory-area segment does not fit in usize");
                     }
                 } else {
                     if e != 0
@@ -165,8 +191,11 @@ impl DiscontiguousMemoryArea {
                         let rem = new.areas.shift_right(
                             [MemoryArea {
                                 base: at,
-                                size: self.areas[e - 1].base.add(self.areas[e - 1].size).data()
-                                    - at.data(),
+                                size: usize::try_from(
+                                        self.areas[e - 1].base.add(self.areas[e - 1].size).data_u64()
+                                            - at.data_u64(),
+                                    )
+                                    .expect("memory-area segment does not fit in usize"),
                             }; 1],
                         );
                         assert!(

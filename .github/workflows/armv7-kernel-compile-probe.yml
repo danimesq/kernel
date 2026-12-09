@@ -5,7 +5,7 @@ on:
     paths:
       - "Makefile"
       - "build.rs"
-      - "rmm/src/arch/**"
+      - "rmm/src/**"
       - "src/arch/**"
       - "src/context/**"
       - "syscall/**"
@@ -33,7 +33,27 @@ jobs:
           set -o pipefail
           cargo check --manifest-path syscall/Cargo.toml --target armv7a-none-eabi -Z build-std=core 2>&1 | tee armv7-syscall-check.log
 
+      - name: Check the RMM backend for AArch32
+        id: rmm_target_check
+        run: |
+          set -o pipefail
+          cargo check --manifest-path rmm/Cargo.toml --target armv7a-none-eabi -Z build-std=core 2>&1 | tee rmm-armv7-check.log
+
+      - name: Build the RMM backend for AArch32
+        id: rmm_target_build
+        run: |
+          set -o pipefail
+          cargo build --manifest-path rmm/Cargo.toml --lib --target armv7a-none-eabi -Z build-std=core 2>&1 | tee rmm-armv7-build.log
+
+      - name: Run RMM unit tests on the host
+        if: always()
+        id: rmm_tests
+        run: |
+          set -o pipefail
+          cargo test --manifest-path rmm/Cargo.toml --lib 2>&1 | tee rmm-tests.log
+
       - name: Attempt the real kernel check
+        if: always()
         id: kernel_check
         continue-on-error: true
         run: |
@@ -45,8 +65,20 @@ jobs:
         env:
           CHECK_OUTCOME: ${{ steps.kernel_check.outcome }}
           SYSCALL_OUTCOME: ${{ steps.syscall_check.outcome }}
+          RMM_TARGET_OUTCOME: ${{ steps.rmm_target_check.outcome }}
+          RMM_BUILD_OUTCOME: ${{ steps.rmm_target_build.outcome }}
+          RMM_TEST_OUTCOME: ${{ steps.rmm_tests.outcome }}
         run: |
           {
+            echo "## RMM AArch32 target check"
+            echo "RMM target compile result: $RMM_TARGET_OUTCOME"
+            echo
+            echo "## RMM AArch32 code generation"
+            echo "RMM target build result: $RMM_BUILD_OUTCOME"
+            echo
+            echo "## RMM host unit tests"
+            echo "RMM test result: $RMM_TEST_OUTCOME"
+            echo
             echo "## ARMv7 syscall ABI compile attempt"
             echo "Syscall crate result: $SYSCALL_OUTCOME"
             echo
@@ -56,7 +88,7 @@ jobs:
             else
               echo "The kernel type-check did not complete. Inspect the attached log for the current AArch32 blockers."
               echo
-              echo "This diagnostic job is intentionally non-gating while the RMM descriptor model and AArch32 context implementation are pending."
+              echo "The kernel compile attempt remains diagnostic until AArch32 context, exception, interrupt, and device integration are complete."
             fi
           } >> "$GITHUB_STEP_SUMMARY"
 
@@ -68,5 +100,8 @@ jobs:
           path: |
             armv7-kernel-check.log
             armv7-syscall-check.log
+            rmm-tests.log
+            rmm-armv7-check.log
+            rmm-armv7-build.log
           if-no-files-found: warn
           retention-days: 7
