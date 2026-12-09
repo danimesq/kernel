@@ -1,7 +1,4 @@
 //! ARMv7-A virtual-memory layout.
-//!
-//! User mappings occupy the lower 2 GiB. The kernel direct map occupies the
-//! upper 2 GiB, matching the LPAE backend's physical offset.
 
 /// Translation granule shift.
 pub const PAGE_SHIFT: usize = 12;
