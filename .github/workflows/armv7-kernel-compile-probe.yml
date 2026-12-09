@@ -1,4 +1,4 @@
-name: ARMv7 kernel compile attempt (diagnostic)
+name: ARMv7 kernel build and ELF validation
 
 on:
   pull_request:
@@ -18,7 +18,7 @@ permissions:
 
 jobs:
   armv7-kernel-check:
-    name: AArch32 kernel check (non-gating diagnostic)
+    name: AArch32 kernel build and ELF validation
     runs-on: ubuntu-24.04
     timeout-minutes: 45
 
@@ -52,7 +52,7 @@ jobs:
           set -o pipefail
           cargo test --manifest-path rmm/Cargo.toml --lib 2>&1 | tee rmm-tests.log
 
-      - name: Attempt the real kernel check
+      - name: Check the complete AArch32 kernel
         if: always()
         id: kernel_check
         continue-on-error: true
@@ -60,7 +60,7 @@ jobs:
           set -o pipefail
           make ARCH=armv7 check 2>&1 | tee armv7-kernel-check.log
 
-      - name: Link an AArch32 kernel image (diagnostic)
+      - name: Link the AArch32 kernel ELF
         if: always()
         id: kernel_build
         continue-on-error: true
@@ -79,11 +79,43 @@ jobs:
             -C link-arg=-z -C link-arg=max-page-size=0x1000 \
             --emit link=build/armv7/kernel.elf 2>&1 | tee armv7-kernel-build.log
 
+      - name: Validate ARM ELF metadata
+        if: always() && steps.kernel_build.outcome == 'success'
+        id: elf_inspect
+        run: |
+          set -euo pipefail
+          elf=build/armv7/kernel.elf
+          test -s "$elf"
+
+          {
+            echo "## ELF header"
+            readelf -h "$elf"
+            echo
+            echo "## Program headers"
+            readelf -l "$elf"
+            echo
+            echo "## Kernel entry symbol"
+            readelf -sW "$elf" | grep -E '[[:space:]]kstart$'
+          } | tee armv7-kernel-elf.txt
+
+          readelf -h "$elf" | grep -Eq 'Class:[[:space:]]+ELF32'
+          readelf -h "$elf" | grep -Eq 'Data:.*little endian'
+          readelf -h "$elf" | grep -Eq 'Machine:[[:space:]]+ARM'
+          readelf -l "$elf" | grep -q 'LOAD'
+
+          entry=$(readelf -h "$elf" | awk '/Entry point address:/ { print $4 }')
+          kstart=$(readelf -sW "$elf" | awk '$8 == "kstart" { print "0x" $2; exit }')
+          test -n "$entry"
+          test -n "$kstart"
+          test "$entry" = "$kstart"
+          echo "Validated ELF32 little-endian ARM image; entry point matches kstart ($entry)." | tee -a armv7-kernel-elf.txt
+
       - name: Explain the result
         if: always()
         env:
           CHECK_OUTCOME: ${{ steps.kernel_check.outcome }}
           BUILD_OUTCOME: ${{ steps.kernel_build.outcome }}
+          ELF_OUTCOME: ${{ steps.elf_inspect.outcome }}
           SYSCALL_OUTCOME: ${{ steps.syscall_check.outcome }}
           RMM_TARGET_OUTCOME: ${{ steps.rmm_target_check.outcome }}
           RMM_BUILD_OUTCOME: ${{ steps.rmm_target_build.outcome }}
@@ -99,32 +131,64 @@ jobs:
             echo "## RMM host unit tests"
             echo "RMM test result: $RMM_TEST_OUTCOME"
             echo
-            echo "## ARMv7 syscall ABI compile attempt"
+            echo "## ARMv7 syscall ABI compile"
             echo "Syscall crate result: $SYSCALL_OUTCOME"
             echo
-            echo "## ARMv7 kernel compile attempt"
+            echo "## ARMv7 kernel compile"
             echo "Kernel type-check result: $CHECK_OUTCOME"
             echo
-            echo "## ARMv7 kernel ELF link attempt"
+            echo "## ARMv7 kernel ELF link"
             echo "Kernel ELF link result: $BUILD_OUTCOME"
-            if [[ "$CHECK_OUTCOME" == "success" && "$BUILD_OUTCOME" == "success" ]]; then
-              echo "The AArch32 kernel type-check and ELF link completed. Hardware boot remains a separate gate."
+            echo
+            echo "## ARMv7 ELF metadata"
+            echo "ELF metadata validation result: $ELF_OUTCOME"
+            if [[ "$CHECK_OUTCOME" == "success" && "$BUILD_OUTCOME" == "success" && "$ELF_OUTCOME" == "success" ]]; then
+              echo "The AArch32 kernel type-check, ELF link, and ELF metadata validation completed. QEMU boot remains a separate gate."
             else
-              echo "One or more kernel compile/link stages did not complete. Inspect the attached logs for the remaining AArch32 blockers."
+              echo "One or more AArch32 compile/link/metadata stages did not complete. Inspect the attached evidence."
             fi
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Upload compiler log
+      - name: Upload ARMv7 build evidence
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: armv7-kernel-check-logs
+          name: armv7-kernel-build-evidence
           path: |
+            build/armv7/kernel.elf
             armv7-kernel-check.log
             armv7-kernel-build.log
+            armv7-kernel-elf.txt
             armv7-syscall-check.log
             rmm-tests.log
             rmm-armv7-check.log
             rmm-armv7-build.log
           if-no-files-found: warn
-          retention-days: 7
+          retention-days: 14
+
+      - name: Enforce AArch32 build gates
+        if: always()
+        env:
+          SYSCALL_OUTCOME: ${{ steps.syscall_check.outcome }}
+          RMM_TARGET_OUTCOME: ${{ steps.rmm_target_check.outcome }}
+          RMM_BUILD_OUTCOME: ${{ steps.rmm_target_build.outcome }}
+          RMM_TEST_OUTCOME: ${{ steps.rmm_tests.outcome }}
+          KERNEL_CHECK_OUTCOME: ${{ steps.kernel_check.outcome }}
+          KERNEL_BUILD_OUTCOME: ${{ steps.kernel_build.outcome }}
+          ELF_OUTCOME: ${{ steps.elf_inspect.outcome }}
+        run: |
+          set -euo pipefail
+          for result in \
+            "$SYSCALL_OUTCOME" \
+            "$RMM_TARGET_OUTCOME" \
+            "$RMM_BUILD_OUTCOME" \
+            "$RMM_TEST_OUTCOME" \
+            "$KERNEL_CHECK_OUTCOME" \
+            "$KERNEL_BUILD_OUTCOME" \
+            "$ELF_OUTCOME"; do
+            if [[ "$result" != "success" ]]; then
+              echo "::error::An AArch32 build gate did not pass (outcome: $result)."
+              exit 1
+            fi
+          done
+          echo "All AArch32 compile, link, and ELF metadata gates passed."
