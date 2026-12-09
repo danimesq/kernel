@@ -84,6 +84,9 @@ pub(crate) fn init_current_cpu() -> Result<()> {
     write32(interface, GICC_CTLR, 0);
     write32(interface, GICC_BPR, 0);
     write32(interface, GICC_PMR, 0xFF);
+    // SGI 0 (scheduler wakeups) and SGI 1 (TLB shootdowns) are per-CPU
+    // interrupts and must be enabled in the banked private-interrupt set.
+    write32(distributor, GICD_ISENABLER, (1 << 0) | (1 << 1));
     unsafe {
         core::arch::asm!("dsb sy", options(nostack, preserves_flags));
     }
