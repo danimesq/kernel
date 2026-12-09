@@ -119,7 +119,9 @@ jobs:
           entry_value=$((entry))
           (( entry_value >= 0x80000000 && entry_value < 0x100000000 ))
           kernel_offset=$(readelf -sW "$elf" | awk '$8 == "KERNEL_OFFSET" { print "0x" $2; exit }')
-          test "$kernel_offset" = "0xF0000000"
+          test -n "$kernel_offset"
+          kernel_offset_value=$((kernel_offset))
+          (( kernel_offset_value == 0xF0000000 ))
 
           echo "Validated ELF32 little-endian ARM image; kstart=$entry is in the kernel half and KERNEL_OFFSET=$kernel_offset." | tee -a armv7-kernel-elf.txt
 
