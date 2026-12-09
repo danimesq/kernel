@@ -56,14 +56,14 @@ impl<A: Arch> PageTable<A> {
     pub unsafe fn entry(&self, i: usize) -> Option<PageEntry<A>> {
         unsafe {
             let addr = self.entry_virt(i)?;
-            Some(PageEntry::from_data(A::read_entry(addr)))
+            Some(PageEntry::from_data_u64(A::read_entry(addr)))
         }
     }
 
     pub(super) unsafe fn set_entry(&mut self, i: usize, entry: PageEntry<A>) -> Option<()> {
         unsafe {
             let addr = self.entry_virt(i)?;
-            A::write_entry(addr, entry.data());
+            A::write_entry(addr, entry.data_u64());
             Some(())
         }
     }
@@ -107,7 +107,7 @@ impl<A: Arch> PageTable<A> {
             if let Some(entry) = unsafe { self.entry(i) }
                 && entry.present()
             {
-                f(format_args!("{}: {:X}", i, entry.data()));
+                f(format_args!("{}: {:X}", i, entry.data_u64()));
             }
         }
     }
