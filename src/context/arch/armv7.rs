@@ -22,7 +22,7 @@ use crate::{
 pub const KFX_ALIGN: usize = 16;
 
 pub fn new_kfx() -> Result<AlignedBox<[u8], { KFX_ALIGN }>> {
-    AlignedBox::try_zeroed_slice(crate::arch::kfx_size())
+    Ok(AlignedBox::try_zeroed_slice(crate::arch::kfx_size())?)
 }
 
 #[derive(Clone, Debug, Default)]
