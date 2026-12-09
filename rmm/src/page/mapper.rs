@@ -69,7 +69,7 @@ impl<A: Arch, F> PageMapper<A, F> {
                 (None, _) => return Some(f(&mut table, i)),
                 // leaf (large/huge page)
                 (Some(level), Some(entry))
-                    if A::entry_is_large(level, entry.data()) =>
+                    if A::entry_is_large(level, entry.data_u64()) =>
                 {
                     return Some(f(&mut table, i))
                 }
@@ -97,7 +97,7 @@ impl<A: Arch, F> PageMapper<A, F> {
                 let (new_phys, new_flags) = f(old_phys, old_flags)?;
                 // TODO: Higher-level PageEntry::new interface?
                 // TODO: check this can't break alignment for large/huge pages
-                let new_entry = PageEntry::try_new(new_phys.data_u64(), new_flags.data())?;
+                let new_entry = PageEntry::try_new_u64(new_phys.data_u64(), new_flags.data_u64())?;
                 p1.set_entry(i, new_entry)?;
                 Some((old_flags, old_phys, PageFlush::new(virt)))
             })
@@ -145,7 +145,7 @@ impl<A: Arch, F: FrameAllocator> PageMapper<A, F> {
                         let flags = A::ENTRY_FLAG_DEFAULT_TABLE_U64;
                         table.table().set_entry(
                             i,
-                            PageEntry::try_new(phys.data_u64(), flags)?,
+                            PageEntry::try_new_u64(phys.data_u64(), flags)?,
                         )?;
                     }
                 }
@@ -195,9 +195,9 @@ impl<A: Arch, F: FrameAllocator> PageMapper<A, F> {
                 return None;
             }
 
-            let mut entry = PageEntry::try_new(phys.data_u64(), flags.data())?;
+            let mut entry = PageEntry::try_new_u64(phys.data_u64(), flags.data_u64())?;
             if let Some(level_nz) = NonZeroU8::new(requested_level) {
-                entry = PageEntry::from_data(A::entry_set_large(level_nz, entry.data())?);
+                entry = PageEntry::from_data_u64(A::entry_set_large(level_nz, entry.data_u64())?);
             }
 
             let mut table = self.table();
@@ -213,7 +213,7 @@ impl<A: Arch, F: FrameAllocator> PageMapper<A, F> {
                     && let Some(level) = NonZeroU8::new(table.level().try_into().unwrap())
                 {
                     assert!(
-                        !A::entry_is_large(level, entry.data()),
+                        !A::entry_is_large(level, entry.data_u64()),
                         "trying to interpret huge page as subtable"
                     );
                 }
@@ -231,7 +231,7 @@ impl<A: Arch, F: FrameAllocator> PageMapper<A, F> {
                             };
                         table.set_entry(
                             i,
-                            PageEntry::try_new(next_phys.data_u64(), flags)?,
+                            PageEntry::try_new_u64(next_phys.data_u64(), flags)?,
                         )?;
                         table.next(i)?
                     }
@@ -290,7 +290,7 @@ unsafe fn unmap_phys_inner<A: Arch>(
                 return Some((entry.address().ok()?, 0, entry.flags()));
             }
             (Some(lvl), Some(entry))
-                if A::entry_is_large(lvl, entry.data()) =>
+                if A::entry_is_large(lvl, entry.data_u64()) =>
             {
                 table.set_entry(i, PageEntry::new(0, 0))?;
                 let entry = entry_opt?;
