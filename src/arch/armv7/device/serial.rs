@@ -1,3 +1,3 @@
-//! Serial device facade; early UART setup remains owned by dtb::serial.
+//! Serial device facade. Early UART setup remains owned by dtb::serial.
 
-pub use crate::devices::serial::COM1;
+pub use crate::dtb::serial::COM1;
