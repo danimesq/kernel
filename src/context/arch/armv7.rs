@@ -185,15 +185,23 @@ unsafe fn fp_save(regs: &mut FloatRegisters) {
         // preemption cannot leak floating-point state between processes.
         core::arch::asm!(
             ".fpu neon",
+            ".fpu neon",
             "vstmia {base}, {{d0-d15}}",
-            "add {scratch}, {base}, #128",
-            "vstmia {scratch}, {{d16-d31}}",
             "vmrs {scratch}, fpscr",
             "str {scratch}, [{base}, #256]",
             base = in(reg) base,
             scratch = lateout(reg) scratch,
             options(nostack, preserves_flags)
         );
+        if crate::arch::misc::has_d32() {
+            let high = base.add(128);
+            core::arch::asm!(
+                ".fpu neon",
+                "vstmia {high}, {{d16-d31}}",
+                high = in(reg) high,
+                options(nostack, preserves_flags)
+            );
+        }
     }
 }
 
@@ -204,15 +212,23 @@ unsafe fn fp_load(regs: &mut FloatRegisters) {
     unsafe {
         core::arch::asm!(
             ".fpu neon",
+            ".fpu neon",
             "ldr {scratch}, [{base}, #256]",
             "vmsr fpscr, {scratch}",
             "vldmia {base}, {{d0-d15}}",
-            "add {scratch}, {base}, #128",
-            "vldmia {scratch}, {{d16-d31}}",
             base = in(reg) base,
             scratch = lateout(reg) scratch,
             options(nostack, preserves_flags)
         );
+        if crate::arch::misc::has_d32() {
+            let high = base.add(128);
+            core::arch::asm!(
+                ".fpu neon",
+                "vldmia {high}, {{d16-d31}}",
+                high = in(reg) high,
+                options(nostack, preserves_flags)
+            );
+        }
     }
 }
 
