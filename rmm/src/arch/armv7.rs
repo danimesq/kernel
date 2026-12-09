@@ -11,6 +11,15 @@ use core::num::NonZeroU8;
 
 use crate::{Arch, PhysicalAddress, TableKind, VirtualAddress};
 
+// With TTBCR.T0SZ=0, TTBR0.BADDR occupies bits [39:5]. The ASID in
+// [55:48] and all reserved/alignment bits must not be treated as an address.
+const TTBR0_BASE_ADDRESS_MASK: u64 = 0x0000_00FF_FFFF_FFE0;
+
+#[inline(always)]
+const fn ttbr0_base_address(register: u64) -> PhysicalAddress {
+    PhysicalAddress::new_u64(register & TTBR0_BASE_ADDRESS_MASK)
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Armv7LpaeArch;
 
@@ -131,7 +140,7 @@ impl Arch for Armv7LpaeArch {
                 high = out(reg) high,
                 options(nostack, preserves_flags)
             );
-            return PhysicalAddress::new_u64(u64::from(low) | (u64::from(high) << 32));
+            return ttbr0_base_address(u64::from(low) | (u64::from(high) << 32));
         }
         #[cfg(not(target_arch = "arm"))]
         {
@@ -143,8 +152,14 @@ impl Arch for Armv7LpaeArch {
     unsafe fn set_table(_table_kind: TableKind, address: PhysicalAddress) {
         #[cfg(target_arch = "arm")]
         unsafe {
-            let low = address.data_u64() as u32;
-            let high = (address.data_u64() >> 32) as u32;
+            let table_base = address.data_u64();
+            assert_eq!(
+                table_base & !TTBR0_BASE_ADDRESS_MASK,
+                0,
+                "TTBR0 base must be 32-byte aligned and fit in the 40-bit LPAE address field"
+            );
+            let low = table_base as u32;
+            let high = (table_base >> 32) as u32;
             core::arch::asm!(
                 "dsb ishst",
                 "mcrr p15, 0, {low}, {high}, c2", // TTBR0; TTBCR.N must be zero.
@@ -157,6 +172,21 @@ impl Arch for Armv7LpaeArch {
         }
         #[cfg(not(target_arch = "arm"))]
         let _ = address;
+    }
+
+    fn phys_to_virt(phys: PhysicalAddress) -> VirtualAddress {
+        // PHYS_OFFSET maps PA [0, 2 GiB) into VA [0x80000000, 0xFFFFFFFF].
+        // Reject addresses outside this direct-map window instead of allowing
+        // AArch32 addition to wrap into the user half of the address space.
+        let virtual_address = phys
+            .data_u64()
+            .checked_add(Self::PHYS_OFFSET as u64)
+            .filter(|address| *address <= u64::from(u32::MAX))
+            .expect("physical address is outside the ARMv7 direct-map window");
+        VirtualAddress::new(
+            usize::try_from(virtual_address)
+                .expect("ARMv7 virtual address does not fit in usize"),
+        )
     }
 
     fn virt_is_valid(_address: VirtualAddress) -> bool {
@@ -181,32 +211,32 @@ mod tests {
     #[test]
     fn descriptor_preserves_40_bit_output_address() {
         let physical = 0xAB_1234_5000u64;
-        let entry = PageEntry::<Armv7LpaeArch>::try_new(
+        let entry = PageEntry::<Armv7LpaeArch>::try_new_u64(
             physical,
             Armv7LpaeArch::ENTRY_FLAG_DEFAULT_PAGE_U64,
         ).expect("aligned 40-bit address must fit LPAE");
         assert_eq!(entry.address().unwrap().data_u64(), physical);
-        assert_eq!(entry.data() >> 32, 0xAB);
+        assert_eq!(entry.data_u64() >> 32, 0xAB);
     }
 
     #[test]
     fn block_descriptor_uses_lpae_type_bit() {
-        let page = PageEntry::<Armv7LpaeArch>::try_new(
+        let page = PageEntry::<Armv7LpaeArch>::try_new_u64(
             0x4000_0000,
             Armv7LpaeArch::ENTRY_FLAG_DEFAULT_PAGE_U64,
         ).unwrap();
         let block = PageEntry::<Armv7LpaeArch>::from_data(
-            Armv7LpaeArch::entry_set_large(core::num::NonZeroU8::new(2).unwrap(), page.data()).unwrap()
+            Armv7LpaeArch::entry_set_large(core::num::NonZeroU8::new(2).unwrap(), page.data_u64()).unwrap()
         );
-        assert_eq!(block.data() & 0b11, 0b01);
-        assert!(Armv7LpaeArch::entry_is_large(core::num::NonZeroU8::new(2).unwrap(), block.data()));
-        assert!(!Armv7LpaeArch::entry_is_large(core::num::NonZeroU8::new(2).unwrap(), page.data()));
+        assert_eq!(block.data_u64() & 0b11, 0b01);
+        assert!(Armv7LpaeArch::entry_is_large(core::num::NonZeroU8::new(2).unwrap(), block.data_u64()));
+        assert!(!Armv7LpaeArch::entry_is_large(core::num::NonZeroU8::new(2).unwrap(), page.data_u64()));
     }
 
     #[test]
     fn descriptor_rejects_unaligned_and_over_40_bit_addresses() {
-        assert!(PageEntry::<Armv7LpaeArch>::try_new(0x1001, 0).is_none());
-        assert!(PageEntry::<Armv7LpaeArch>::try_new(1u64 << 40, 0).is_none());
+        assert!(PageEntry::<Armv7LpaeArch>::try_new_u64(0x1001, 0).is_none());
+        assert!(PageEntry::<Armv7LpaeArch>::try_new_u64(1u64 << 40, 0).is_none());
     }
 
     #[test]
@@ -219,5 +249,24 @@ mod tests {
     fn physical_address_round_trips_full_width() {
         let address = PhysicalAddress::new_u64(0xFF_FFFF_F000);
         assert_eq!(address.data_u64(), 0xFF_FFFF_F000);
+    }
+
+    #[test]
+    fn ttbr0_uses_only_the_lpae_base_address_field() {
+        let base = 0xAB_CDEF_0120u64;
+        let raw_ttbr0 =
+            (0xEFu64 << 56) | (0xA5u64 << 48) | (0x5Au64 << 40) | (base | 0x7);
+        assert_eq!(ttbr0_base_address(raw_ttbr0).data_u64(), base);
+    }
+
+    #[test]
+    fn direct_map_rejects_physical_addresses_outside_its_2gib_window() {
+        assert_eq!(
+            Armv7LpaeArch::phys_to_virt(PhysicalAddress::new_u64(0x7FFF_FFFF)).data(),
+            0xFFFF_FFFFusize,
+        );
+        assert!(std::panic::catch_unwind(|| {
+            Armv7LpaeArch::phys_to_virt(PhysicalAddress::new_u64(0x8000_0000))
+        }).is_err());
     }
 }
