@@ -139,7 +139,7 @@ impl DiscontiguousMemoryArea {
         };
 
         this.areas[..areas.len()].copy_from_slice(areas);
-        this.areas[..areas.len()].sort_unstable_by_key(|e| e.base.data());
+        this.areas[..areas.len()].sort_unstable_by_key(|e| e.base.data_u64());
         this.areas[0].size = this.areas[0].size - offset;
         this.areas[0].base = this.areas[0].base.add(offset);
         this
@@ -175,7 +175,10 @@ impl DiscontiguousMemoryArea {
                         && at >= new.areas[last].base
                         && at < new.areas[last].base.add(new.areas[last].size)
                     {
-                        new.areas[last].size = at.data() - new.areas[last].base.data();
+                        new.areas[last].size = usize::try_from(
+                            at.data_u64() - new.areas[last].base.data_u64(),
+                        )
+                        .expect("memory-area segment does not fit in usize");
                     }
                 } else {
                     if e != 0
@@ -185,8 +188,11 @@ impl DiscontiguousMemoryArea {
                         let rem = new.areas.shift_right(
                             [MemoryArea {
                                 base: at,
-                                size: self.areas[e - 1].base.add(self.areas[e - 1].size).data()
-                                    - at.data(),
+                                size: usize::try_from(
+                                        self.areas[e - 1].base.add(self.areas[e - 1].size).data_u64()
+                                            - at.data_u64(),
+                                    )
+                                    .expect("memory-area segment does not fit in usize"),
                             }; 1],
                         );
                         assert!(
