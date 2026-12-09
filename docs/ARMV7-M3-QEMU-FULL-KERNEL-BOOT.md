@@ -92,6 +92,38 @@ For the later H3 milestone, investigate QEMU's `orangepi-pc` machine. It models 
 
 ### M3.2 — Build a real bootable QEMU image
 
+#### ARMv7 high-half layout selected
+
+The provisional M1 linker address `0x40000000` is not a valid kernel virtual
+address for the current ARMv7 backend: `USER_END_OFFSET` is `0x80000000`,
+so that location belongs to the userspace half. The real kernel must execute
+above that boundary.
+
+The current layout is now:
+
+| Region | Virtual range | Purpose |
+| --- | --- | --- |
+| Userspace | `0x00000000–0x7FFFFFFF` | User address space |
+| Direct physical map | `0x80000000–0xDFFFFFFF` for 512 MiB board RAM | `VA = PA + 0x80000000` |
+| Kernel heap | starts at `0xE0000000` | Kernel heap |
+| Kernel ELF | starts at `0xF0000000` | Executable kernel alias |
+
+For QEMU M3 and the Orange Pi One memory profile, use 512 MiB RAM beginning
+at physical `0x40000000`. That physical range maps to
+`0xC0000000–0xDFFFFFFF`, leaving the heap and kernel-image windows free.
+QEMU's `orangepi-pc` model defaults to 1 GiB, so its memory size must be
+reduced when using it as an Orange Pi One memory-layout test.
+
+The kernel ELF remains a contiguous file buffer in physical RAM. The boot
+shim will reserve that buffer as `Kernel`, create its executable alias at
+`0xF0000000`, and enter the ELF's `kstart` address through that mapping.
+The regular physmap contains free areas, while the reserved kernel area is
+mapped separately by `startup::memory::map_memory`; these mappings must not
+be collapsed into one identity-map assumption.
+
+This corrects the provisional linker layout. It does not yet prove that the
+boot shim has created the required LPAE tables or that the kernel has booted.
+
 #### QEMU loader strategy found during implementation
 
 QEMU's generic loader can preload the kernel ELF as a raw byte buffer at a fixed guest physical address:
@@ -108,7 +140,7 @@ This resembles the existing Redox bootloader strategy: `load_to_memory` stores t
 
 The current QEMU smoke test observes the `virt` DTB at physical `0x40000000`; its separate smoke ELF is linked at `0x40200000`. The production kernel linker script still declares `KERNEL_OFFSET = 0x40000000`, which is provisional and cannot be reused blindly for this hand-off.
 
-The ARMv7 RMM backend defines `PHYS_OFFSET = 0x80000000` and maps physical addresses below 2 GiB at `VA = PA + PHYS_OFFSET`. The kernel startup code reads the environment and DTB through this direct-map alias, while `startup::memory::init` maps the contiguous kernel ELF buffer at the linker symbol `KERNEL_OFFSET`. Consequently, the linker virtual base and the physical address where the ELF bytes are loaded must be chosen as one contract. For a candidate raw load at `PA = 0x40200000`, the corresponding direct-map VA would be `0xC0200000`; this is a layout candidate, **not yet a tested linker change or boot result**.
+The ARMv7 RMM backend defines `PHYS_OFFSET = 0x80000000` and maps physical addresses below 2 GiB at `VA = PA + PHYS_OFFSET`. The kernel startup code reads the environment and DTB through this direct-map alias, while `startup::memory::init` maps the contiguous kernel ELF buffer at the linker symbol `KERNEL_OFFSET`. Consequently, the linker virtual base and the physical address where the ELF bytes are loaded must be chosen as one contract. For a raw load at `PA = 0x40200000`, the direct-map alias is `VA = 0xC0200000`; the executable kernel alias is separately mapped at `KERNEL_OFFSET = 0xF0000000`. The kernel linker script has now been updated to this high-half address, but the boot shim still needs to create both mappings before `kstart`.
 
 There is also an identity-mapping requirement: `kstart` dereferences the `KernelArgs*` passed in `r0`, and `register_bootloader_areas` reads the memory-area array by casting `areas_base` directly to a pointer. The initial LPAE tables must therefore keep the hand-off structure and memory-area array identity-accessible until the startup memory-map code has consumed them, while also mapping kernel, environment and FDT through the expected high-half/direct-map addresses.
 

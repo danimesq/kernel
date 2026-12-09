@@ -113,7 +113,15 @@ jobs:
           test -n "$entry"
           test -n "$kstart"
           test "$entry" = "$kstart"
-          echo "Validated ELF32 little-endian ARM image; entry point matches kstart ($entry)." | tee -a armv7-kernel-elf.txt
+
+          # ARMv7 userspace ends at 0x80000000. Kernel entry must remain in
+          # the high half, and this M3 layout uses the dedicated F0000000 image slot.
+          entry_value=$((entry))
+          (( entry_value >= 0x80000000 && entry_value < 0x100000000 ))
+          kernel_offset=$(readelf -sW "$elf" | awk '$8 == "KERNEL_OFFSET" { print "0x" $2; exit }')
+          test "$kernel_offset" = "0xF0000000"
+
+          echo "Validated ELF32 little-endian ARM image; kstart=$entry is in the kernel half and KERNEL_OFFSET=$kernel_offset." | tee -a armv7-kernel-elf.txt
 
       - name: Install QEMU ARM system emulator
         if: always()
