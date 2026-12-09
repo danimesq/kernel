@@ -225,7 +225,7 @@ mod tests {
             0x4000_0000,
             Armv7LpaeArch::ENTRY_FLAG_DEFAULT_PAGE_U64,
         ).unwrap();
-        let block = PageEntry::<Armv7LpaeArch>::from_data(
+        let block = PageEntry::<Armv7LpaeArch>::from_data_u64(
             Armv7LpaeArch::entry_set_large(core::num::NonZeroU8::new(2).unwrap(), page.data_u64()).unwrap()
         );
         assert_eq!(block.data_u64() & 0b11, 0b01);
@@ -260,13 +260,30 @@ mod tests {
     }
 
     #[test]
-    fn direct_map_rejects_physical_addresses_outside_its_2gib_window() {
+    fn direct_map_accepts_the_last_address_in_its_2gib_window() {
         assert_eq!(
             Armv7LpaeArch::phys_to_virt(PhysicalAddress::new_u64(0x7FFF_FFFF)).data(),
             0xFFFF_FFFFusize,
         );
-        assert!(std::panic::catch_unwind(|| {
-            Armv7LpaeArch::phys_to_virt(PhysicalAddress::new_u64(0x8000_0000))
-        }).is_err());
+    }
+
+    #[test]
+    #[should_panic(expected = "physical address is outside the ARMv7 direct-map window")]
+    fn direct_map_rejects_physical_addresses_outside_its_2gib_window() {
+        Armv7LpaeArch::phys_to_virt(PhysicalAddress::new_u64(0x8000_0000));
+    }
+
+    #[test]
+    fn pointer_sized_page_api_remains_compatible() {
+        let entry = PageEntry::<Armv7LpaeArch>::try_new(
+            0x4000usize,
+            Armv7LpaeArch::ENTRY_FLAG_DEFAULT_PAGE,
+        ).expect("the original usize API must remain usable");
+        assert_eq!(entry.address().unwrap().data_u64(), 0x4000);
+
+        let flags = unsafe { PageFlags::<Armv7LpaeArch>::from_data(1usize) }
+            .custom_flag(1usize << 6, true);
+        assert!(flags.has_flag(1usize << 6));
+        assert_eq!(flags.data(), 1usize | (1usize << 6));
     }
 }
