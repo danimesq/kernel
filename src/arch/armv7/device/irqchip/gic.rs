@@ -19,6 +19,8 @@ const GICD_CTLR: u32 = 0x000;
 const GICD_TYPER: u32 = 0x004;
 const GICD_ISENABLER: u32 = 0x100;
 const GICD_ICENABLER: u32 = 0x180;
+const GICD_ICPENDR: u32 = 0x280;
+const GICD_ICACTIVER: u32 = 0x380;
 const GICD_IPRIORITYR: u32 = 0x400;
 const GICD_ITARGETSR: u32 = 0x800;
 const GICD_ICFGR: u32 = 0xC00;
@@ -83,14 +85,24 @@ pub(crate) fn init_current_cpu() -> Result<()> {
 
     write32(interface, GICC_CTLR, 0);
     write32(interface, GICC_BPR, 0);
+
+    // Reset banked SGI/PPI state left by firmware before enabling local IRQs.
+    write32(distributor, GICD_ICENABLER, u32::MAX);
+    write32(distributor, GICD_ICPENDR, u32::MAX);
+    write32(distributor, GICD_ICACTIVER, u32::MAX);
+    for irq in (0..32).step_by(4) {
+        write32(distributor, GICD_IPRIORITYR + irq, 0xA0A0_A0A0);
+    }
+
     write32(interface, GICC_PMR, 0xFF);
-    // SGI 0 (scheduler wakeups) and SGI 1 (TLB shootdowns) are per-CPU
-    // interrupts and must be enabled in the banked private-interrupt set.
-    write32(distributor, GICD_ISENABLER, (1 << 0) | (1 << 1));
     unsafe {
         core::arch::asm!("dsb sy", options(nostack, preserves_flags));
     }
     write32(interface, GICC_CTLR, 1);
+
+    // SGI 0 (scheduler wakeups) and SGI 1 (TLB shootdowns) are enabled only
+    // after the banked private-interrupt state has been reset.
+    write32(distributor, GICD_ISENABLER, (1 << 0) | (1 << 1));
 
     let mask = cpu_target_mask(distributor);
     crate::percpu::PercpuBlock::current()
