@@ -60,10 +60,30 @@ jobs:
           set -o pipefail
           make ARCH=armv7 check 2>&1 | tee armv7-kernel-check.log
 
+      - name: Link an AArch32 kernel image (diagnostic)
+        if: always()
+        id: kernel_build
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          mkdir -p build/armv7
+          cargo rustc \
+            --bin kernel \
+            --manifest-path Cargo.toml \
+            --target armv7a-none-eabi \
+            --release \
+            -Z build-std=core,alloc -Zbuild-std-features=compiler-builtins-mem \
+            --features= \
+            -- \
+            -C link-arg=-T -C link-arg=linkers/armv7.ld \
+            -C link-arg=-z -C link-arg=max-page-size=0x1000 \
+            --emit link=build/armv7/kernel.elf 2>&1 | tee armv7-kernel-build.log
+
       - name: Explain the result
         if: always()
         env:
           CHECK_OUTCOME: ${{ steps.kernel_check.outcome }}
+          BUILD_OUTCOME: ${{ steps.kernel_build.outcome }}
           SYSCALL_OUTCOME: ${{ steps.syscall_check.outcome }}
           RMM_TARGET_OUTCOME: ${{ steps.rmm_target_check.outcome }}
           RMM_BUILD_OUTCOME: ${{ steps.rmm_target_build.outcome }}
@@ -83,12 +103,14 @@ jobs:
             echo "Syscall crate result: $SYSCALL_OUTCOME"
             echo
             echo "## ARMv7 kernel compile attempt"
-            if [[ "$CHECK_OUTCOME" == "success" ]]; then
-              echo "The kernel type-check completed. This is compile evidence only; ELF linking and boot are separate gates."
+            echo "Kernel type-check result: $CHECK_OUTCOME"
+            echo
+            echo "## ARMv7 kernel ELF link attempt"
+            echo "Kernel ELF link result: $BUILD_OUTCOME"
+            if [[ "$CHECK_OUTCOME" == "success" && "$BUILD_OUTCOME" == "success" ]]; then
+              echo "The AArch32 kernel type-check and ELF link completed. Hardware boot remains a separate gate."
             else
-              echo "The kernel type-check did not complete. Inspect the attached log for the current AArch32 blockers."
-              echo
-              echo "The kernel compile attempt remains diagnostic until AArch32 context, exception, interrupt, and device integration are complete."
+              echo "One or more kernel compile/link stages did not complete. Inspect the attached logs for the remaining AArch32 blockers."
             fi
           } >> "$GITHUB_STEP_SUMMARY"
 
@@ -99,6 +121,7 @@ jobs:
           name: armv7-kernel-check-logs
           path: |
             armv7-kernel-check.log
+            armv7-kernel-build.log
             armv7-syscall-check.log
             rmm-tests.log
             rmm-armv7-check.log
