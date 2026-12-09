@@ -5,6 +5,7 @@
 //! plus a GICv2-compatible interrupt controller.
 
 pub mod consts;
+pub mod debug;
 pub mod device;
 pub mod interrupt;
 pub mod ipi;
