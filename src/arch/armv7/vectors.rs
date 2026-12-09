@@ -96,8 +96,20 @@ __armv7_data_abort_vector:
     ldr r1, [sp, #60]
     sub r1, r1, #8
     str r1, [sp, #60]
+    // Kernel-mode aborts must preserve the active SVC stack/LR. For
+    // user-mode aborts, capture the banked user SP/LR instead.
+    ldr r1, [sp, #64]
+    and r2, r1, #0x1f
+    cmp r2, #0x13
+    beq 6f
     add r0, sp, #52
     stmia r0, {sp, lr}^
+    b 7f
+6:
+    add r0, sp, #72
+    str r0, [sp, #52]
+    str lr, [sp, #56]
+7:
     mov r0, sp
     bl __armv7_data_abort_dispatch
     b __armv7_exception_return
@@ -114,8 +126,20 @@ __armv7_prefetch_abort_vector:
     ldr r1, [sp, #60]
     sub r1, r1, #4
     str r1, [sp, #60]
+    // Preserve SVC SP/LR for kernel usercopy faults; otherwise save
+    // the banked user SP/LR used by the exception return path.
+    ldr r1, [sp, #64]
+    and r2, r1, #0x1f
+    cmp r2, #0x13
+    beq 8f
     add r0, sp, #52
     stmia r0, {sp, lr}^
+    b 9f
+8:
+    add r0, sp, #72
+    str r0, [sp, #52]
+    str lr, [sp, #56]
+9:
     mov r0, sp
     bl __armv7_prefetch_abort_dispatch
     b __armv7_exception_return
