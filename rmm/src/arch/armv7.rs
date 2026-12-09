@@ -11,7 +11,7 @@ use core::num::NonZeroU8;
 
 use crate::{Arch, PhysicalAddress, TableKind, VirtualAddress};
 
-// With TTBCR.T0SZ=0, TTBR0.BADDR occupies bits [39:5]. The ASID in
+// With TTBCR.EAE=1 and TTBCR.N=0, TTBR0.BADDR occupies bits [39:5]. The ASID in
 // [55:48] and all reserved/alignment bits must not be treated as an address.
 const TTBR0_BASE_ADDRESS_MASK: u64 = 0x0000_00FF_FFFF_FFE0;
 
