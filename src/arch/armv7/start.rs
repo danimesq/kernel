@@ -93,7 +93,7 @@ unsafe extern "C" fn start(args_ptr: *const KernelArgs) -> ! {
             paging::init();
             let bump_allocator = crate::startup::memory::init(&args, None, None);
 
-            let mut mapper =
+            let mut mapper: rmm::PageMapper<crate::arch::CurrentRmmArch, _> =
                 rmm::PageMapper::current(rmm::TableKind::Kernel, bump_allocator);
             crate::memory::init_mm(mapper.allocator_mut());
 
