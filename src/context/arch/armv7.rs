@@ -5,7 +5,7 @@
 //! user-visible registers are kept in the exception frame on the context's
 //! kernel stack.
 
-use core::{mem::offset_of, ptr};
+use core::{mem::{offset_of, size_of}, ptr};
 use rmm::{Arch, VirtualAddress};
 use spin::Once;
 use syscall::{error::*, EnvRegisters, FloatRegisters, Result};
