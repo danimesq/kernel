@@ -44,9 +44,9 @@ impl<A: Arch> PageEntry<A> {
             return None;
         }
 
-        Some(Self::from_data_u64(
-            (page_number << A::ENTRY_ADDRESS_SHIFT) | flags,
-        ))
+        Some(unsafe {
+            Self::from_data_u64((page_number << A::ENTRY_ADDRESS_SHIFT) | flags)
+        })
     }
 
     /// Construct a descriptor from the original pointer-sized representation.
@@ -55,7 +55,7 @@ impl<A: Arch> PageEntry<A> {
     /// pointer width, as is required by ARMv7 LPAE.
     #[inline(always)]
     pub unsafe fn from_data(data: usize) -> Self {
-        Self::from_data_u64(data as u64)
+        unsafe { Self::from_data_u64(data as u64) }
     }
 
     /// Construct a descriptor from its complete architectural representation.
