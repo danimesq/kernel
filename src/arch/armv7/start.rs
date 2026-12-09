@@ -1,6 +1,6 @@
 //! AArch32 kernel entry and primary-CPU bootstrap.
 
-use core::{cell::SyncUnsafeCell, slice};
+use core::{cell::SyncUnsafeCell, mem::size_of, slice};
 
 use crate::{
     allocator,
@@ -88,9 +88,10 @@ unsafe extern "C" fn start(args_ptr: *const KernelArgs) -> ! {
             info!("Redox OS starting on AArch32...");
             args.print();
 
-            // Build the early physical allocator and finalize kernel mappings.
-            let bump_allocator = crate::startup::memory::init(&args, None, None);
+            // Validate the bootloader's LPAE regime and install MAIR
+            // before RMM creates or changes any page-table mappings.
             paging::init();
+            let bump_allocator = crate::startup::memory::init(&args, None, None);
 
             let mut mapper =
                 rmm::PageMapper::current(rmm::TableKind::Kernel, bump_allocator);
