@@ -37,7 +37,7 @@ impl<A: Arch> PageFlags<A> {
     /// Construct flags using the original pointer-sized API.
     #[inline(always)]
     pub unsafe fn from_data(data: usize) -> Self {
-        Self::from_data_u64(data as u64)
+        unsafe { Self::from_data_u64(data as u64) }
     }
 
     /// Construct flags from the complete 64-bit descriptor value.
