@@ -2,6 +2,9 @@
 #![allow(clippy::new_without_default)]
 #![feature(slice_shift)]
 
+#[cfg(test)]
+extern crate std;
+
 use core::ops::AddAssign;
 
 pub use crate::{allocator::*, arch::*, page::*};
