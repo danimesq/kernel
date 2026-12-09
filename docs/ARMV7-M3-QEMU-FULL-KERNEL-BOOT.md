@@ -84,13 +84,33 @@ For the later H3 milestone, investigate QEMU's `orangepi-pc` machine. It models 
 
 ### M3.1 — Freeze and verify the hand-off ABI
 
-1. The current bootloader's generic producer already creates this layout. [Bootloader PR #1](https://github.com/danimesq/bootloader/pull/1) renames the architecture-neutral hardware-description fields and adds matching compile-time ABI assertions.
-2. The kernel now asserts all twelve field offsets, total size and alignment, as well as the memory-area record layout and shared enum values.
-3. Still determine the physical-vs-virtual address contract for each AArch32 range and prove that the pointer passed in `r0` is mapped at entry.
+1. [Bootloader PR #1](https://github.com/danimesq/bootloader/pull/1) renames the architecture-neutral hardware-description fields and adds compile-time assertions matching the generic producer's 96-byte layout.
+2. This PR adds matching assertions for all twelve `KernelArgs` field offsets, total size/alignment, the 24-byte memory-area record and shared enum values.
+3. The AArch32 producer must still place the `KernelArgs*` and memory-area array where the initial identity mapping can reach them, and supply physical addresses for the regions consumed through the direct map.
 4. Add the smallest maintainable AArch32 loader/boot-shim path and configure LPAE, TTBR0, MAIR, cache coherency and the required identity/physical-offset mappings.
 5. Record the required SVC mode, CPSR state, translation regime and mapping lifetime.
 
 ### M3.2 — Build a real bootable QEMU image
+
+#### QEMU loader strategy found during implementation
+
+QEMU's generic loader can preload the kernel ELF as a raw byte buffer at a fixed guest physical address:
+
+```sh
+-device loader,file=kernel.elf,addr=<kernel-physical-base>,force-raw=on
+```
+
+When `cpu-num` is omitted, the generic loader writes into CPU 0's address space without changing the CPU's program counter. A separate boot-shim ELF can therefore be selected as the boot image, while the actual kernel ELF stays resident as data. Supplying `cpu-num` to a loader file also sets that CPU's PC to the executable entry point, so it should be reserved for the shim. See the [QEMU Generic Loader documentation](https://qemu.readthedocs.io/en/master/system/generic-loader.html).
+
+This resembles the existing Redox bootloader strategy: `load_to_memory` stores the complete ELF file in a contiguous allocation, `elf_entry` reads its entry address, and the AArch64 paging path maps the kernel file buffer at the linker-provided `KERNEL_OFFSET`. The AArch32 shim can use the same contract instead of asking QEMU to interpret the kernel's PT_LOAD segments.
+
+#### Address-layout constraint
+
+The current QEMU smoke test observes the `virt` DTB at physical `0x40000000`; its separate smoke ELF is linked at `0x40200000`. The production kernel linker script still declares `KERNEL_OFFSET = 0x40000000`, which is provisional and cannot be reused blindly for this hand-off.
+
+The ARMv7 RMM backend defines `PHYS_OFFSET = 0x80000000` and maps physical addresses below 2 GiB at `VA = PA + PHYS_OFFSET`. The kernel startup code reads the environment and DTB through this direct-map alias, while `startup::memory::init` maps the contiguous kernel ELF buffer at the linker symbol `KERNEL_OFFSET`. Consequently, the linker virtual base and the physical address where the ELF bytes are loaded must be chosen as one contract. For a candidate raw load at `PA = 0x40200000`, the corresponding direct-map VA would be `0xC0200000`; this is a layout candidate, **not yet a tested linker change or boot result**.
+
+There is also an identity-mapping requirement: `kstart` dereferences the `KernelArgs*` passed in `r0`, and `register_bootloader_areas` reads the memory-area array by casting `areas_base` directly to a pointer. The initial LPAE tables must therefore keep the hand-off structure and memory-area array identity-accessible until the startup memory-map code has consumed them, while also mapping kernel, environment and FDT through the expected high-half/direct-map addresses.
 
 1. Decide whether QEMU should load the kernel directly or boot a small firmware/bootloader image that loads the kernel. Prefer the real Redox bootloader path if it can satisfy the contract.
 2. Supply a valid DTB, memory map, environment, stack and bootstrap/initfs region.
@@ -167,8 +187,8 @@ Proposed scope:
 ## 🌈 Continuation checklist for the next work session
 
 - [ ] Read this document first and keep PR #7 scoped to M3.
-- [ ] Inspect the bootloader repository/source for the actual AArch32 hand-off implementation.
-- [ ] Confirm the `KernelArgs` ABI and memory-map producer rather than guessing.
+- [x] Inspect the bootloader repository/source: the generic producer is present, but no AArch32 backend exists yet.
+- [x] Freeze the `KernelArgs` ABI and memory-map layout with matching compile-time assertions in both PRs.
 - [ ] Inspect the complete DTB parser and early UART selection path.
 - [ ] Choose the first full-kernel QEMU machine and establish its boot method.
 - [ ] Implement the smallest real boot path, then run it locally/CI.
