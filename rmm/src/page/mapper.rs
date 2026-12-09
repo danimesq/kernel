@@ -95,8 +95,13 @@ impl<A: Arch, F> PageMapper<A, F> {
                 let old_phys = old_entry.address().ok()?;
                 let old_flags = old_entry.flags();
                 let (new_phys, new_flags) = f(old_phys, old_flags)?;
-                // TODO: Higher-level PageEntry::new interface?
-                // TODO: check this can't break alignment for large/huge pages
+                // A remapped block must retain the alignment required by its
+                // translation level (1 GiB at L1, 2 MiB at L2, 4 KiB at L3).
+                let required_align = A::PAGE_SHIFT + p1.level() * A::PAGE_ENTRY_SHIFT;
+                let alignment_mask = (1u64 << required_align) - 1;
+                if new_phys.data_u64() & alignment_mask != 0 {
+                    return None;
+                }
                 let new_entry = PageEntry::try_new_u64(new_phys.data_u64(), new_flags.data_u64())?;
                 p1.set_entry(i, new_entry)?;
                 Some((old_flags, old_phys, PageFlush::new(virt)))
@@ -180,6 +185,10 @@ impl<A: Arch, F: FrameAllocator> PageMapper<A, F> {
             // TODO: verify flags have correct bits, and that these are valid for the specific
             // level
 
+            if usize::from(requested_level) >= A::PAGE_LEVELS {
+                return None;
+            }
+
             let required_align = A::PAGE_SHIFT + usize::from(requested_level) * A::PAGE_ENTRY_SHIFT;
             assert_eq!(
                 (virt.data() >> required_align) << required_align,
@@ -191,9 +200,6 @@ impl<A: Arch, F: FrameAllocator> PageMapper<A, F> {
                 phys.data_u64(),
                 "unaligned physical address"
             );
-            if usize::from(requested_level) >= A::PAGE_LEVELS {
-                return None;
-            }
 
             let mut entry = PageEntry::try_new_u64(phys.data_u64(), flags.data_u64())?;
             if let Some(level_nz) = NonZeroU8::new(requested_level) {
