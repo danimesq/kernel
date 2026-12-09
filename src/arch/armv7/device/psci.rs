@@ -35,7 +35,7 @@ fn invoke_with(conduit: Conduit, function: u32, a0: u32, a1: u32, a2: u32) -> i3
     unsafe {
         match conduit {
             Conduit::Hvc => core::arch::asm!(
-                "hvc #0",
+                ".inst 0xE1400070", // HVC #0, A32 encoding A1.
                 inout("r0") r0,
                 inout("r1") r1 => _,
                 inout("r2") r2 => _,
