@@ -23,6 +23,7 @@ pub(crate) fn dispatch() {
     if let Some(virq) = virq.filter(|virq| *virq < 1024) {
         unsafe { IRQ_CHIP.trigger_virq(virq as u32, &mut token) };
     } else if hwirq < 1020 {
+        // IDs 1020..1023 are special/spurious GIC values and must not be EOI'd.
         irqchip::end_root(raw_iar);
     }
 }
