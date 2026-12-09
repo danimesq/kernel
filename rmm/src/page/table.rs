@@ -92,8 +92,8 @@ impl<A: Arch> PageTable<A> {
 
         unsafe {
             let next_phys = self.entry(i)?.address().ok()?;
-            // Page-table memory must be directly addressable by this execution state.
-            usize::try_from(next_phys.data_u64()).ok()?;
+            // Validate the actual direct-map conversion, not just usize width.
+            let _ = A::phys_to_virt(next_phys);
             Some(PageTable::new(
                 self.entry_base(i)?,
                 next_phys,
