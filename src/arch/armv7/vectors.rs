@@ -47,9 +47,9 @@ __armv7_svc_vector:
     sub sp, sp, #4
     srsdb sp!, #0x13
     sub sp, sp, #60
-    stmia sp, {r0-r12}
+    stmia sp, {{r0-r12}}
     add r0, sp, #52
-    stmia r0, {sp, lr}^
+    stmia r0, {{sp, lr}}^
     mov r0, sp
     bl __armv7_svc_dispatch
     b __armv7_exception_return
@@ -64,7 +64,7 @@ __armv7_irq_vector:
     srsdb sp!, #0x13
     cps #0x13
     sub sp, sp, #60
-    stmia sp, {r0-r12}
+    stmia sp, {{r0-r12}}
     ldr r1, [sp, #60]
     sub r1, r1, #4
     str r1, [sp, #60]
@@ -73,7 +73,7 @@ __armv7_irq_vector:
     cmp r2, #0x13
     beq 1f
     add r0, sp, #52
-    stmia r0, {sp, lr}^
+    stmia r0, {{sp, lr}}^
     b 2f
 1:
     add r0, sp, #72
@@ -92,7 +92,7 @@ __armv7_data_abort_vector:
     srsdb sp!, #0x13
     cps #0x13
     sub sp, sp, #60
-    stmia sp, {r0-r12}
+    stmia sp, {{r0-r12}}
     ldr r1, [sp, #60]
     sub r1, r1, #8
     str r1, [sp, #60]
@@ -103,7 +103,7 @@ __armv7_data_abort_vector:
     cmp r2, #0x13
     beq 6f
     add r0, sp, #52
-    stmia r0, {sp, lr}^
+    stmia r0, {{sp, lr}}^
     b 7f
 6:
     add r0, sp, #72
@@ -122,7 +122,7 @@ __armv7_prefetch_abort_vector:
     srsdb sp!, #0x13
     cps #0x13
     sub sp, sp, #60
-    stmia sp, {r0-r12}
+    stmia sp, {{r0-r12}}
     ldr r1, [sp, #60]
     sub r1, r1, #4
     str r1, [sp, #60]
@@ -133,7 +133,7 @@ __armv7_prefetch_abort_vector:
     cmp r2, #0x13
     beq 8f
     add r0, sp, #52
-    stmia r0, {sp, lr}^
+    stmia r0, {{sp, lr}}^
     b 9f
 8:
     add r0, sp, #72
@@ -154,7 +154,7 @@ __armv7_exception_return:
     cmp r2, #0x13
     beq 3f
     add r0, r12, #52
-    ldmia r0, {sp, lr}^
+    ldmia r0, {{sp, lr}}^
     add sp, sp, #72
     b 4f
 3:
@@ -165,7 +165,7 @@ __armv7_exception_return:
     ldr r3, [r12, #52]
     mov sp, r3
 4:
-    ldmia r12, {r0-r11}
+    ldmia r12, {{r0-r11}}
     ldr r12, [r12, #48]
     ldr lr, =__armv7_svc_return_trampoline
     movs pc, lr
