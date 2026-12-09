@@ -158,14 +158,26 @@ __armv7_exception_return:
     add sp, sp, #72
     b 4f
 3:
-    ldr r2, [r12, #56]
+    // Returning to SVC mode is a same-privilege exception return. The
+    // exception PC and the interrupted SVC LR are both live values, so use
+    // a tiny SVC-mode trampoline to restore LR and branch without clobbering
+    // any general-purpose register.
     ldr r3, [r12, #52]
     mov sp, r3
-    mov lr, r2
 4:
     ldmia r12, {r0-r11}
     ldr r12, [r12, #48]
+    ldr lr, =__armv7_svc_return_trampoline
     movs pc, lr
+
+    // After SPSR_svc has been restored and SVC SP points to the interrupted
+    // stack top, the frame is still at SP-72. Its LR/PC slots are SP-16/-12.
+    // Loading PC directly preserves r0-r12 and honors the saved instruction
+    // state while restoring the interrupted kernel LR first.
+    .global __armv7_svc_return_trampoline
+__armv7_svc_return_trampoline:
+    ldr lr, [sp, #-16]
+    ldr pc, [sp, #-12]
 
 __armv7_exception_halt:
     cpsid if
