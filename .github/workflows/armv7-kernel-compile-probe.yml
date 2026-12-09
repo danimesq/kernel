@@ -39,6 +39,12 @@ jobs:
           set -o pipefail
           cargo check --manifest-path rmm/Cargo.toml --target armv7a-none-eabi -Z build-std=core 2>&1 | tee rmm-armv7-check.log
 
+      - name: Build the RMM backend for AArch32
+        id: rmm_target_build
+        run: |
+          set -o pipefail
+          cargo build --manifest-path rmm/Cargo.toml --lib --target armv7a-none-eabi -Z build-std=core 2>&1 | tee rmm-armv7-build.log
+
       - name: Run RMM unit tests on the host
         if: always()
         id: rmm_tests
@@ -60,11 +66,15 @@ jobs:
           CHECK_OUTCOME: ${{ steps.kernel_check.outcome }}
           SYSCALL_OUTCOME: ${{ steps.syscall_check.outcome }}
           RMM_TARGET_OUTCOME: ${{ steps.rmm_target_check.outcome }}
+          RMM_BUILD_OUTCOME: ${{ steps.rmm_target_build.outcome }}
           RMM_TEST_OUTCOME: ${{ steps.rmm_tests.outcome }}
         run: |
           {
             echo "## RMM AArch32 target check"
             echo "RMM target compile result: $RMM_TARGET_OUTCOME"
+            echo
+            echo "## RMM AArch32 code generation"
+            echo "RMM target build result: $RMM_BUILD_OUTCOME"
             echo
             echo "## RMM host unit tests"
             echo "RMM test result: $RMM_TEST_OUTCOME"
@@ -92,5 +102,6 @@ jobs:
             armv7-syscall-check.log
             rmm-tests.log
             rmm-armv7-check.log
+            rmm-armv7-build.log
           if-no-files-found: warn
           retention-days: 7
