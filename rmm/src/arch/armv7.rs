@@ -104,7 +104,7 @@ impl Arch for Armv7LpaeArch {
                 "mcr p15, 0, {address}, c8, c7, 1",
                 "dsb ish",
                 "isb",
-                address = in(reg) address.data(),
+                address = in(reg) (address.data() >> Self::PAGE_SHIFT),
                 options(nostack, preserves_flags)
             );
         }
@@ -242,7 +242,7 @@ mod tests {
     #[test]
     fn page_flags_include_privileged_and_unprivileged_xn() {
         let flags = PageFlags::<Armv7LpaeArch>::new();
-        assert_eq!(flags.data() & ((1u64 << 53) | (1u64 << 54)), (1u64 << 53) | (1u64 << 54));
+        assert_eq!(flags.data_u64() & ((1u64 << 53) | (1u64 << 54)), (1u64 << 53) | (1u64 << 54));
     }
 
     #[test]
