@@ -21,10 +21,20 @@ SECTIONS
     .rodata : ALIGN(4096) {
         __rodata_start = .;
         *(.rodata*)
-        *(.ARM.extab*)
-        *(.ARM.exidx*)
         . = ALIGN(4096);
         __rodata_end = .;
+    }
+
+    /* ARM EHABI tables have dedicated ELF section types. In particular,
+     * .ARM.exidx is SHT_ARM_EXIDX and cannot be merged into .rodata. */
+    .ARM.extab : ALIGN(4) {
+        *(.ARM.extab* .gnu.linkonce.armextab.*)
+    }
+
+    .ARM.exidx : ALIGN(4) {
+        __exidx_start = .;
+        *(.ARM.exidx* .gnu.linkonce.armexidx.*)
+        __exidx_end = .;
     }
 
     .data : ALIGN(4096) {
