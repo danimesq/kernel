@@ -20,6 +20,15 @@ const fn ttbr0_base_address(register: u64) -> PhysicalAddress {
     PhysicalAddress::new_u64(register & TTBR0_BASE_ADDRESS_MASK)
 }
 
+/// Build the AArch32 TLBI-by-MVA operand. The MVA occupies [31:12],
+/// [11:8] is SBZ, and the current backend uses ASID 0 because it does
+/// not yet manage address-space identifiers.
+#[inline(always)]
+fn tlbi_mva_operand(address: VirtualAddress) -> u32 {
+    u32::try_from(address.data() & !(Armv7LpaeArch::PAGE_SIZE - 1))
+        .expect("AArch32 virtual address does not fit in a TLBI operand")
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Armv7LpaeArch;
 
@@ -104,7 +113,7 @@ impl Arch for Armv7LpaeArch {
                 "mcr p15, 0, {address}, c8, c7, 1",
                 "dsb ish",
                 "isb",
-                address = in(reg) (address.data() >> Self::PAGE_SHIFT),
+                address = in(reg) tlbi_mva_operand(address),
                 options(nostack, preserves_flags)
             );
         }
@@ -257,6 +266,14 @@ mod tests {
         let raw_ttbr0 =
             (0xEFu64 << 56) | (0xA5u64 << 48) | (0x5Au64 << 40) | (base | 0x7);
         assert_eq!(ttbr0_base_address(raw_ttbr0).data_u64(), base);
+    }
+
+    #[test]
+    fn tlbi_operand_keeps_the_mva_in_bits_31_to_12_and_clears_asid() {
+        assert_eq!(
+            tlbi_mva_operand(VirtualAddress::new(0x8123_4567)),
+            0x8123_4000,
+        );
     }
 
     #[test]
