@@ -226,6 +226,61 @@ Proposed scope:
 - [ ] Implement the smallest real boot path, then run it locally/CI.
 - [ ] Keep M4/H3-QEMU and M5/SD-MMC planning documented here, without pulling those drivers into M3.
 
+## 🌈 Handoff note — 2026-12-09 18:13 BRT
+
+This is the exact stopping point for the next implementation session. The code was intentionally left unchanged after the last investigation; this note records the findings and the next concrete work.
+
+### What is already green
+
+- Kernel PR #7 head at the time of this note: `d359f0b7d80099575210336b722fb5206287ac86`.
+- `ARMv7 toolchain audit`: passed.
+- `ARMv7 kernel build and ELF validation`: passed. The linked ELF is ELF32 little-endian ARM, its entry is `kstart = 0xF0001000`, and `KERNEL_OFFSET = 0xF0000000`.
+- The separate Cortex-A7 QEMU smoke test remains a separate reset/FDT/PL011 test. It does not enter the production kernel.
+- Paired bootloader PR: [danimesq/bootloader#1](https://github.com/danimesq/bootloader/pull/1), open and draft. It freezes the matching 96-byte `KernelArgs` ABI and 24-byte memory-map entry. Its scope is ABI only, not an AArch32 loader.
+
+### Where the investigation stopped
+
+The last active task was **instrumenting entry into `startup::kmain` on ARMv7**. Source inspection reached these concrete functions:
+
+- `src/arch/armv7/start.rs::start`: after `kstart` sets up the SVC stack/VBAR and enables the required CPU features, `start` consumes `KernelArgs`, initializes early graphical debugging, parses the FDT, initializes the early serial console, validates/initializes paging, registers boot memory, sets up the allocator/per-CPU state and finally calls `startup::kmain(Bootstrap { ... }, kmain_kstack)`.
+- `src/startup/mod.rs::kmain`: the first operations are `CleanLockToken::new()`, `context::init(...)`, and setting `BSP_READY`. It then initializes global schemes, records the bootstrap environment, publishes the `BOOTSTRAP` singleton, marks profiling ready, spawns `userspace_init`, makes the bootstrap context runnable and enters `run_userspace()`. It is a diverging function, so the success marker must be emitted at a precise milestone, not after it returns.
+- `userspace_init` eventually calls `syscall::process::usermode_bootstrap`, which constructs the first userspace process from the bootstrap image. This is a later milestone than simply entering `kmain`.
+- `src/log.rs::Writer::new` acquires the global log, graphical-debug display and architecture serial writer. The ARM writer uses `arch::device::serial::COM1`. Before adding early prints, verify that `COM1` has been initialized and that taking these locks is safe at that point. For milestones before normal logging is ready, prefer a small ARM early-console helper that writes directly to the already initialized serial device; do not accidentally deadlock by recursively entering the logger.
+- The current `println!` macro routes through the global `log::Writer`; it is not automatically safe at every point in `start`.
+
+The investigation paused before changing these functions. No `kmain` instrumentation has been committed yet, and there is no full-kernel boot result.
+
+### Exact next implementation steps
+
+1. **Verify the serial lifetime first.** Read the complete ARM serial device initialization path and establish exactly when `COM1` becomes usable, what lock protects it, and whether early output can run before `log::init()`. Add no logging calls until this ordering is proven.
+2. **Add a minimal early UART marker path.** Keep it ARM-local, bounded and allocation-free. It must not use the normal logger before the logger's dependencies are initialized. Reuse the selected FDT UART rather than silently assuming PL011 except in a QEMU-specific test fixture.
+3. **Instrument `start` in order**, with markers immediately before and after: KernelArgs validation; FDT parsing; early UART initialization; LPAE/MAIR validation; memory-area registration; kernel page-table activation; allocator/per-CPU setup; normal logger initialization; device initialization; the call to `startup::kmain`. Every marker must follow the operation it claims succeeded.
+4. **Instrument `startup::kmain`**, initially with markers at function entry, after `context::init`, after global scheme initialization, after `BOOTSTRAP.call_once`, after profiling readiness, after spawning and waking `userspace_init`, and immediately before entering `run_userspace`.
+5. **Instrument the first userspace hand-off separately.** Add a marker at entry to `userspace_init` and immediately before/after the process bootstrap operation where control flow permits. Distinguish “kernel reached kmain” from “kernel created the bootstrap process” and “first userspace code ran”.
+6. **Only then implement the AArch32 boot producer/shim.** It must load the production ELF as a contiguous buffer, reserve it in the memory map, map the executable alias at `0xF0000000`, map the direct physical alias (`PA + 0x80000000` for the selected 512 MiB RAM window), identity-map the hand-off structure and area array, provide FDT/env/bootstrap/stack reservations, configure LPAE/TTBR/MAIR, enter SVC mode and branch to `kstart` with the valid `KernelArgs*` in `r0`.
+7. **Run one CPU first.** Keep secondary CPU startup disabled until the BSP's page tables, context and shared globals are stable. Confirm serial output survives the kernel's switch to its own translation tables.
+8. **Add a separate full-kernel QEMU test.** It must boot the production `kernel.elf` through that hand-off, capture serial output and require a marker emitted from inside `kmain` (then a later marker for userspace). Do not change the existing smoke test's meaning or use its green result as full-boot evidence.
+
+### Acceptance markers
+
+Use distinct strings so CI can assert the exact progress boundary:
+
+- `ARMV7: START ENTERED`
+- `ARMV7: EARLY UART READY`
+- `ARMV7: LPAE READY`
+- `ARMV7: MEMORY READY`
+- `ARMV7: LOGGER READY`
+- `ARMV7: KMAIN ENTERED`
+- `ARMV7: KMAIN CONTEXT READY`
+- `ARMV7: BOOTSTRAP PROCESS RUNNABLE`
+- `ARMV7: USERMODE BOOTSTRAP ENTERED`
+
+A test that sees only the first few markers is useful diagnostic evidence, but it is not a successful M3 boot. The M3 full-kernel criterion remains the real kernel reaching `KMAIN ENTERED`; first userspace execution is a stronger subsequent milestone.
+
+### Scope guard
+
+Do not expand PR #7 into Rust compiler upstreaming, the `armv7-unknown-redox` userspace target, relibc, Orbital, COSMIC, H3 display drivers or SD/MMC. Those are separate workstreams after a reproducible kernel boot. Keep the paired bootloader PR focused on the hand-off ABI until the producer design is ready.
+
 ## 🌈 Current evidence boundary
 
 At the time this plan was written, the merged #6 CI proves AArch32 compile/link/ELF validation and a separate Cortex-A7 smoke image. It does **not** prove that the real Redox kernel has booted, that the H3 QEMU board model boots it, that Orange Pi One hardware boots it, or that SD/MMC works.
