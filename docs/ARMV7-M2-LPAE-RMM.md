@@ -28,7 +28,7 @@ The initial backend uses **TTBR0 with TTBCR.N = 0**, so one four-entry L1 table 
 
 The backend does not program TTBCR, enable the MMU, configure MAIR-like memory attributes, or establish the initial translation tables. Those operations belong to the later ARMv7 MMU bring-up milestone. The caller must establish the documented TTBR0 regime before using the backend on hardware.
 
-The TTBR0 base is read and written as a 64-bit value. However, the current kernel's direct physical-to-virtual table access still requires page-table frames to be directly addressable by AArch32. The generic physical-address type now preserves 40-bit addresses, but the kernel's frame allocator and pointer-based memory access are not thereby made capable of dereferencing physical memory above 4 GiB.
+The TTBR0 base is read and written as a 64-bit value. Reads extract only `BADDR[39:5]`; the ASID and reserved bits are not part of the physical address. The root table base is checked for the 32-byte alignment and 40-bit range required by the selected `TTBCR.T0SZ = 0` regime.\n\nThe current direct-map convention is `VA = PA + 0x80000000`. In AArch32 this maps only physical addresses below 2 GiB into the kernel half (`0x80000000..=0xFFFFFFFF`). The ARMv7 `phys_to_virt` implementation now rejects addresses outside that window instead of allowing addition to wrap into the user half. LPAE descriptors can still describe 40-bit output addresses, but the generic mapper can dereference only page-table frames in the direct-map window. The frame allocator must keep page-table allocations below 2 GiB until a broader direct map or temporary mapping mechanism is implemented.
 
 ## Deliberate limitations
 
