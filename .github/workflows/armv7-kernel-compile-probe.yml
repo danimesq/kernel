@@ -35,12 +35,12 @@ jobs:
 
       - name: Run RMM unit tests on the host
         id: rmm_tests
-        continue-on-error: true
         run: |
           set -o pipefail
           cargo test --manifest-path rmm/Cargo.toml --lib 2>&1 | tee rmm-tests.log
 
       - name: Attempt the real kernel check
+        if: always()
         id: kernel_check
         continue-on-error: true
         run: |
@@ -52,12 +52,13 @@ jobs:
         env:
           CHECK_OUTCOME: ${{ steps.kernel_check.outcome }}
           SYSCALL_OUTCOME: ${{ steps.syscall_check.outcome }}
+          RMM_TEST_OUTCOME: ${{ steps.rmm_tests.outcome }}
         run: |
           {
             echo "## RMM host unit tests"
-          echo "RMM test result: ${{ steps.rmm_tests.outcome }}"
-          echo
-          echo "## ARMv7 syscall ABI compile attempt"
+            echo "RMM test result: $RMM_TEST_OUTCOME"
+            echo
+            echo "## ARMv7 syscall ABI compile attempt"
             echo "Syscall crate result: $SYSCALL_OUTCOME"
             echo
             echo "## ARMv7 kernel compile attempt"
