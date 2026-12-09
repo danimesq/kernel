@@ -28,7 +28,7 @@ The initial backend uses **TTBR0 with TTBCR.N = 0**, so one four-entry L1 table 
 
 The backend does not program TTBCR, enable the MMU, configure MAIR-like memory attributes, or establish the initial translation tables. Those operations belong to the later ARMv7 MMU bring-up milestone. The caller must establish the documented TTBR0 regime before using the backend on hardware.
 
-The TTBR0 base is read and written as a 64-bit value. Reads extract only `BADDR[39:5]`; the ASID and reserved bits are not part of the physical address. The root table base is checked for the 32-byte alignment and 40-bit range required by the selected `TTBCR.T0SZ = 0` regime.\n\nThe current direct-map convention is `VA = PA + 0x80000000`. In AArch32 this maps only physical addresses below 2 GiB into the kernel half (`0x80000000..=0xFFFFFFFF`). The ARMv7 `phys_to_virt` implementation now rejects addresses outside that window instead of allowing addition to wrap into the user half. LPAE descriptors can still describe 40-bit output addresses, but the generic mapper can dereference only page-table frames in the direct-map window. The frame allocator must keep page-table allocations below 2 GiB until a broader direct map or temporary mapping mechanism is implemented.
+The TTBR0 base is read and written as a 64-bit value. Reads extract only `BADDR[39:5]`; the ASID and reserved bits are not part of the physical address. The root table base is checked for the 32-byte alignment and 40-bit range required by the selected `TTBCR.N = 0` regime. The current backend does not allocate ASIDs: it writes ASID 0 to TTBR0 and uses ASID 0 in targeted TLBI operands. Replacing the root table flushes the TLB globally, so address-space isolation does not depend on ASID reuse; this is a correctness baseline, not an ASID optimization.\n\nThe current direct-map convention is `VA = PA + 0x80000000`. In AArch32 this maps only physical addresses below 2 GiB into the kernel half (`0x80000000..=0xFFFFFFFF`). The ARMv7 `phys_to_virt` implementation now rejects addresses outside that window instead of allowing addition to wrap into the user half. LPAE descriptors can still describe 40-bit output addresses, but the generic mapper can dereference only page-table frames in the direct-map window. The frame allocator must keep page-table allocations below 2 GiB until a broader direct map or temporary mapping mechanism is implemented.
 
 ## Deliberate limitations
 
@@ -45,6 +45,8 @@ The backend includes tests for:
 - 40-bit descriptor address round-tripping.
 - LPAE block descriptor type-bit conversion.
 - Rejection of unaligned and out-of-range output addresses.
+- TTBR0 BADDR masking and TLBI MVA/ASID operand formatting.
+- The ARMv7 direct-map boundary and the preserved pointer-sized API.
 - Default privileged/unprivileged execute-never flags.
 
 These tests are intended to run on the host without executing ARM system-register instructions.
