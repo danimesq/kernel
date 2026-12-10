@@ -564,6 +564,8 @@ unsafe fn map_memory<A: Arch>(
 
         // Use the new table
         mapper.make_current();
+        #[cfg(target_arch = "arm")]
+        crate::arch::armv7::debug::early_marker(b"PAGE TABLE ACTIVE");
     }
 }
 
@@ -573,6 +575,8 @@ pub unsafe fn init(
     high_limit: Option<usize>,
 ) -> BumpAllocator<CurrentRmmArch> {
     register_memory_from_kernel_args(args);
+    #[cfg(target_arch = "arm")]
+    crate::arch::armv7::debug::early_marker(b"MEMORY AREAS REGISTERED");
 
     unsafe {
         let physmem_limit = MemoryEntry {

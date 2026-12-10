@@ -83,6 +83,10 @@ unsafe extern "C" fn start(args_ptr: *const KernelArgs) -> ! {
             let dtb_res = args.dtb();
             if let Ok((fdt, _)) = &dtb_res {
                 crate::dtb::serial::init_early(fdt);
+                if crate::arch::armv7::debug::early_marker(b"START ENTERED") {
+                    crate::arch::armv7::debug::early_marker(b"FDT PARSED");
+                    crate::arch::armv7::debug::early_marker(b"EARLY UART READY");
+                }
             }
 
             info!("Redox OS starting on AArch32...");
@@ -90,8 +94,13 @@ unsafe extern "C" fn start(args_ptr: *const KernelArgs) -> ! {
 
             // Validate the bootloader's LPAE regime and install MAIR
             // before RMM creates or changes any page-table mappings.
+            crate::arch::armv7::debug::early_marker(b"LPAE INIT");
             paging::init();
+            crate::arch::armv7::debug::early_marker(b"LPAE READY");
+
+            crate::arch::armv7::debug::early_marker(b"MEMORY INIT");
             let bump_allocator = crate::startup::memory::init(&args, None, None);
+            crate::arch::armv7::debug::early_marker(b"MEMORY READY");
 
             let mut mapper: rmm::PageMapper<crate::arch::CurrentRmmArch, _> =
                 rmm::PageMapper::current(rmm::TableKind::Kernel, bump_allocator);
@@ -99,17 +108,26 @@ unsafe extern "C" fn start(args_ptr: *const KernelArgs) -> ! {
 
             // TPIDRPRW and VFP access controls must exist before IRQ, timer,
             // or scheduler initialization.
+            crate::arch::armv7::debug::early_marker(b"PERCPU INIT");
             crate::arch::misc::init(crate::cpu_set::LogicalCpuId::new(0));
+            crate::arch::armv7::debug::early_marker(b"PERCPU READY");
 
+            crate::arch::armv7::debug::early_marker(b"ALLOCATOR INIT");
             allocator::init();
+            crate::arch::armv7::debug::early_marker(b"ALLOCATOR READY");
+
+            crate::arch::armv7::debug::early_marker(b"LOGGER INIT");
             crate::log::init();
+            crate::arch::armv7::debug::early_marker(b"LOGGER READY");
 
             match dtb_res {
                 Ok((fdt, _)) => {
                     crate::dtb::init(
                         hwdesc_data.map(|data| (data.as_ptr() as usize, data.len())),
                     );
+                    crate::arch::armv7::debug::early_marker(b"DEVICES INIT");
                     device::init_devicetree(&fdt);
+                    crate::arch::armv7::debug::early_marker(b"DEVICES READY");
                 }
                 Err(error) => {
                     crate::dtb::init(None);
@@ -117,12 +135,14 @@ unsafe extern "C" fn start(args_ptr: *const KernelArgs) -> ! {
                 }
             }
 
-            args.bootstrap()
+            let bootstrap = args.bootstrap();
+            crate::arch::armv7::debug::early_marker(b"BOOTSTRAP READY");
+            bootstrap
         };
 
-        crate::startup::kmain(
-            bootstrap,
-            Kstack::new(None).expect("failed to allocate ARMv7 bootstrap stack"),
-        );
+        let kmain_kstack =
+            Kstack::new(None).expect("failed to allocate ARMv7 bootstrap stack");
+        crate::arch::armv7::debug::early_marker(b"KMAIN HANDOFF");
+        crate::startup::kmain(bootstrap, kmain_kstack);
     }
 }
