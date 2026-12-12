@@ -48,6 +48,25 @@ pub(crate) struct KernelArgs {
     bootstrap_size: u64,
 }
 
+// Keep this layout synchronized with redox-os/bootloader::KernelArgs.
+// The bootloader passes a pointer to this structure in r0 on AArch32.
+const _: () = {
+    assert!(core::mem::size_of::<KernelArgs>() == 96);
+    assert!(core::mem::align_of::<KernelArgs>() == 8);
+    assert!(core::mem::offset_of!(KernelArgs, kernel_base) == 0);
+    assert!(core::mem::offset_of!(KernelArgs, kernel_size) == 8);
+    assert!(core::mem::offset_of!(KernelArgs, stack_base) == 16);
+    assert!(core::mem::offset_of!(KernelArgs, stack_size) == 24);
+    assert!(core::mem::offset_of!(KernelArgs, env_base) == 32);
+    assert!(core::mem::offset_of!(KernelArgs, env_size) == 40);
+    assert!(core::mem::offset_of!(KernelArgs, hwdesc_base) == 48);
+    assert!(core::mem::offset_of!(KernelArgs, hwdesc_size) == 56);
+    assert!(core::mem::offset_of!(KernelArgs, areas_base) == 64);
+    assert!(core::mem::offset_of!(KernelArgs, areas_size) == 72);
+    assert!(core::mem::offset_of!(KernelArgs, bootstrap_base) == 80);
+    assert!(core::mem::offset_of!(KernelArgs, bootstrap_size) == 88);
+};
+
 impl KernelArgs {
     pub(crate) fn print(&self) {
         debug!(
@@ -138,6 +157,8 @@ pub(crate) fn init_env() -> &'static [u8] {
 }
 
 extern "C" fn userspace_init() {
+    #[cfg(target_arch = "arm")]
+    crate::arch::armv7::debug::early_marker(b"USERMODE BOOTSTRAP ENTERED");
     let mut token = unsafe { CleanLockToken::new() };
     let bootstrap = BOOTSTRAP.get().expect("BOOTSTRAP was not set");
     unsafe { crate::syscall::process::usermode_bootstrap(bootstrap, &mut token) }
@@ -155,6 +176,8 @@ static BSP_READY: AtomicBool = AtomicBool::new(false);
 
 /// This is the kernel entry point for the primary CPU. The arch crate is responsible for calling this
 pub(crate) fn kmain(bootstrap: Bootstrap, kmain_kstack: Kstack) -> ! {
+    #[cfg(target_arch = "arm")]
+    crate::arch::armv7::debug::early_marker(b"KMAIN ENTERED");
     let mut token = unsafe { CleanLockToken::new() };
 
     //Initialize the first context, stored in kernel/src/context/mod.rs
@@ -162,6 +185,8 @@ pub(crate) fn kmain(bootstrap: Bootstrap, kmain_kstack: Kstack) -> ! {
     // EMPTY_CR3 and the BSP idle context must exist before secondary CPUs are
     // released into their own context initialization.
     BSP_READY.store(true, Ordering::Release);
+    #[cfg(target_arch = "arm")]
+    crate::arch::armv7::debug::early_marker(b"KMAIN CONTEXT READY");
 
     #[cfg(target_arch = "aarch64")]
     {
@@ -171,13 +196,19 @@ pub(crate) fn kmain(bootstrap: Bootstrap, kmain_kstack: Kstack) -> ! {
 
     //Initialize global schemes, such as `acpi:`.
     scheme::init_globals();
+    #[cfg(target_arch = "arm")]
+    crate::arch::armv7::debug::early_marker(b"KMAIN SCHEMES READY");
 
     debug!("BSP: {} CPUs", crate::cpu_count());
     debug!("Env: {:?}", ::core::str::from_utf8(bootstrap.env));
 
     BOOTSTRAP.call_once(|| bootstrap);
+    #[cfg(target_arch = "arm")]
+    crate::arch::armv7::debug::early_marker(b"KMAIN BOOTSTRAP PUBLISHED");
 
     profiling::ready_for_profiling();
+    #[cfg(target_arch = "arm")]
+    crate::arch::armv7::debug::early_marker(b"KMAIN PROFILING READY");
 
     let owner = None; // kmain not owned by any fd
     match context::spawn(true, owner, userspace_init, &mut token) {
@@ -201,8 +232,13 @@ pub(crate) fn kmain(bootstrap: Bootstrap, kmain_kstack: Kstack) -> ! {
         }
     }
 
+    #[cfg(target_arch = "arm")]
+    crate::arch::armv7::debug::early_marker(b"BOOTSTRAP PROCESS RUNNABLE");
+
     #[cfg(all(target_arch = "x86_64", feature = "numa"))]
     crate::numa::dump_info();
+    #[cfg(target_arch = "arm")]
+    crate::arch::armv7::debug::early_marker(b"KMAIN ENTERING SCHEDULER");
     run_userspace(&mut token)
 }
 

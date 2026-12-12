@@ -39,6 +39,23 @@ struct BootloaderMemoryEntry {
     pub kind: BootloaderMemoryKind,
 }
 
+// Keep synchronized with redox-os/bootloader::OsMemoryKind/OsMemoryEntry.
+const _: () = {
+    assert!(core::mem::size_of::<BootloaderMemoryKind>() == 8);
+    assert!(core::mem::size_of::<BootloaderMemoryEntry>() == 24);
+    assert!(core::mem::align_of::<BootloaderMemoryEntry>() == 8);
+    assert!(core::mem::offset_of!(BootloaderMemoryEntry, base) == 0);
+    assert!(core::mem::offset_of!(BootloaderMemoryEntry, size) == 8);
+    assert!(core::mem::offset_of!(BootloaderMemoryEntry, kind) == 16);
+    assert!(BootloaderMemoryKind::Null as u64 == 0);
+    assert!(BootloaderMemoryKind::Free as u64 == 1);
+    assert!(BootloaderMemoryKind::Reclaim as u64 == 2);
+    assert!(BootloaderMemoryKind::Reserved as u64 == 3);
+    assert!(BootloaderMemoryKind::Kernel as u64 == 0x100);
+    assert!(BootloaderMemoryKind::Device as u64 == 0x101);
+    assert!(BootloaderMemoryKind::IdentityMap as u64 == 0x102);
+};
+
 #[derive(Clone, Copy, Debug)]
 struct MemoryEntry {
     pub start: usize,
@@ -547,6 +564,8 @@ unsafe fn map_memory<A: Arch>(
 
         // Use the new table
         mapper.make_current();
+        #[cfg(target_arch = "arm")]
+        crate::arch::armv7::debug::early_marker(b"PAGE TABLE ACTIVE");
     }
 }
 
@@ -556,6 +575,8 @@ pub unsafe fn init(
     high_limit: Option<usize>,
 ) -> BumpAllocator<CurrentRmmArch> {
     register_memory_from_kernel_args(args);
+    #[cfg(target_arch = "arm")]
+    crate::arch::armv7::debug::early_marker(b"MEMORY AREAS REGISTERED");
 
     unsafe {
         let physmem_limit = MemoryEntry {
