@@ -20,7 +20,14 @@ unsafe extern "C" {
     static __armv7_vector_table: u32;
 }
 
-/// AArch32 entry point. The boot protocol passes KernelArgs* in r0.
+/// AArch32 entry point. The boot protocol passes a mapped KernelArgs* in r0.
+///
+/// The production bootloader stores the 96-byte structure at physical
+/// KernelArgs.stack_base and passes its kernel direct-map alias
+/// (stack_base + PHYS_OFFSET, where PHYS_OFFSET is 0x80000000). The pointer
+/// must not refer to the bootloader's local stack: the kernel replaces TTBR
+/// during early startup and does not retain a mapping for the loader image.
+/// The address/size fields inside KernelArgs remain physical addresses.
 ///
 /// Firmware/bootloader must enter AArch32 Supervisor mode, enable the MMU
 /// with the kernel image and bootstrap data mapped, and configure the ARMv7

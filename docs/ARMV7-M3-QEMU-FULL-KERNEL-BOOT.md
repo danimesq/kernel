@@ -1,6 +1,6 @@
 # 🌈 ARMv7 M3: full Redox kernel boot on QEMU
 
-> Status: implementation in progress. The kernel-side ABI assertions are now in code and are paired with [bootloader PR #1](https://github.com/danimesq/bootloader/pull/1). A complete AArch32 Redox boot is not yet proven.
+> Status: production handoff integration is implemented in [bootloader PR #1](https://github.com/danimesq/bootloader/pull/1). The paired QEMU CI now builds both real binaries and requires the kernel's `ARMV7: KMAIN ENTERED` marker. The first successful integration run is still required before declaring M3 boot proven.
 
 ## 🌈 Context
 
@@ -19,11 +19,11 @@ The milestone is not complete merely because the ELF links, QEMU starts, or a st
 ### Required evidence
 
 - [ ] A documented, reproducible QEMU command and machine/CPU configuration.
-- [ ] A boot hand-off matching the exact `startup::KernelArgs` ABI expected by this kernel.
-- [ ] Valid kernel, stack, environment, hardware-description/DTB, memory-area and bootstrap/initfs ranges.
-- [ ] A valid AArch32 SVC-mode entry with the required LPAE translation regime, TTBR configuration and mappings.
-- [ ] The real kernel reaches its own serial success marker after `startup::kmain` begins.
-- [ ] CI builds the real kernel ELF, launches it in QEMU, captures serial output, enforces the marker and uploads logs on failure.
+- [x] A boot hand-off matching the exact `startup::KernelArgs` ABI expected by this kernel, including the retained `KernelArgs*` direct-map address in r0.
+- [x] Valid kernel, stack, environment, hardware-description/DTB, memory-area and bootstrap/initfs ranges are produced and preflight-validated.
+- [x] The production loader creates the AArch32 SVC/LPAE translation regime and maps the kernel high-half image, RAM direct map and required MMIO.
+- [ ] The real kernel reaches its own serial success marker after `startup::kmain` begins, as confirmed by a completed QEMU integration run.
+- [x] CI builds both real ELFs, creates a RedoxFS fixture, launches the production loader in QEMU, captures serial output, requires the real marker and uploads logs.
 - [ ] The existing standalone smoke test remains separately labelled as a smoke test; it must not be reported as a full-kernel boot.
 
 A first M3 pass may use one CPU. PSCI secondary CPU release and complete SMP bring-up are explicitly not prerequisites for the first single-core full-kernel milestone, but their status and constraints must remain visible.
@@ -34,7 +34,7 @@ A first M3 pass may use one CPU. PSCI secondary CPU release and complete SMP bri
 
 Relevant implementation: `src/arch/armv7/start.rs`.
 
-- `kstart` expects a pointer to `startup::KernelArgs` in `r0`.
+- `kstart` expects a mapped kernel virtual pointer to `startup::KernelArgs` in `r0`. The paired producer stores the structure at physical `stack_base` and passes `stack_base + PHYS_OFFSET`; passing a raw pointer into the loader's private stack is invalid after the kernel's TTBR switch.
 - It masks IRQ/FIQ, installs an aligned SVC stack and VBAR, enables VFP/NEON access, then branches to the Rust `start` function.
 - The source comment explicitly requires the bootloader to enter AArch32 Supervisor mode with the MMU and kernel/bootstrap mappings enabled, and the ARMv7 LPAE regime configured for RMM.
 - The entry path then reads the hand-off structure, initializes early graphical/serial debug, parses the DTB, validates/configures paging, builds the memory map and RMM mappings, initializes per-CPU state, allocator/logging and DTB devices, then calls `startup::kmain`.
@@ -55,7 +55,7 @@ Important constraints to resolve and test:
 - `startup::memory::init` builds the allocator's usable regions, creates initial mappings, and switches to the new page table. The kernel image and boot data must remain reachable throughout this transition.
 - `KernelArgs::bootstrap` derives the bootstrap frame/page count from the supplied physical base and size. Check alignment and size semantics against the actual initfs image and downstream users.
 
-Create a small, testable boot-handoff producer (boot shim or suitable bootloader path) rather than scattering hard-coded addresses through the QEMU shell script.
+The production producer is implemented in `danimesq/bootloader` PR #1. Its QEMU integration job is kept with the producer so every bootloader change rebuilds the paired kernel branch and tests the real handoff.
 
 ### 3. DTB/FDT and console discovery
 
@@ -140,15 +140,15 @@ This resembles the existing Redox bootloader strategy: `load_to_memory` stores t
 
 The current QEMU smoke test observes the `virt` DTB at physical `0x40000000`; its separate smoke ELF is linked at `0x40200000`. The production kernel linker script still declares `KERNEL_OFFSET = 0x40000000`, which is provisional and cannot be reused blindly for this hand-off.
 
-The ARMv7 RMM backend defines `PHYS_OFFSET = 0x80000000` and maps physical addresses below 2 GiB at `VA = PA + PHYS_OFFSET`. The kernel startup code reads the environment and DTB through this direct-map alias, while `startup::memory::init` maps the contiguous kernel ELF buffer at the linker symbol `KERNEL_OFFSET`. Consequently, the linker virtual base and the physical address where the ELF bytes are loaded must be chosen as one contract. For a raw load at `PA = 0x40200000`, the direct-map alias is `VA = 0xC0200000`; the executable kernel alias is separately mapped at `KERNEL_OFFSET = 0xF0000000`. The kernel linker script has now been updated to this high-half address, but the boot shim still needs to create both mappings before `kstart`.
+The ARMv7 RMM backend defines `PHYS_OFFSET = 0x80000000` and maps physical addresses below 2 GiB at `VA = PA + PHYS_OFFSET`. The kernel startup code reads the environment and DTB through this direct-map alias, while `startup::memory::init` maps the contiguous kernel ELF buffer at the linker symbol `KERNEL_OFFSET`. Consequently, the linker virtual base and the physical address where the ELF bytes are loaded must be chosen as one contract. For a raw load at `PA = 0x40200000`, the direct-map alias is `VA = 0xC0200000`; the executable kernel alias is separately mapped at `KERNEL_OFFSET = 0xF0000000`. The kernel linker script has now been updated to this high-half address, and the production loader now creates both mappings before `kstart`.
 
-There is also an identity-mapping requirement: `kstart` dereferences the `KernelArgs*` passed in `r0`, and `register_bootloader_areas` reads the memory-area array by casting `areas_base` directly to a pointer. The initial LPAE tables must therefore keep the hand-off structure and memory-area array identity-accessible until the startup memory-map code has consumed them, while also mapping kernel, environment and FDT through the expected high-half/direct-map addresses.
+The two pointers have distinct lifetimes. `areas_base` is read before the kernel switches tables, so the transition tables identity-map the loader image that owns the static AREAS array. The `KernelArgs*` itself is stored at physical `stack_base` and passed in r0 as `stack_base + 0x80000000`. The kernel explicitly preserves the stack reservation in its new direct map, so it never depends on the loader's private stack after the TTBR switch.
 
-1. Decide whether QEMU should load the kernel directly or boot a small firmware/bootloader image that loads the kernel. Prefer the real Redox bootloader path if it can satisfy the contract.
-2. Supply a valid DTB, memory map, environment, stack and bootstrap/initfs region.
-3. Ensure the kernel image is loaded at a supported physical address and that the loader's mappings satisfy the kernel's LPAE assumptions.
-4. Start with one Cortex-A7 CPU. Do not release secondary CPUs until the BSP has initialized the shared kernel state.
-5. Make serial output available before and after the kernel installs its own page tables.
+1. Use the real Redox bootloader production path, which discovers the QEMU virt FDT and loads the actual kernel ELF and initfs from RedoxFS.
+2. Preserve the DTB and all producer allocations in the emitted memory map.
+3. Map the kernel high-half image, the direct physical map, the loader transition image and the VirtIO/PL011 MMIO ranges with the expected LPAE attributes.
+4. Keep the first boot single-core. Secondary CPU release remains deferred until BSP state is stable.
+5. Require serial markers before and after the kernel installs its own page tables.
 
 ### M3.3 — Walk the real initialization path
 
@@ -169,12 +169,12 @@ Each checkpoint should help localize a failure. Avoid printing success before th
 
 ### M3.4 — Turn it into a CI regression test
 
-- Add a separate full-kernel QEMU script or a clearly distinct mode; keep `test-armv7-qemu.sh`'s smoke-test identity honest.
-- Build `--bin kernel` with the production linker script and the exact features intended for the test.
-- Boot through the real hand-off producer/bootloader.
-- Capture serial output, use a timeout, reject unexpected QEMU exits, and require the final real-kernel marker.
-- Upload the ELF, bootloader/shim image, DTB, command line, QEMU version, serial log and build logs as CI artifacts.
-- Make the full-boot gate required for the M3 workflow once stable. A compile-only or smoke-only pass must never satisfy it.
+- [x] Add a separate production full-kernel QEMU script; keep `test-armv7-qemu.sh` labelled as a standalone smoke test.
+- [x] Build `--bin kernel` with the production linker script, and build the paired production bootloader.
+- [x] Boot through the real RedoxFS + VirtIO-MMIO + LPAE handoff producer.
+- [x] Capture serial output, use a timeout, and require both `ARMV7: PAGE TABLE ACTIVE` and `ARMV7: KMAIN ENTERED`.
+- [x] Upload the serial log as a CI artifact.
+- [ ] Confirm the first completed integration run is green. A compile-only or standalone smoke-only pass never satisfies this gate.
 
 ## 🌈 Explicitly deferred work
 
