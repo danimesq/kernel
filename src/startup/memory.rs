@@ -331,6 +331,16 @@ unsafe fn add_memory(areas: &mut [MemoryArea], area_i: &mut usize, mut area: Mem
     }
 }
 
+/// Return the highest page-table level that this architecture can encode
+/// as a block descriptor. Probe the descriptor conversion itself rather than
+/// a pointer-sized flag: ARMv7 LPAE uses 64-bit descriptors where block/page
+/// distinction is the clearing of bit[1], not a set-only usize flag.
+fn highest_huge_page_level<A: Arch>() -> u8 {
+    (NonZeroU8::new(1).unwrap()..NonZeroU8::MAX)
+        .position(|level| A::entry_set_large(level, A::ENTRY_FLAG_DEFAULT_PAGE_U64).is_none())
+        .map_or(0, |index| u8::try_from(index).unwrap())
+}
+
 fn kernel_page_flags<A: Arch>(virt: VirtualAddress) -> PageFlags<A> {
     use crate::kernel_executable_offsets::*;
     let virt_addr = virt.data();
@@ -445,13 +455,18 @@ unsafe fn map_memory<A: Arch>(
     bump_allocator: &mut BumpAllocator<A>,
 ) {
     unsafe {
+        #[cfg(target_arch = "arm")]
+        crate::arch::armv7::debug::early_marker(b"PAGE TABLE BUILD BEGIN");
+
         let mut mapper = PageMapper::<A, _>::create(TableKind::Kernel, &mut *bump_allocator)
             .expect("failed to create Mapper");
+        #[cfg(target_arch = "arm")]
+        crate::arch::armv7::debug::early_marker(b"PAGE TABLE MAPPER READY");
 
-        let highest_huge_level = (NonZeroU8::new(1).unwrap()..NonZeroU8::MAX)
-            .position(|lvl| A::entry_flag_large(lvl).is_none())
-            .map_or(0, |i| u8::try_from(i).unwrap());
+        let highest_huge_level = highest_huge_page_level::<A>();
         info!("Highest huge page level: {highest_huge_level}");
+        #[cfg(target_arch = "arm")]
+        crate::arch::armv7::debug::early_marker(b"PAGE TABLE BLOCK LEVEL READY");
 
         // Map all physical areas at PHYS_OFFSET
         let physmap_flags = PageFlags::new()
@@ -473,6 +488,8 @@ unsafe fn map_memory<A: Arch>(
                 highest_huge_level,
             );
         }
+        #[cfg(target_arch = "arm")]
+        crate::arch::armv7::debug::early_marker(b"PAGE TABLE DIRECT MAP READY");
 
         // Map bootloader stack (also physically contiguous, but never in the memory map, as it
         // shouldn't be).
@@ -525,6 +542,9 @@ unsafe fn map_memory<A: Arch>(
             }
         }
 
+        #[cfg(target_arch = "arm")]
+        crate::arch::armv7::debug::early_marker(b"PAGE TABLE KERNEL MAP READY");
+
         //map dev mem
         for area in (*MEMORY_MAP.get()).devices() {
             let base = area.start;
@@ -539,6 +559,9 @@ unsafe fn map_memory<A: Arch>(
                 flush.ignore(); // Not the active table
             }
         }
+
+        #[cfg(target_arch = "arm")]
+        crate::arch::armv7::debug::early_marker(b"PAGE TABLE DEVICE MAP READY");
 
         // Ensure graphical debug region remains paged
         {
@@ -561,8 +584,12 @@ unsafe fn map_memory<A: Arch>(
 
         debug!("Table: {:X}", mapper.table().phys().data());
         mapper.table().debug_entries(|args| debug!("{args}"));
+        #[cfg(target_arch = "arm")]
+        crate::arch::armv7::debug::early_marker(b"PAGE TABLE ENTRIES BUILT");
 
         // Use the new table
+        #[cfg(target_arch = "arm")]
+        crate::arch::armv7::debug::early_marker(b"PAGE TABLE APPLY BEGIN");
         mapper.make_current();
         #[cfg(target_arch = "arm")]
         crate::arch::armv7::debug::early_marker(b"PAGE TABLE ACTIVE");
