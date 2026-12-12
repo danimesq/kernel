@@ -20,6 +20,26 @@ const fn ttbr0_base_address(register: u64) -> PhysicalAddress {
     PhysicalAddress::new_u64(register & TTBR0_BASE_ADDRESS_MASK)
 }
 
+/// Write a temporary byte marker directly to the QEMU virt PL011 UART.
+///
+/// The kernel has already selected this UART from the FDT and registers its
+/// MMIO range before replacing TTBR0. This bypasses COM1 locks and the logger,
+/// so it can distinguish a TTBR/TLB transition fault from logger state.
+#[cfg(target_arch = "arm")]
+#[inline(never)]
+unsafe fn early_uart_marker(bytes: &[u8]) {
+    const UART_BASE: usize = 0x8900_0000;
+    const UART_FR: *const u32 = (UART_BASE + 0x18) as *const u32;
+    const UART_DR: *mut u32 = UART_BASE as *mut u32;
+
+    for byte in bytes {
+        while unsafe { core::ptr::read_volatile(UART_FR) } & (1 << 5) != 0 {
+            core::hint::spin_loop();
+        }
+        unsafe { core::ptr::write_volatile(UART_DR, u32::from(*byte)) };
+    }
+}
+
 /// Build the AArch32 TLBI-by-MVA operand. The MVA occupies [31:12],
 /// [11:8] is SBZ, and the current backend uses ASID 0 because it does
 /// not yet manage address-space identifiers.
@@ -161,6 +181,9 @@ impl Arch for Armv7LpaeArch {
     unsafe fn set_table(_table_kind: TableKind, address: PhysicalAddress) {
         #[cfg(target_arch = "arm")]
         unsafe {
+            #[cfg(target_arch = "arm")]
+            early_uart_marker(b"\r\nRMM:SET-TTBR-BEGIN\r\n");
+
             let table_base = address.data_u64();
             assert_eq!(
                 table_base & !TTBR0_BASE_ADDRESS_MASK,
@@ -177,7 +200,12 @@ impl Arch for Armv7LpaeArch {
                 high = in(reg) high,
                 options(nostack, preserves_flags)
             );
+            #[cfg(target_arch = "arm")]
+            early_uart_marker(b"RMM:TTBR-WRITTEN\r\n");
+
             Self::invalidate_all();
+            #[cfg(target_arch = "arm")]
+            early_uart_marker(b"RMM:TLBI-COMPLETE\r\n");
         }
         #[cfg(not(target_arch = "arm"))]
         let _ = address;
