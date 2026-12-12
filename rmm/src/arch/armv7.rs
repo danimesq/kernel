@@ -237,9 +237,23 @@ mod tests {
 
     #[test]
     fn block_descriptor_uses_lpae_type_bit() {
+        let page_flags = Armv7LpaeArch::ENTRY_FLAG_DEFAULT_PAGE_U64;
+        assert!(Armv7LpaeArch::entry_set_large(
+            core::num::NonZeroU8::new(1).unwrap(),
+            page_flags,
+        ).is_some());
+        assert!(Armv7LpaeArch::entry_set_large(
+            core::num::NonZeroU8::new(2).unwrap(),
+            page_flags,
+        ).is_some());
+        assert!(Armv7LpaeArch::entry_set_large(
+            core::num::NonZeroU8::new(3).unwrap(),
+            page_flags,
+        ).is_none());
+
         let page = PageEntry::<Armv7LpaeArch>::try_new_u64(
             0x4000_0000,
-            Armv7LpaeArch::ENTRY_FLAG_DEFAULT_PAGE_U64,
+            page_flags,
         ).unwrap();
         let block = unsafe {
             PageEntry::<Armv7LpaeArch>::from_data_u64(
