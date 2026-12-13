@@ -585,13 +585,21 @@ fn raw_u32_property(node: &FdtNode<'_>, name: &str) -> Option<u32> {
 }
 
 fn node_phandle(node: &FdtNode<'_>) -> Option<u32> {
-    raw_u32_property(node, "phandle")
-        .or_else(|| raw_u32_property(node, "linux,phandle"))
+    let standard = raw_u32_property(node, "phandle");
+    let legacy = raw_u32_property(node, "linux,phandle");
+    match (standard, legacy) {
+        (Some(a), Some(b)) if a != b => None,
+        (Some(value), _) | (_, Some(value)) if value != 0 && value != u32::MAX => Some(value),
+        _ => None,
+    }
 }
 
 /// Resolve exactly one node for a phandle. Duplicate phandles are malformed
 /// and are rejected instead of silently selecting the first match.
 fn resolve_interrupt_phandle<'a>(fdt: &Fdt<'a>, phandle: u32) -> Option<FdtNode<'a>> {
+    if phandle == 0 || phandle == u32::MAX {
+        return None;
+    }
     let mut resolved = None;
     for (_, candidate) in fdt.all_nodes() {
         if node_phandle(&candidate) == Some(phandle) {
@@ -674,7 +682,10 @@ pub fn get_interrupt<'a>(fdt: &Fdt<'a>, node: &FdtNode<'a>, idx: usize) -> Optio
 
     // This decoder currently supports direct interrupt-controller providers
     // such as the GIC, not arbitrary interrupt nexuses with interrupt-map.
-    if parent.raw_property("interrupt-controller").is_none() {
+    if !parent
+        .raw_property("interrupt-controller")
+        .is_some_and(|property| property.value.is_empty())
+    {
         return None;
     }
     let cells = usize::try_from(raw_u32_property(&parent, "#interrupt-cells")?).ok()?;
