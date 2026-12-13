@@ -15,8 +15,8 @@ const MESON_XTAL_HZ: u32 = 24_000_000;
 
 /// Return whether the supplied device tree describes the Allwinner H3 family.
 fn is_allwinner_h3(dtb: &Fdt<'_>) -> bool {
-    dtb.root()
-        .property::<Compatible>()
+    dtb.find_node("/")
+        .and_then(|root| root.property::<Compatible>())
         .is_some_and(|compatible| compatible.compatible_with("allwinner,sun8i-h3"))
 }
 
