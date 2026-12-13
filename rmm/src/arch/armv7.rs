@@ -86,7 +86,10 @@ impl Arch for Armv7LpaeArch {
         Self::ENTRY_FLAG_DEFAULT_PAGE as u64 | Self::ENTRY_FLAG_NO_EXEC_U64;
     const ENTRY_FLAG_DEFAULT_TABLE_U64: u64 =
         Self::ENTRY_FLAG_DEFAULT_TABLE as u64 | Self::ENTRY_FLAG_TABLE_NO_EXEC_U64;
-    const ENTRY_FLAG_TABLE_NO_EXEC_U64: u64 = (1u64 << 60) | (1u64 << 59); // XNTable | PXNTable
+    // This kernel page-table subtree contains both executable .text leaves and
+    // execute-never data leaves. Do not set XNTable/PXNTable on intermediate
+    // descriptors; keep execute permissions at the leaf-page level.
+    const ENTRY_FLAG_TABLE_NO_EXEC_U64: u64 = 0;
     const ENTRY_FLAG_TABLE_NO_GLOBAL_U64: u64 = 0;
 
     const PAGE_ADDRESS_SHIFT: usize = 32;
@@ -317,6 +320,18 @@ mod tests {
     fn page_flags_include_privileged_and_unprivileged_xn() {
         let flags = PageFlags::<Armv7LpaeArch>::new();
         assert_eq!(flags.data_u64() & ((1u64 << 53) | (1u64 << 54)), (1u64 << 53) | (1u64 << 54));
+    }
+
+    #[test]
+    fn table_descriptors_leave_execute_policy_to_leaf_pages() {
+        let xn_mask = (1u64 << 53) | (1u64 << 54);
+        let table_flags = PageFlags::<Armv7LpaeArch>::new_table();
+        let data_page_flags = PageFlags::<Armv7LpaeArch>::new();
+        let executable_page_flags = PageFlags::<Armv7LpaeArch>::new().execute(true);
+
+        assert_eq!(table_flags.data_u64() & xn_mask, 0);
+        assert_eq!(data_page_flags.data_u64() & xn_mask, xn_mask);
+        assert_eq!(executable_page_flags.data_u64() & xn_mask, 0);
     }
 
     #[test]
