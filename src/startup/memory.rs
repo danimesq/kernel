@@ -351,6 +351,50 @@ fn armv7_early_halt(marker: &'static [u8]) -> ! {
     }
 }
 
+#[cfg(target_arch = "arm")]
+fn armv7_write_hex(writer: &mut crate::arch::armv7::debug::Writer<'_>, value: usize) {
+    const DIGITS: &[u8; 16] = b"0123456789ABCDEF";
+    let width = core::mem::size_of::<usize>() * 2;
+    let mut index = 0;
+    while index < width {
+        let shift = (width - index - 1) * 4;
+        let digit = ((value >> shift) & 0xF) as usize;
+        writer.write(&[DIGITS[digit]]);
+        index += 1;
+    }
+}
+
+#[cfg(target_arch = "arm")]
+fn armv7_early_halt_translation_mismatch(
+    label: &'static [u8],
+    virtual_address: usize,
+    expected_physical: usize,
+    actual_physical: usize,
+    kernel_base: usize,
+    kernel_virtual_base: usize,
+) -> ! {
+    let mut writer = crate::arch::armv7::debug::Writer::new();
+    writer.write(b"ARMV7: PAGE TABLE KERNEL TRANSLATION MISMATCH ");
+    writer.write(label);
+    writer.write(b" VA=0x");
+    armv7_write_hex(&mut writer, virtual_address);
+    writer.write(b" EXPECTED_PA=0x");
+    armv7_write_hex(&mut writer, expected_physical);
+    writer.write(b" ACTUAL_PA=0x");
+    armv7_write_hex(&mut writer, actual_physical);
+    writer.write(b" KERNEL_BASE=0x");
+    armv7_write_hex(&mut writer, kernel_base);
+    writer.write(b" KERNEL_VA_BASE=0x");
+    armv7_write_hex(&mut writer, kernel_virtual_base);
+    writer.write(b"\n");
+
+    loop {
+        unsafe {
+            core::arch::asm!("wfi", options(nomem, nostack, preserves_flags));
+        }
+    }
+}
+
 fn kernel_page_flags<A: Arch>(virt: VirtualAddress) -> PageFlags<A> {
     use crate::kernel_executable_offsets::*;
     let virt_addr = virt.data();
@@ -626,7 +670,11 @@ unsafe fn map_memory<A: Arch>(
             // The contiguous physical Kernel area begins at the first PT_LOAD
             // page. Check both reachability and the exact VA -> PA offset so a
             // shifted high-half mapping cannot pass as merely "mapped".
-            for address in [current_pc, current_sp, vbar as usize] {
+            for (label, address) in [
+                (&b"CURRENT_PC"[..], current_pc),
+                (&b"CURRENT_SP"[..], current_sp),
+                (&b"VBAR"[..], vbar as usize),
+            ] {
                 if address < kernel_virtual_base || address >= kernel_virtual_end {
                     armv7_early_halt(b"PAGE TABLE KERNEL ADDRESS OUTSIDE PT_LOAD");
                 }
@@ -634,8 +682,15 @@ unsafe fn map_memory<A: Arch>(
                 let expected = kernel_base + (address - kernel_virtual_base);
                 match mapper.translate(VirtualAddress::new(address)) {
                     Some((actual, _)) if actual.data() == expected => {}
-                    Some(_) => {
-                        armv7_early_halt(b"PAGE TABLE KERNEL TRANSLATION MISMATCH");
+                    Some((actual, _)) => {
+                        armv7_early_halt_translation_mismatch(
+                            label,
+                            address,
+                            expected,
+                            actual.data(),
+                            kernel_base,
+                            kernel_virtual_base,
+                        );
                     }
                     None => {
                         armv7_early_halt(b"PAGE TABLE REQUIRED MAPPING MISSING");
