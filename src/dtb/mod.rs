@@ -580,7 +580,7 @@ pub fn get_mmio_address(
 /// pinned parser's panic-mode typed-property decoder.
 fn raw_u32_property(node: &FdtNode<'_>, name: &str) -> Option<u32> {
     let value = &node.raw_property(name)?.value;
-    let bytes: [u8; 4] = value.as_slice().try_into().ok()?;
+    let bytes: [u8; 4] = value.try_into().ok()?;
     Some(u32::from_be_bytes(bytes))
 }
 
@@ -727,9 +727,12 @@ pub fn fill_env_data(dt: &Fdt, env_base: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::{
-        decode_legacy_interrupt, explicit_cell_sizes, translate_mmio_address,
-        visit_fdt_memory_reservations, visit_fixed_reserved_memory_ranges, Fdt,
+        explicit_cell_sizes, translate_mmio_address, visit_fdt_memory_reservations,
+        visit_fixed_reserved_memory_ranges, Fdt,
     };
+
+    #[cfg(dtb)]
+    use super::decode_legacy_interrupt;
 
     #[repr(C, align(4))]
     #[derive(Copy, Clone)]
@@ -764,6 +767,7 @@ mod tests {
         translate_mmio_address(&fdt, &node, &region)
     }
 
+    #[cfg(dtb)]
     #[test]
     fn decodes_legacy_interrupt_specifiers_with_one_two_and_three_cells() {
         assert_eq!(
@@ -784,6 +788,7 @@ mod tests {
         );
     }
 
+    #[cfg(dtb)]
     #[test]
     fn rejects_unsupported_or_truncated_interrupt_specifiers() {
         assert_eq!(decode_legacy_interrupt(&[], 0, 0), None);
@@ -792,6 +797,7 @@ mod tests {
         assert_eq!(decode_legacy_interrupt(&[0; 4], 2, 0), None);
     }
 
+    #[cfg(dtb)]
     #[test]
     fn rejects_interrupt_specifier_indices_outside_the_property() {
         assert_eq!(decode_legacy_interrupt(&[0, 0, 0, 5], 1, 1), None);
