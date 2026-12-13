@@ -10,6 +10,7 @@ This directory contains the engineering plan for bringing Redox OS to 32-bit ARM
 | [M1: Target and architecture integration](ARMV7-M1-ARCHITECTURE-INTEGRATION.md) | Makefile target mapping, linker layout, provisional AArch32 entry contract, and the RMM/context compile blockers |
 | [Kernel implementation plan](ARMV7-KERNEL-PORT-PLAN.md) | Kernel architecture, target integration, boot contract, MMU, exceptions, interrupts, scheduler, QEMU, H3, testing, and kernel milestones |
 | [Toolchain and ABI decisions](ARMV7-TOOLCHAIN-AND-ABI.md) | Rust targets, ARM compiler backend, 32-bit target naming, soft-float versus hard-float, VFP state, and ELF validation |
+| [FDT dependency policy](FDT-DEPENDENCY.md) | Why the `fdt` crate is pinned to an exact Git revision, the ARMv7 inherited `interrupt-parent` compatibility path, and criteria for a safe future update |
 | [Full Redox OS roadmap](ARMV7-REDOX-OS-PORT-ROADMAP.md) | End-to-end OS port across kernel, Relibc, bootloader, build system, cookbook, initfs, packages, drivers, and console/desktop milestones |
 
 The repository's original [AArch64 port outline](../ARM-AARCH64-PORT-OUTLINE.md) remains a useful architecture-port reference. ARMv7-A is a distinct AArch32 implementation and must not reuse AArch64 register, exception, or page-table code without an explicit compatibility layer.
