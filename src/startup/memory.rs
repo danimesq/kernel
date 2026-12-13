@@ -679,14 +679,18 @@ unsafe fn map_memory<A: Arch>(
                     armv7_early_halt(b"PAGE TABLE KERNEL ADDRESS OUTSIDE PT_LOAD");
                 }
 
-                let expected = kernel_base + (address - kernel_virtual_base);
+                let expected_physical = kernel_base + (address - kernel_virtual_base);
+                // RMM's translate() returns the physical frame base encoded
+                // in the leaf descriptor. It deliberately does not add the
+                // byte offset from the queried virtual address.
+                let expected_frame = align_down(expected_physical);
                 match mapper.translate(VirtualAddress::new(address)) {
-                    Some((actual, _)) if actual.data() == expected => {}
+                    Some((actual, _)) if actual.data() == expected_frame => {}
                     Some((actual, _)) => {
                         armv7_early_halt_translation_mismatch(
                             label,
                             address,
-                            expected,
+                            expected_frame,
                             actual.data(),
                             kernel_base,
                             kernel_virtual_base,
