@@ -590,7 +590,7 @@ pub fn interrupt_parent<'a>(fdt: &Fdt<'a>, node: FdtNode<'a>) -> Option<FdtNode<
     let mut ancestor_id = node.parent()?.id();
     while let Some((_, ancestor)) = fdt
         .all_nodes()
-        .find(|(candidate_id, _)| *candidate_id == ancestor_id)
+        .find(|(_, candidate)| candidate.id() == ancestor_id)
     {
         if ancestor.raw_property("interrupt-parent").is_some() {
             return ancestor
@@ -610,7 +610,7 @@ pub fn interrupt_parent<'a>(fdt: &Fdt<'a>, node: FdtNode<'a>) -> Option<FdtNode<
 }
 
 #[cfg(dtb)]
-pub fn get_interrupt(fdt: &Fdt, node: &FdtNode, idx: usize) -> Option<IrqCell> {
+pub fn get_interrupt<'a>(fdt: &Fdt<'a>, node: &FdtNode<'a>, idx: usize) -> Option<IrqCell> {
     // Decode legacy interrupts with the resolved interrupt domain. This
     // avoids the pinned fdt crate's incorrect inherited-parent fallback.
     let interrupts = node.raw_property("interrupts")?;
