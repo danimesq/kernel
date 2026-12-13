@@ -6,8 +6,6 @@ pub mod serial;
 use crate::dtb::irqchip::IrqCell;
 use crate::startup::memory::{register_memory_region, BootloaderMemoryKind};
 use core::slice;
-#[cfg(dtb)]
-use fdt::properties::interrupts::Interrupts;
 use fdt::{
     properties::{
         cells::{AddressCells, CellSizes, SizeCells},
@@ -580,30 +578,68 @@ pub fn get_mmio_address(
 
 #[cfg_attr(not(dtb), expect(dead_code))]
 pub fn interrupt_parent<'a>(fdt: &Fdt<'a>, node: FdtNode<'a>) -> Option<FdtNode<'a>> {
-    // FIXME traverse device tree up
-    node.property::<InterruptParent>()
-        .or_else(|| {
-            fdt.find_node("/soc")
-                .and_then(|soc| soc.property::<InterruptParent>())
-        })
-        .or_else(|| {
-            fdt.find_node("/")
-                .and_then(|node| node.property::<InterruptParent>())
-        })
-        .map(|parent| (*parent).clone())
+    // The pinned fdt crate's InterruptParent parser falls back to the
+    // immediate parent node without following an interrupt-parent property
+    // on that ancestor. Resolve the inherited provider through the ancestry.
+    if node.raw_property("interrupt-parent").is_some() {
+        return node
+            .property::<InterruptParent>()
+            .map(|parent| (*parent).clone());
+    }
+
+    let mut ancestor_id = node.parent()?.id();
+    while let Some((_, ancestor)) = fdt
+        .all_nodes()
+        .find(|(candidate_id, _)| *candidate_id == ancestor_id)
+    {
+        if ancestor.raw_property("interrupt-parent").is_some() {
+            return ancestor
+                .property::<InterruptParent>()
+                .map(|parent| (*parent).clone());
+        }
+
+        let Some(parent) = ancestor.parent() else {
+            break;
+        };
+        ancestor_id = parent.id();
+    }
+
+    // If no ancestor declares an explicit interrupt-parent, the immediate
+    // device-tree parent is the default interrupt domain.
+    node.parent()
 }
 
 #[cfg(dtb)]
-pub fn get_interrupt(node: &FdtNode, idx: usize) -> Option<IrqCell> {
-    let interrupts = node.property::<Interrupts>()?;
-    match interrupts {
-        Interrupts::Legacy(interrupts) => interrupts
-            .iter()
-            .nth(idx)
-            .and_then(IrqCell::from_interrupt_specifier),
-        Interrupts::Extended(interrupts) => interrupts.iter().nth(idx).and_then(|interrupt| {
-            IrqCell::from_interrupt_specifier(interrupt.interrupt_specifier())
-        }),
+pub fn get_interrupt(fdt: &Fdt, node: &FdtNode, idx: usize) -> Option<IrqCell> {
+    // Decode legacy interrupts with the resolved interrupt domain. This
+    // avoids the pinned fdt crate's incorrect inherited-parent fallback.
+    let interrupts = node.raw_property("interrupts")?;
+    let parent = interrupt_parent(fdt, *node)?;
+    let cells = parent.property::<InterruptCells>()?.0;
+    let specifier_size = cells.checked_mul(core::mem::size_of::<u32>())?;
+
+    if !(1..=3).contains(&cells) || specifier_size == 0
+        || interrupts.value.len() % specifier_size != 0
+    {
+        return None;
+    }
+
+    let start = idx.checked_mul(specifier_size)?;
+    let specifier = interrupts.value.get(start..start.checked_add(specifier_size)?)?;
+    let first = u32::from_be_bytes(specifier.get(0..4)?.try_into().ok()?);
+
+    match cells {
+        1 => Some(IrqCell::L1(first)),
+        2 => {
+            let second = u32::from_be_bytes(specifier.get(4..8)?.try_into().ok()?);
+            Some(IrqCell::L2(first, second))
+        }
+        3 => {
+            let second = u32::from_be_bytes(specifier.get(4..8)?.try_into().ok()?);
+            let third = u32::from_be_bytes(specifier.get(8..12)?.try_into().ok()?);
+            Some(IrqCell::L3(first, second, third))
+        }
+        _ => None,
     }
 }
 
