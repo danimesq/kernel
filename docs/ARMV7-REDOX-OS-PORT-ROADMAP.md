@@ -23,7 +23,7 @@ The port will be delivered in distinct levels:
 | S3: Expanded hardware | USB and other needed peripherals | Enumerate and use supported devices |
 | S4: Graphical system | Display/input/graphics stack and desktop | Only after a supported graphics path exists |
 
-**Kernel milestone update (2026-12-13):** the project has passed K0 on single-core QEMU `virt`/Cortex-A7. The paired production loader reaches the real kernel's `startup::kmain` and scheduler entry. This is not yet K1: first userspace execution, complete runtime/syscall validation, SMP, H3-specific peripherals, and physical Orange Pi One boot remain open.
+**Kernel milestone update (2026-12-13):** single-core QEMU `virt`/Cortex-A7 now proves the real kernel's `startup::kmain`, scheduler entry, first User-mode ELF entry and a real `SVC SYS_WRITE`. This is not a complete K1/U0 runtime: Relibc, process/signal/thread coverage, broader syscall validation and SMP remain open. A separate QEMU `orangepi-pc` / Allwinner H3 track has been added to the bootloader repository. Its initial CI gate is designed to test the BootROM/U-Boot SD path and read the Redox kernel, initfs and raw RedoxFS partition. That gate is still distinct from booting the Redox kernel on H3; native H3 UART/clock/GIC/timer/sunxi-mmc support and Orange Pi One physical validation remain later work.
 
 The first end-to-end product target is **S0: a headless console Redox system**. Graphics, Wi-Fi, audio, accelerated video, and full desktop functionality are not prerequisites for calling the console port useful.
 
@@ -63,9 +63,9 @@ The following observations come from the public GitHub mirrors of the Redox repo
 
 | Component | Existing ARM-related material | Remaining work |
 | --- | --- | --- |
-| Redox kernel | Partial AArch32 architecture backend; real kernel reaches kmain and scheduler on single-core QEMU virt | Complete runtime validation, first userspace process, malformed-DTB hardening, SMP, and Orange Pi One/H3 hardware bring-up |
+| Redox kernel | Real kernel reaches kmain/scheduler, enters a test ELF in User mode and completes one SVC SYS_WRITE on single-core QEMU virt | Complete runtime/Relibc coverage, malformed-DTB hardening, SMP, and native Allwinner H3 drivers including UART/clock/GIC/timer/sunxi-mmc |
 | Rust toolchain | Built-in bare-metal ARMv7-A targets | Validate the pinned nightly and integrate project target naming |
-| Redox bootloader | asm/arm/start.s contains a minimal vector/start stub, stack setup, and a call into kstart | This is not a complete ARM boot path; inspect linking, platform entry, memory/FDT, storage, and board hand-off |
+| Redox bootloader | A production QEMU-virt handoff reaches the first userspace syscall; a separate Orange Pi PC/H3 SD-image and BootROM/U-Boot QEMU workflow is being introduced | Finish H3-specific kernel/loader platform handoff and native SD/MMC support; do not treat U-Boot reading the SD sectors as a Redox MMC driver |
 | Relibc | ARM assembly exists for setjmp/longjmp | The Redox runtime still needs ARM process, signal, TLS, syscall, and context support |
 | Redox build configuration | Config directories exist for AArch64, x86_64, i586, and RISC-V | Add ARMv7 target and board profiles |
 | Cookbook/initfs | The base-initfs recipe already supports target-specific initialization files, with an AArch64 example | Add ARMv7 and Orange Pi One init/driver configuration |
@@ -349,28 +349,40 @@ Start with a framebuffer only if the H3 display hardware and Redox graphics stac
 
 **Exit:** the system boots to a usable serial shell on QEMU. This is the first complete OS milestone.
 
-### 🌈 Phase E — Orange Pi One board boot
+### 🌈 Phase E — Allwinner H3 platform development on QEMU
 
-- [ ] Validate board U-Boot and DTB.
-- [ ] Boot kernel to serial marker.
-- [ ] Boot the minimal initfs.
-- [ ] Reach serial shell using RAM-backed or controlled initfs.
-- [ ] Validate clocks, interrupt controller, timer, and memory on the real H3.
+- [ ] Build U-Boot SPL from the pinned `orangepi_pc_defconfig`.
+- [ ] Generate a Redox SD image with the BootROM SPL area, FAT32 boot staging partition and raw RedoxFS partition.
+- [ ] Boot the real Allwinner BootROM/U-Boot chain using QEMU `orangepi-pc` and `-sd`.
+- [ ] Require U-Boot to load the real ARMv7 kernel ELF and initfs and read sectors from the raw RedoxFS partition.
+- [ ] Preserve the SD image and serial log as CI artifacts.
+- [ ] Add H3 FDT/RAM discovery, UART, clock/reset/pinmux, GIC and timer support in the kernel platform layer.
+- [ ] Implement the native sunxi-mmc host driver and Redox block adapter; validate RedoxFS reads before writes or mounting.
+
+The first SD-image/BootROM workflow is present in the paired bootloader branch and its initial CI run is being debugged. U-Boot reading the disk proves the firmware/SD path, not a native Redox MMC driver or kernel boot on H3.
+
+**Exit:** the Redox kernel itself boots on QEMU H3 with a serial console, and the native kernel SD/MMC path can read the RedoxFS partition.
+
+### 🌈 Phase F — Orange Pi One physical validation
+
+- [ ] Confirm the exact Orange Pi One revision, DRAM size and board DTB.
+- [ ] Validate the matching U-Boot and SD image on the physical board.
+- [ ] Boot the H3 kernel to the serial marker, then to the minimal initfs.
+- [ ] Reach a serial shell using RAM-backed or controlled initfs.
+- [ ] Confirm clocks, interrupts, timer, memory and SD/MMC behavior match QEMU within board-specific differences.
 - [ ] Document SD-card recovery and update procedure.
 
-**Exit:** S0 is reproduced on Orange Pi One hardware.
+**Exit:** the QEMU H3 bring-up is reproduced on Orange Pi One hardware without relying on unverified address or pinmux assumptions.
 
-### 🌈 Phase F — Persistent storage (S1)
+### 🌈 Phase G — Persistent storage (S1)
 
-- [ ] Bring up SD/MMC controller and required clocks/pins.
-- [ ] Add block-device support.
-- [ ] Integrate RedoxFS and initfs with the board storage path.
+- [ ] Integrate RedoxFS and initfs with the native H3 SD/MMC block path.
 - [ ] Build/install packages into a persistent image.
 - [ ] Test clean shutdown/reboot and filesystem integrity.
 
 **Exit:** system boots from persistent storage and survives repeated reboot tests.
 
-### 🌈 Phase G — Networking and peripherals (S2/S3)
+### 🌈 Phase H — Networking and peripherals (S2/S3)
 
 - [ ] Bring up Ethernet and required PHY/clock/reset support.
 - [ ] Add network interface integration.
