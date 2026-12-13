@@ -287,12 +287,11 @@ This priority order is provisional. Confirm hardware blocks, clock/reset depende
 
 #### 🌈 Redox driver placement: sunxi-mmc
 
-The native Allwinner H3 `sunxi-mmc` host driver should be implemented as a **userspace driver daemon in the Redox drivers component/repository**, not as a monolithic kernel driver.
+The upstream `redox-os/drivers` repository is archived. The active project tree has its drivers inside **`danimesq/base`**, under `drivers/`, and its Cargo workspace already includes the storage, graphics, networking, and USB driver packages. Implement the native Allwinner H3 host driver there, at **`danimesq/base/drivers/storage/sunxi-mmc/`** (package/daemon name to follow the existing `*-sdhcid` / `*-blkd` conventions). Do not create or target a separate `drivers` repository.
 
-- **`/kernel`:** provide and validate only the generic mechanisms the daemon needs, such as FDT/device discovery, physical MMIO mapping, interrupt delivery, memory management, and any required DMA/IOMMU or cache-maintenance primitives. Add a missing generic kernel capability only when the driver contract demonstrates that it is needed.
-- **`/base`:** integrate/package the driver in the ARMv7 base/initfs configuration and arrange its startup and permissions/namespaces. The driver implementation itself does not belong here.
-- **`/bootloader`:** keep firmware/loader responsibilities only. U-Boot may continue loading the kernel/initfs and performing early SD reads, but that is not the runtime Redox block driver.
-- **Redox drivers component:** implement the H3-specific controller daemon and expose a Redox block-device scheme/interface that the filesystem layer can consume.
+- **`/kernel` (`danimesq/kernel`):** provide and validate only generic mechanisms the userspace daemon needs, such as FDT handoff/discovery, safe physical MMIO mapping, interrupt delivery, memory management, and any specifically required DMA/cache-maintenance primitives. Add a generic kernel capability only when the driver contract demonstrates that it is missing.
+- **`/base` (`danimesq/base`):** own the actual `sunxi-mmc` userspace daemon, its block-device integration, Cargo workspace membership, ARMv7 build selection, initfs packaging, service startup, and required permissions/namespaces.
+- **`/bootloader` (`danimesq/bootloader`):** keep firmware/loader responsibilities. U-Boot may load the kernel/initfs and perform early SD reads, but that is not the runtime Redox block driver.
 
 This follows Redox's userspace-driver architecture and keeps controller bugs outside the kernel. Do not put the complete Allwinner register driver in `src/arch/armv7` merely because the first H3 bring-up is happening in the kernel repository.
 
