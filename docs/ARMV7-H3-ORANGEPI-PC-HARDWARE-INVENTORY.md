@@ -96,3 +96,43 @@ Some SoC DTSI nodes are disabled by default and only become active when the boar
 - QEMU `orangepi-pc` has no H3 HDMI/GPU display or audio emulation; graphics validation remains a separate ARMv7 QEMU track.
 - Orange Pi PC and Orange Pi One are both H3-family boards but are not interchangeable DTB/pinmux/PHY targets.
 
+
+
+## 🌈 7. QEMU H3 model fidelity: clocks and console
+
+The existence of an MMIO mapping in QEMU is not sufficient evidence that the corresponding H3 hardware behavior is modeled. The pinned QEMU v8.2.2 source was inspected directly:
+
+- `hw/misc/allwinner-h3-ccu.c` implements the CCU as a register-backed model. Reads return stored register values. Most writes are stored without implementing the resulting clock tree, bus-gate propagation, or reset side effects. The DRAM configuration update bit is handled specially, and PLL writes synthesize the lock bit when enable is set. This is useful for testing safe register access and selected register-level logic, but it does **not** prove the effective clock frequency delivered to a peripheral or physical reset behavior.
+- `hw/arm/allwinner-h3.c` creates UART0 with QEMU's generic `serial_mm_init`, register shift 2, and a fixed 115200 baud base. The source explicitly notes that all UARTs are connected to APB2 for a future clock-tree API. Consequently, a successful serial log does **not** prove that Redox decoded the H3 APB2 rate, calculated the DesignWare UART divisor correctly, or configured PA4/PA5 pinmux. The H3 PIO block is separately listed as unimplemented.
+- QEMU does instantiate the H3 GICv2 and architected Cortex-A7 timer path. Those can be exercised after the kernel receives a valid H3 handoff, but a passing generic QEMU-virt IRQ test is not a substitute for this H3 run.
+
+Pinned implementation references:
+
+- QEMU v8.2.2 [H3 CCU model](https://github.com/qemu/qemu/blob/v8.2.2/hw/misc/allwinner-h3-ccu.c).
+- QEMU v8.2.2 [H3 SoC realization and UART wiring](https://github.com/qemu/qemu/blob/v8.2.2/hw/arm/allwinner-h3.c).
+- QEMU v8.2.2 [Orange Pi PC machine setup](https://github.com/qemu/qemu/blob/v8.2.2/hw/arm/orangepi.c).
+- Pinned U-Boot [Orange Pi PC board DTS](https://github.com/u-boot/u-boot/blob/5508406582f6f7120dce0c4b3059819a41788db2/dts/upstream/src/arm/allwinner/sun8i-h3-orangepi-pc.dts) and [H3 SoC DTSI](https://github.com/u-boot/u-boot/blob/5508406582f6f7120dce0c4b3059819a41788db2/dts/upstream/src/arm/allwinner/sun8i-h3.dtsi).
+
+### Console acceptance sequence
+
+1. Preserve the U-Boot-configured UART0 and emit a kernel-entry marker before any H3 clock or pinctrl writes.
+2. Capture the exact runtime FDT pointer and bytes after U-Boot fixups. Do not substitute the compiled U-Boot control DTB artifact.
+3. Record the CCU register values relevant to APB2 and UART0 without modifying them. Resolve the UART node's clock/reset phandles and provider cells from the runtime FDT; reject unknown IDs or malformed tuples.
+4. Compare the decoded APB2 rate against the known U-Boot configuration and an independent source-level calculation from the H3 CCU binding. A QEMU pass here validates the decoder against the model's register state only, not physical clock delivery.
+5. Keep UART divisor programming disabled until the clock calculation has deterministic unit tests and the QEMU serial backend can provide a meaningful divisor/baud assertion. Preserve the firmware-configured divisor in the interim.
+6. Only after the real H3 `KernelArgs` handoff is accepted, validate GIC distributor/CPU-interface discovery, timer counter frequency, PPI 14 delivery, and scheduler ticks on `orangepi-pc`.
+7. Treat PA4/PA5 pinmux and electrical UART behavior as an explicit hardware-only validation gate because QEMU v8.2.2 does not model H3 PIO.
+
+### H3 handoff acceptance gate
+
+The next implementation milestone is a production handoff from the tested U-Boot SD boot path into the actual Redox ARMv7 `kstart`, not another SD-read test. It must provide and validate:
+
+- the final post-fixup runtime FDT and its exact physical range;
+- the 96-byte shared `KernelArgs` object at the reserved boot-stack base, with the kernel direct-map alias in `r0`;
+- non-overlapping RAM, loader, stack, kernel image, FDT, memory-area array, environment and initfs/bootstrap reservations;
+- the ARMv7 LPAE translation regime and all transition mappings required by `kstart`;
+- the already-configured UART0 MMIO mapping, without assuming QEMU's fixed 115200 backend proves the H3 clock tree;
+- serial evidence through `START ENTERED`, `FDT PARSED`, `EARLY UART READY`, `GIC READY`, `TIMER READY` and `KMAIN ENTERED` (markers should be added only at the actual corresponding success points).
+
+The H3 handoff must remain a separate platform adapter from the current QEMU-virt PL011/VirtIO production adapter. Do not start `sunxi-mmc`, change RedoxFS, or modify the pinned `base` revision as part of this gate. QEMU's SD card remains firmware-owned until the kernel reaches the accepted H3 runtime milestone.
+
