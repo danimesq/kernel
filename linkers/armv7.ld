@@ -5,11 +5,13 @@
  * - 512 MiB of RAM at PA 0x40000000..0x60000000 maps to
  *   VA 0xC0000000..0xDFFFFFFF through PHYS_OFFSET=0x80000000;
  * - the kernel heap starts at VA 0xE0000000;
- * - the kernel ELF is mapped separately at VA 0xF0000000.
+ * - the kernel high-half window begins at 0xF0000000; the ELF header page
+ *   is not a PT_LOAD, so the first PT_LOAD currently begins at 0xF0001000.
  *
- * The bootloader/shim must load the contiguous kernel ELF buffer at a
- * physical address and map that buffer at KERNEL_OFFSET before entering
- * kstart. Keep the board RAM limit and this high-half layout in sync.
+ * The bootloader/shim must load the contiguous PT_LOAD span at a physical
+ * address and map its first physical page at the first page-rounded PT_LOAD
+ * virtual address (__text_start), not at KERNEL_OFFSET. Keep the board RAM
+ * limit and this high-half layout in sync.
  */
 OUTPUT_FORMAT("elf32-littlearm")
 OUTPUT_ARCH(arm)
