@@ -342,7 +342,7 @@ fn highest_huge_page_level<A: Arch>() -> u8 {
 }
 
 #[cfg(target_arch = "arm")]
-fn armv7_early_halt(marker: &[u8]) -> ! {
+fn armv7_early_halt(marker: &'static [u8]) -> ! {
     crate::arch::armv7::debug::early_marker(marker);
     loop {
         unsafe {
