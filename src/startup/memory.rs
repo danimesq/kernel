@@ -626,11 +626,7 @@ unsafe fn map_memory<A: Arch>(
             // The contiguous physical Kernel area begins at the first PT_LOAD
             // page. Check both reachability and the exact VA -> PA offset so a
             // shifted high-half mapping cannot pass as merely "mapped".
-            for (name, address) in [
-                ("current kernel instruction", current_pc),
-                ("current kernel stack", current_sp),
-                ("exception vector table", vbar as usize),
-            ] {
+            for address in [current_pc, current_sp, vbar as usize] {
                 if address < kernel_virtual_base || address >= kernel_virtual_end {
                     armv7_early_halt(b"PAGE TABLE KERNEL ADDRESS OUTSIDE PT_LOAD");
                 }
