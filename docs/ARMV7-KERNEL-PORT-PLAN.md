@@ -1,6 +1,8 @@
 # 🌈 ARMv7-A Redox Kernel Port Plan
 
-> **Status:** planning document; implementation has not started.
+> **Status:** implementation in progress. The AArch32 architecture backend now builds as an ARM ELF and the real kernel reaches `startup::kmain` plus scheduler entry through the paired production QEMU handoff. This is a single-core QEMU `virt` milestone, not a complete ARMv7 kernel runtime or Orange Pi One port.
+>
+> **Verified evidence (2026-12-13):** kernel HEAD `665cdd60182d0c820af3b9d9c5ef4c68b7791615` passed [AArch32 build/ELF workflow 49065577582](https://github.com/danimesq/kernel/actions/runs/49065577582). The paired production handoff passed all seven bootloader CI jobs in [run 49064183863](https://github.com/danimesq/bootloader/actions/runs/49064183863), including TLBIALL, device initialization, kmain and scheduler entry. The test initfs contains only the magic bytes, so first userspace execution remains unverified. H3/Orange Pi hardware, SMP and non-QEMU devices remain open.
 >
 > **Scope:** the Redox kernel in this repository, from a 32-bit ARMv7-A linkable image through a repeatable QEMU boot, kernel runtime, and Orange Pi One bring-up.
 >
