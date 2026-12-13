@@ -81,37 +81,60 @@ pub unsafe fn init(dtb: Option<(usize, usize)>) {
 }
 
 #[cfg_attr(not(dtb), expect(dead_code))]
-pub fn travel_interrupt_ctrl(fdt: &Fdt) {
-    for (_id, node) in fdt.all_nodes() {
-        let Some(marker) = raw_property_value(&node, "interrupt-controller") else {
-            continue;
+pub fn travel_interrupt_ctrl(_fdt: &Fdt) {
+    let Some(Ok(fdt)) = fallible_global_dtb() else {
+        warn!("cannot inspect interrupt controllers: global FDT is invalid");
+        return;
+    };
+    let Ok(nodes) = fdt.all_nodes() else {
+        warn!("cannot inspect interrupt controllers: malformed FDT node tree");
+        return;
+    };
+
+    for entry in nodes {
+        let Ok((_id, node)) = entry else {
+            warn!("stopping interrupt-controller diagnostics at malformed FDT node");
+            return;
+        };
+        let marker = match node.raw_property("interrupt-controller") {
+            Ok(Some(property)) => property.value,
+            Ok(None) => continue,
+            Err(_) => {
+                warn!("ignoring interrupt controller with malformed marker property");
+                continue;
+            }
         };
         if !marker.is_empty() {
             warn!("ignoring malformed non-empty interrupt-controller marker");
             continue;
         }
 
-        let compatible = raw_property_value(&node, "compatible")
-            .and_then(|value| value.split(|byte| *byte == 0).next())
+        let compatible = node
+            .raw_property("compatible")
+            .ok()
+            .flatten()
+            .and_then(|property| property.value.split(|byte| *byte == 0).next())
             .and_then(|value| core::str::from_utf8(value).ok())
             .unwrap_or("<invalid-compatible>");
-        let phandle = node_phandle(&node).unwrap_or(u32::MAX);
-        let cells = raw_u32_property(&node, "#interrupt-cells").unwrap_or(0);
+        let name = node.name().map(|value| value.name).unwrap_or("<invalid-node>");
+        let phandle = fallible_node_phandle(&node).unwrap_or(u32::MAX);
+        let cells = fallible_u32_property(&node, "#interrupt-cells").unwrap_or(0);
 
         debug!(
             "{}, compatible = {}, #interrupt-cells = 0x{:08x}, phandle = 0x{:08x}",
-            node.name(),
-            compatible,
-            cells,
-            phandle,
+            name, compatible, cells, phandle,
         );
 
-        if let Some(parent) = raw_u32_property(&node, "interrupt-parent") {
-            debug!("interrupt-parent = 0x{:08x}", parent);
+        if let Ok(Some(parent)) = node.raw_property("interrupt-parent") {
+            if let Ok(bytes) = <[u8; 4]>::try_from(parent.value) {
+                debug!("interrupt-parent = 0x{:08x}", u32::from_be_bytes(bytes));
+            } else {
+                warn!("interrupt controller has a malformed interrupt-parent");
+            }
         }
-        if let Some(interrupts) = raw_property_value(&node, "interrupts") {
+        if let Ok(Some(interrupts)) = node.raw_property("interrupts") {
             debug!("interrupts begin:");
-            for chunk in interrupts.chunks_exact(4) {
+            for chunk in interrupts.value.chunks_exact(4) {
                 let cell = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
                 debug!("0x{:08x}, ", cell);
             }
@@ -621,19 +644,46 @@ pub(crate) fn node_phandle(node: &FdtNode<'_>) -> Option<u32> {
 
 /// Resolve exactly one node for a phandle. Duplicate phandles are malformed
 /// and are rejected instead of silently selecting the first match.
-pub(crate) fn resolve_interrupt_phandle<'a>(fdt: &Fdt<'a>, phandle: u32) -> Option<FdtNode<'a>> {
+fn fallible_u32_property(node: &FallibleFdtNode<'_>, name: &str) -> Option<u32> {
+    let property = node.raw_property(name).ok().flatten()?;
+    let bytes: [u8; 4] = property.value.try_into().ok()?;
+    Some(u32::from_be_bytes(bytes))
+}
+
+fn fallible_node_phandle(node: &FallibleFdtNode<'_>) -> Option<u32> {
+    let standard = fallible_u32_property(node, "phandle");
+    let legacy = fallible_u32_property(node, "linux,phandle");
+    match (standard, legacy) {
+        (Some(a), Some(b)) if a != b => None,
+        (Some(value), _) | (_, Some(value)) if value != 0 && value != u32::MAX => Some(value),
+        _ => None,
+    }
+}
+
+/// Resolve a phandle by walking the same global DTB through the non-panicking
+/// parser. The original FDT argument preserves the existing call contract.
+pub(crate) fn resolve_interrupt_phandle<'a>(
+    _fdt: &Fdt<'a>,
+    phandle: u32,
+) -> Option<FdtNode<'a>> {
     if phandle == 0 || phandle == u32::MAX {
         return None;
     }
-    let mut resolved = None;
-    for (_, candidate) in fdt.all_nodes() {
-        if node_phandle(&candidate) == Some(phandle) {
+
+    let fallible_fdt = fallible_global_dtb()?.ok()?;
+    let nodes = fallible_fdt.all_nodes().ok()?;
+    let mut resolved: Option<FdtNode<'static>> = None;
+
+    for entry in nodes {
+        let (_, candidate) = entry.ok()?;
+        if fallible_node_phandle(&candidate) == Some(phandle) {
             if resolved.is_some() {
                 return None;
             }
-            resolved = Some(candidate);
+            resolved = Some(candidate.alt::<FdtParser<'static>>());
         }
     }
+
     resolved
 }
 
