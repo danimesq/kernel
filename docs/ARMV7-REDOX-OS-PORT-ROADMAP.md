@@ -392,7 +392,7 @@ The first SD-image/BootROM workflow is present in the paired bootloader branch a
 
 **Exit:** networking and selected peripherals have repeatable hardware tests.
 
-### 🌈 Phase H — Hard-float profile
+### 🌈 Phase I — Hard-float profile
 
 - [ ] Complete the soft-float system first.
 - [ ] Add the separate hard-float target/profile.
@@ -403,7 +403,7 @@ The first SD-image/BootROM workflow is present in the paired bootloader branch a
 
 **Exit:** a separate hard-float image boots and passes the same core-system tests.
 
-### 🌈 Phase I — SMP and graphical expansion
+### 🌈 Phase J — SMP and graphical expansion
 
 - [ ] Enable and stress-test all H3 CPU cores.
 - [ ] Validate inter-processor interrupts, coherency, and TLB shootdown.
