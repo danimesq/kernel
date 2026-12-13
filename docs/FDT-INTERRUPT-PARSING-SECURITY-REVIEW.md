@@ -10,15 +10,15 @@ Functional validation and security validation are separate. A green QEMU handoff
 
 ## Current implementation observations
 
-The manual decoder in `get_interrupt()` has several useful defensive properties:
+The generic-timer path was partially hardened in commit `90419f7e6aa387364e4d4c1316e6062214dfe37e`:
 
-- Uses checked multiplication for the specifier byte size and index offset.
-- Rejects cell counts outside the currently supported range of 1 through 3.
-- Rejects an `interrupts` byte length that is not an exact multiple of the specifier size.
-- Uses checked range arithmetic and slice `.get()` before reading each cell.
-- Converts big-endian cells explicitly.
+- `interrupt-parent`, `phandle`, `linux,phandle`, and `#interrupt-cells` are decoded from raw properties with exact four-byte length checks, avoiding the pinned parser's panic-mode typed-property decoder in this helper.
+- Ancestor lookup follows the actual parent chain and resolves an explicit phandle only when exactly one node matches. Duplicate or malformed references fail closed.
+- The timer decoder requires an `interrupt-controller` marker, supports only 1–3 cells, rejects partial specifiers and out-of-range indices, uses checked arithmetic and slice `.get()`, and converts big-endian cells explicitly.
+- `interrupts-extended` takes precedence and is explicitly rejected by this timer-only decoder rather than silently falling back to `interrupts`.
+- Pure decoder tests cover 1-, 2-, and 3-cell values, unsupported cell counts, truncated properties and invalid indices.
 
-These checks reduce the risk of an out-of-bounds read in this decoder. They do not make the complete parsing path safe by themselves.
+This narrows the risk in the generic-timer helper. It does **not** make the complete interrupt-controller discovery and FDT parsing path safe.
 
 ## Risks and limitations identified
 
@@ -39,11 +39,11 @@ If a malformed DTB can reach this code, a panic during early boot is a denial-of
 
 ### 2. Interrupt-domain validation
 
-The resolved node is currently trusted as an interrupt parent when it exposes `#interrupt-cells`. The path should also validate that the referenced node is a legitimate interrupt controller or interrupt nexus for the supported topology, rather than accepting any node with a matching property.
+The timer helper now requires the resolved node to contain the `interrupt-controller` marker as well as a well-formed `#interrupt-cells`. It still does not implement arbitrary interrupt nexuses or validate the complete controller graph. In particular, `src/dtb/irqchip.rs::IrqChipList::init_inner1` continues to use typed properties from the panic-mode parser, and `init_inner2` can panic when a referenced parent controller is missing.
 
 ### 3. Legacy `interrupts` only
 
-The manual path reads `interrupts`. Device Tree also defines `interrupts-extended`, which carries its own phandle/specifier tuples and takes precedence when present. The current helper does not decode that format. This is a compatibility and correctness limitation; it must not silently interpret an extended-only node as if it had a legacy property.
+The manual path reads `interrupts`. Device Tree also defines `interrupts-extended`, which carries its own phandle/specifier tuples and takes precedence when present. The current timer helper detects `interrupts-extended` and returns `None`; it does not decode that format. This is an explicit fail-closed limitation, not full Device Tree interrupt support.
 
 ### 4. Supported cell-count range
 
@@ -51,7 +51,7 @@ The helper accepts only 1, 2, or 3 cells because those are the shapes represente
 
 ### 5. Missing malformed-input tests
 
-The current tests do not yet comprehensively exercise this interrupt path with malformed input. Missing cases include invalid or unresolved phandles, truncated `interrupt-parent` and `#interrupt-cells` properties, malformed interrupt specifier lengths, out-of-range indices, and invalid interrupt-domain nodes.
+Current tests exercise the pure legacy specifier decoder, but do not yet exercise full DTB-level parent resolution or the IRQ-chip graph. Missing cases include invalid or duplicate phandles, truncated `interrupt-parent` and `#interrupt-cells` properties, malformed controller markers, unresolved controller nodes, `interrupts-extended`, missing parent controllers, and invalid interrupt-domain graphs.
 
 ### 6. DTB trust boundary
 
@@ -59,10 +59,10 @@ The threat model must state who supplies the DTB. A DTB supplied by trusted firm
 
 ## Required follow-up before calling this path hardened
 
-1. Replace panic-mode parsing on this path with a non-panicking parser mode or validated raw-property decoding, after confirming the exact API and error semantics of the pinned `fdt` revision.
+1. Extend validated raw-property decoding into `src/dtb/irqchip.rs::IrqChipList::init_inner1` and `init_inner2`, removing panic-mode typed-property parsing and panic-based handling of missing parent controllers from the ARMv7 IRQ discovery path.
 2. Validate phandle resolution, property lengths, cell counts, and that the resolved node is an appropriate interrupt controller/nexus before decoding.
-3. Define and document the supported interrupt topology and whether `interrupts-extended` is required for any target. If unsupported, reject it explicitly and document the scope.
-4. Add malformed-DTB unit tests for every failure case listed above. Tests must demonstrate graceful rejection rather than panic.
+3. Define and document the supported interrupt topology. Either implement `interrupts-extended` safely or reject it explicitly throughout the IRQ graph, not only in the timer helper.
+4. Add DTB-level malformed-input tests for every failure case listed above. Tests must demonstrate graceful rejection rather than panic.
 5. Run the relevant kernel tests and ARMv7 QEMU production handoff after changes. Consider fuzzing the parser and interrupt-property decoder with bounded DTB inputs.
 6. Revisit the threat model for physical-board firmware and bootloader handoff before claiming security properties beyond the tested configuration.
 
