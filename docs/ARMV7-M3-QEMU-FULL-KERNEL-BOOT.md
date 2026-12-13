@@ -80,7 +80,7 @@ The existing smoke script uses `virt,gic-version=2,secure=off,virtualization=off
 
 For M3, first choose the simplest QEMU platform that can exercise the real boot contract and supported devices. Keep the first full-kernel boot deterministic and single-core if necessary.
 
-For the later H3 milestone, investigate QEMU's `orangepi-pc` machine. It models an Allwinner H3 family board and is much closer to Orange Pi One than `virt`, but it is **not** an exact Orange Pi One board model. Verify the QEMU version's actual device tree, UART, GIC/interrupt topology, timers, RAM layout and SD/MMC emulation before relying on it. If a required H3 peripheral is absent or incomplete, document the gap rather than silently treating the board model as hardware-equivalent.
+For the later H3 milestone, investigate QEMU's `orangepi-pc` machine. It models an Allwinner H3 family board and is much closer to Orange Pi One than `virt`, but it is **not** an exact Orange Pi One board model. QEMU does not synthesize the guest FDT for this Redox handoff path; capture and inspect the control FDT compiled by the pinned U-Boot `orangepi_pc_defconfig`, then capture the runtime, post-fixup FDT when implementing the actual kernel handoff. Verify UART, GIC/interrupt topology, architected and SoC timers, RAM layout and SD/MMC emulation before relying on it. If a required H3 peripheral is absent or incomplete, document the gap rather than silently treating the board model as hardware-equivalent.
 
 ## 🌈 Proposed implementation sequence for M3
 
@@ -194,7 +194,7 @@ Goal: boot the real Redox kernel on an Allwinner H3 board model, preferably QEMU
 Proposed scope:
 
 1. Record the exact QEMU version and supported `orangepi-pc` devices; compare its generated DTB with the Orange Pi One's canonical DTB.
-2. Validate H3 memory layout, UART, interrupt controller, architected timer, clocks/resets and relevant bus translations.
+2. Validate H3 memory from the actual U-Boot handoff, DesignWare APB UART0 and its CCU clock/pinmux, GICv2, the architected non-secure physical timer PPI (index 1), Allwinner PIT, clocks/resets and bus translations. The kernel now preserves U-Boot's UART configuration until the CCU clock rate and baud divisor are explicitly managed.
 3. Add or complete H3-specific device-tree bindings/drivers needed for a stable serial boot.
 4. Add a QEMU H3 boot test that runs the real kernel, not the standalone smoke binary.
 5. Document the differences between Orange Pi PC emulation and Orange Pi One hardware; do not claim exact-board emulation.
