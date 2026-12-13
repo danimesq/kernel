@@ -23,7 +23,7 @@ The port will be delivered in distinct levels:
 | S3: Expanded hardware | USB and other needed peripherals | Enumerate and use supported devices |
 | S4: Graphical system | Display/input/graphics stack and desktop | Only after a supported graphics path exists |
 
-**Kernel milestone update (2026-12-13):** single-core QEMU `virt`/Cortex-A7 now proves the real kernel's `startup::kmain`, scheduler entry, first User-mode ELF entry and a real `SVC SYS_WRITE`. This is not a complete K1/U0 runtime: Relibc, process/signal/thread coverage, broader syscall validation and SMP remain open. A separate QEMU `orangepi-pc` / Allwinner H3 track has been added to the bootloader repository. Its initial CI gate is designed to test the BootROM/U-Boot SD path and read the Redox kernel, initfs and raw RedoxFS partition. That gate is still distinct from booting the Redox kernel on H3; native H3 UART/clock/GIC/timer/sunxi-mmc support and Orange Pi One physical validation remain later work.
+**Kernel milestone update (2026-12-13):** single-core QEMU `virt`/Cortex-A7 proves the real kernel's `startup::kmain`, scheduler entry, first User-mode ELF entry and a real `SVC SYS_WRITE`. This is not a complete K1/U0 runtime: Relibc, process/signal/thread coverage, broader syscall validation and SMP remain open. The separate QEMU `orangepi-pc` / Allwinner H3 track has now passed its first SD transport gate in [bootloader CI run 49128287185](https://github.com/danimesq/bootloader/actions/runs/49128287185): the Allwinner BootROM loaded U-Boot SPL, U-Boot read the real Redox kernel and initfs from FAT32, and 256 sectors from the raw RedoxFS partition. U-Boot performed those reads; the Redox kernel did not boot on H3 in this test. Native H3 UART/clock/GIC/timer/sunxi-mmc support, H3 kernel handoff, and Orange Pi One physical validation remain later work.
 
 The first end-to-end product target is **S0: a headless console Redox system**. Graphics, Wi-Fi, audio, accelerated video, and full desktop functionality are not prerequisites for calling the console port useful.
 
@@ -351,15 +351,15 @@ Start with a framebuffer only if the H3 display hardware and Redox graphics stac
 
 ### 🌈 Phase E — Allwinner H3 platform development on QEMU
 
-- [ ] Build U-Boot SPL from the pinned `orangepi_pc_defconfig`.
-- [ ] Generate a Redox SD image with the BootROM SPL area, FAT32 boot staging partition and raw RedoxFS partition.
-- [ ] Boot the real Allwinner BootROM/U-Boot chain using QEMU `orangepi-pc` and `-sd`.
-- [ ] Require U-Boot to load the real ARMv7 kernel ELF and initfs and read sectors from the raw RedoxFS partition.
-- [ ] Preserve the SD image and serial log as CI artifacts.
+- [x] Build U-Boot SPL from the pinned `orangepi_pc_defconfig`.
+- [x] Generate a Redox SD image with the BootROM SPL area, FAT32 boot staging partition and raw RedoxFS partition.
+- [x] Boot the real Allwinner BootROM/U-Boot chain using QEMU `orangepi-pc` and `-sd`.
+- [x] Require U-Boot to load the real ARMv7 kernel ELF and initfs and read sectors from the raw RedoxFS partition.
+- [x] Preserve the SD image and serial log as CI artifacts.
 - [ ] Add H3 FDT/RAM discovery, UART, clock/reset/pinmux, GIC and timer support in the kernel platform layer.
 - [ ] Implement the native sunxi-mmc host driver and Redox block adapter; validate RedoxFS reads before writes or mounting.
 
-The first SD-image/BootROM workflow is present in the paired bootloader branch and its initial CI run is being debugged. U-Boot reading the disk proves the firmware/SD path, not a native Redox MMC driver or kernel boot on H3.
+The first five checks passed in [bootloader CI run 49128287185](https://github.com/danimesq/bootloader/actions/runs/49128287185). The uploaded [SD image and serial log](https://github.com/danimesq/bootloader/actions/runs/49128287185/artifacts/16681759627) show U-Boot identifying the Orange Pi PC/H3, loading the kernel and initfs, and reading the RedoxFS partition. U-Boot performed the MMC operations; this does not yet validate a native Redox MMC driver or Redox kernel boot on H3.
 
 **Exit:** the Redox kernel itself boots on QEMU H3 with a serial console, and the native kernel SD/MMC path can read the RedoxFS partition.
 
