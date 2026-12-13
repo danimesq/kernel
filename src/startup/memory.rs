@@ -587,6 +587,79 @@ unsafe fn map_memory<A: Arch>(
         #[cfg(target_arch = "arm")]
         crate::arch::armv7::debug::early_marker(b"PAGE TABLE ENTRIES BUILT");
 
+        // Verify every address that must remain usable immediately after TTBR0
+        // is replaced. TLBIALL removes the old TLB translations, so these checks
+        // inspect the new, inactive table before activation.
+        #[cfg(target_arch = "arm")]
+        {
+            let current_pc: usize;
+            let vbar: u32;
+            core::arch::asm!(
+                "adr {pc}, .",
+                pc = out(reg) current_pc,
+                options(nomem, nostack, preserves_flags)
+            );
+            core::arch::asm!(
+                "mrc p15, 0, {value}, c12, c0, 0",
+                value = out(reg) vbar,
+                options(nomem, nostack, preserves_flags)
+            );
+
+            let current_sp = crate::arch::current_stack_ptr() as usize;
+            let kernel_args = A::phys_to_virt(PhysicalAddress::new(args.stack_base as usize)).data();
+            let table_root = A::phys_to_virt(mapper.table().phys()).data();
+
+            let required_mappings = [
+                ("current kernel instruction", current_pc),
+                ("current kernel stack", current_sp),
+                ("exception vector table", vbar as usize),
+                ("KernelArgs direct-map alias", kernel_args),
+                ("new LPAE root direct-map alias", table_root),
+            ];
+
+            for (name, address) in required_mappings {
+                if mapper.translate(VirtualAddress::new(address)).is_none() {
+                    crate::arch::armv7::debug::early_marker(
+                        b"PAGE TABLE REQUIRED MAPPING MISSING",
+                    );
+                    panic!("new ARMv7 page table does not map {name} at {address:#010x}");
+                }
+            }
+
+            if args.hwdesc_base != 0 {
+                let fdt = A::phys_to_virt(PhysicalAddress::new(args.hwdesc_base as usize)).data();
+                if mapper.translate(VirtualAddress::new(fdt)).is_none() {
+                    crate::arch::armv7::debug::early_marker(b"PAGE TABLE FDT MAPPING MISSING");
+                    panic!("new ARMv7 page table does not map the retained FDT");
+                }
+            }
+
+            if args.bootstrap_base != 0 {
+                let bootstrap =
+                    A::phys_to_virt(PhysicalAddress::new(args.bootstrap_base as usize)).data();
+                if mapper.translate(VirtualAddress::new(bootstrap)).is_none() {
+                    crate::arch::armv7::debug::early_marker(
+                        b"PAGE TABLE BOOTSTRAP MAPPING MISSING",
+                    );
+                    panic!("new ARMv7 page table does not map the bootstrap image");
+                }
+            }
+
+            if let Ok((dt, _)) = args.dtb()
+                && let Some((uart_phys, _, _, _, _)) = crate::dtb::diag_uart_range(&dt)
+            {
+                let uart = A::phys_to_virt(uart_phys).data();
+                if mapper.translate(VirtualAddress::new(uart)).is_none() {
+                    crate::arch::armv7::debug::early_marker(b"PAGE TABLE UART MAPPING MISSING");
+                    panic!(
+                        "new ARMv7 page table does not map the diagnostic UART at {uart:#010x}"
+                    );
+                }
+            }
+
+            crate::arch::armv7::debug::early_marker(b"PAGE TABLE LIVE MAPS VERIFIED");
+        }
+
         // Use the new table
         #[cfg(target_arch = "arm")]
         crate::arch::armv7::debug::early_marker(b"PAGE TABLE APPLY BEGIN");
