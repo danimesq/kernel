@@ -149,19 +149,21 @@ impl Arch for Armv7LpaeArch {
 
             // Keep each stage separate while diagnosing the QEMU Cortex-A7
             // LPAE handoff. These markers bypass the logger and COM1 lock.
-            early_uart_marker(b"TLBI:BEGIN\\r\\n");
+            early_uart_marker(b"TLBI:BEGIN\r\n");
             core::arch::asm!("dsb ishst", options(nostack, preserves_flags));
-            early_uart_marker(b"TLBI:DSB-ISHST-DONE\\r\\n");
+            early_uart_marker(b"TLBI:DSB-ISHST-DONE\r\n");
+            // ARMv7-A TLBIALL invalidates all unlocked unified-TLB entries
+            // on this PE. The Rt operand is architecturally ignored.
             core::arch::asm!(
                 "mcr p15, 0, {zero}, c8, c7, 0",
                 zero = in(reg) zero,
                 options(nostack, preserves_flags)
             );
-            early_uart_marker(b"TLBI:MCR-DONE\\r\\n");
+            early_uart_marker(b"TLBI:MCR-DONE\r\n");
             core::arch::asm!("dsb ish", options(nostack, preserves_flags));
-            early_uart_marker(b"TLBI:DSB-ISH-DONE\\r\\n");
+            early_uart_marker(b"TLBI:DSB-ISH-DONE\r\n");
             core::arch::asm!("isb", options(nostack, preserves_flags));
-            early_uart_marker(b"TLBI:ISB-DONE\\r\\n");
+            early_uart_marker(b"TLBI:ISB-DONE\r\n");
         }
     }
 
