@@ -22,7 +22,7 @@ pub(crate) fn new_irqchip(compatible: &str) -> Option<Box<dyn InterruptControlle
     }
 }
 
-pub(crate) fn ic_for_chip(fdt: &Fdt<'_>, node: &FdtNode<'_>) -> Option<usize> {
+pub(crate) fn ic_for_chip<'a>(fdt: &Fdt<'a>, node: &FdtNode<'a>) -> Option<usize> {
     let phandle = crate::dtb::interrupt_parent_phandle(fdt, *node)?;
     unsafe { IRQ_CHIP.phandle_to_ic_idx(PHandle::new(phandle)) }
 }
