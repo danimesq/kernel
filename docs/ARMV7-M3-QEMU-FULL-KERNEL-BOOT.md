@@ -286,3 +286,45 @@ Do not expand PR #7 into Rust compiler upstreaming, the `armv7-unknown-redox` us
 ## 🌈 Current evidence boundary
 
 Current evidence: the paired production QEMU test boots the real Redox kernel through `kstart`, `start`, `startup::kmain` and scheduler entry on single-core QEMU `virt`/Cortex-A7. It does **not** prove first userspace execution, H3 QEMU board support, Orange Pi One hardware boot, SMP, or SD/MMC operation.
+
+
+## 🌈 H3 is a separate, not-yet-passed kernel handoff
+
+The verified M3 result above is QEMU `virt` only. It must not be carried
+forward as evidence that the same loader or kernel handoff works on
+QEMU `orangepi-pc`.
+
+The kernel already has useful H3-compatible building blocks:
+
+- FDT-based DesignWare APB UART discovery. On an Allwinner H3 root compatible,
+  early console initialization preserves the bootloader-configured UART
+  instead of writing the generic 16550 divisor based on a legacy 1.8432 MHz
+  clock.
+- GICv2 discovery for the `arm,gic-400` compatible used by the H3 DTS.
+- ARM architected timer discovery for `arm,armv7-timer`, selecting interrupt
+  index 1 (the non-secure physical timer, PPI 14).
+
+These are source-level compatibility facts, not proof of successful H3
+execution. The H3 GIC and timer are initialized only after the production
+handoff, FDT parsing and memory setup have succeeded. The kernel's early UART
+also depends on the loader's initial page tables mapping the H3 UART0 range
+at `0x01c28000`.
+
+The current bootloader production adapter is still QEMU-virt-specific:
+PL011 at `0x09000000`, VirtIO-MMIO block discovery and a VirtIO-backed
+RedoxFS disk. It cannot be pointed at `orangepi-pc` unchanged. The H3
+BootROM/SPL/U-Boot SD test currently proves only that U-Boot can load the
+kernel/initfs files and read the raw RedoxFS partition. It does not enter the
+production loader or the Redox kernel.
+
+The next H3 work therefore belongs first in the bootloader platform boundary:
+an explicit H3 entry/FDT ABI, a preserved DesignWare UART console, a
+read-only RAM-disk adapter staged by U-Boot's existing MMC implementation,
+and platform-supplied MMIO mappings. This staging route deliberately avoids
+starting a Redox `sunxi-mmc` driver. The detailed producer-side gates are
+tracked in [the bootloader H3 QEMU handoff plan](https://github.com/danimesq/bootloader/blob/armv7-kernel-handoff-abi/docs/ARMV7-ORANGEPI-PC-QEMU.md#h3-kernel-handoff-implementation-gate).
+
+Do not add an H3 `KMAIN ENTERED` marker requirement to the existing
+SD-transport workflow until the H3 loader is genuinely entering the kernel.
+Keep QEMU `virt` as the passing control case. Do not use the Orange Pi One
+physical board to debug this software handoff.
