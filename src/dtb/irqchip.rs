@@ -1,4 +1,4 @@
-use super::{Fdt, FdtNode};
+use super::{FallibleFdt, FallibleFdtNode, Fdt};
 use crate::{
     arch::device::irqchip::new_irqchip, cpu_set::LogicalCpuId, scheme::irq::irq_trigger,
     sync::CleanLockToken,
