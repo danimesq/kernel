@@ -1,4 +1,4 @@
-use super::{travel_interrupt_ctrl, Fdt};
+use super::{Fdt, FdtNode};
 use crate::{
     arch::device::irqchip::new_irqchip, cpu_set::LogicalCpuId, scheme::irq::irq_trigger,
     sync::CleanLockToken,
@@ -286,7 +286,7 @@ impl IrqChipList {
             // domain must not be allowed to participate in later translation.
             let _ = interrupt_cells(&node)?;
             let parents = parse_controller_connections(fdt, &node)?;
-            let ic = crate::arch::device::irqchip::new_irqchip(compatible)
+            let ic = new_irqchip(compatible)
                 .ok_or_else(|| irq_graph_error("no interrupt-controller implementation"))?;
 
             self.chips.push(IrqChipItem {
@@ -562,3 +562,45 @@ pub fn available_irqs_iter(_cpu_id: LogicalCpuId) -> impl Iterator<Item = u8> + 
     error!("available_irqs_iter has been called");
     0..0
 }
+
+#[cfg(test)]
+mod tests {
+    use super::topological_order;
+
+    #[test]
+    fn parents_are_initialized_before_their_children() {
+        let parents = alloc::vec![alloc::vec![], alloc::vec![0], alloc::vec![1], alloc::vec![2]];
+        assert_eq!(topological_order(&parents), Some(alloc::vec![0, 1, 2, 3]));
+    }
+
+    #[test]
+    fn child_waits_for_all_distinct_parents() {
+        let parents = alloc::vec![alloc::vec![], alloc::vec![], alloc::vec![0, 1], alloc::vec![2]];
+        assert_eq!(topological_order(&parents), Some(alloc::vec![0, 1, 2, 3]));
+    }
+
+    #[test]
+    fn repeated_interrupts_from_one_parent_create_one_graph_edge() {
+        let parents = alloc::vec![alloc::vec![], alloc::vec![0, 0], alloc::vec![1]];
+        assert_eq!(topological_order(&parents), Some(alloc::vec![0, 1, 2]));
+    }
+
+    #[test]
+    fn rejects_parent_indices_outside_the_graph() {
+        let parents = alloc::vec![alloc::vec![2], alloc::vec![]];
+        assert_eq!(topological_order(&parents), None);
+    }
+
+    #[test]
+    fn rejects_self_parent_edges() {
+        let parents = alloc::vec![alloc::vec![0]];
+        assert_eq!(topological_order(&parents), None);
+    }
+
+    #[test]
+    fn rejects_cycles() {
+        let parents = alloc::vec![alloc::vec![1], alloc::vec![0]];
+        assert_eq!(topological_order(&parents), None);
+    }
+}
+

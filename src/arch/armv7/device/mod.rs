@@ -32,10 +32,7 @@ pub unsafe fn init_devicetree(fdt: &Fdt<'_>) {
         crate::dtb::irqchip::init(fdt);
 
         let root = fdt.find_node("/").expect("device tree has no root node");
-        let root_phandle = root
-            .raw_property("interrupt-parent")
-            .and_then(|property| property.as_value::<u32>().ok())
-            .map(PHandle::new);
+        let root_phandle = crate::dtb::raw_u32_property(&root, "interrupt-parent").map(PHandle::new);
 
         if let Some(phandle) = root_phandle {
             if let Some(index) = IRQ_CHIP.phandle_to_ic_idx(phandle) {

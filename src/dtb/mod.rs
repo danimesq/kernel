@@ -401,7 +401,7 @@ pub fn register_dev_memory_ranges(dt: &Fdt) {
         // also add direct /soc children because they might not be shown in
         // ranges (an identity-mapped bus may have empty ranges)
         for device in soc_node.children() {
-            if let Some(reg) = device.reg() {
+            if let Some(reg) = device.fallible().reg().ok().flatten() {
                 for entry in reg.iter::<usize, usize>() {
                     let Ok(entry) = entry else {
                         continue;
@@ -444,9 +444,9 @@ pub fn register_dev_memory_ranges(dt: &Fdt) {
         for controller in root
             .children()
             .iter()
-            .filter(|node| node.property::<InterruptController>().is_some())
+            .filter(|node| node.fallible().property::<InterruptController>().ok().flatten().is_some())
         {
-            let Some(regions) = controller.reg() else {
+            let Some(regions) = controller.fallible().reg().ok().flatten() else {
                 continue;
             };
             for region in regions.iter::<usize, usize>() {
@@ -470,7 +470,7 @@ pub fn register_dev_memory_ranges(dt: &Fdt) {
 }
 
 fn translate_bus_address(bus: FdtNode<'_>, address: usize, size: usize) -> Option<usize> {
-    let ranges = bus.ranges()?;
+    let ranges = bus.fallible().ranges().ok().flatten()?;
     if ranges.iter::<usize, usize, usize>().next().is_none() {
         return Some(address);
     }
@@ -570,12 +570,17 @@ pub fn get_mmio_address(
 
 /// Read a raw FDT property through the parser's fallible mode. This avoids
 /// routing malformed property data through the repository's panic-mode alias.
-pub(crate) fn raw_property_value<'a>(node: &FdtNode<'a>, name: &str) -> Option<&'a [u8]> {
+pub(crate) fn fallible_raw_property_value<'a>(
+    node: &FdtNode<'a>,
+    name: &str,
+) -> Result<Option<&'a [u8]>, FdtError> {
     node.fallible()
         .raw_property(name)
-        .ok()
-        .flatten()
-        .map(|property| property.value)
+        .map(|property| property.map(|property| property.value))
+}
+
+pub(crate) fn raw_property_value<'a>(node: &FdtNode<'a>, name: &str) -> Option<&'a [u8]> {
+    fallible_raw_property_value(node, name).ok().flatten()
 }
 
 /// Read a single big-endian 32-bit FDT property without invoking a
@@ -618,9 +623,13 @@ pub(crate) fn resolve_interrupt_phandle<'a>(fdt: &Fdt<'a>, phandle: u32) -> Opti
 pub fn interrupt_parent<'a>(fdt: &Fdt<'a>, node: FdtNode<'a>) -> Option<FdtNode<'a>> {
     // Explicit properties take precedence. A malformed explicit value fails
     // closed rather than falling back to a different interrupt domain.
-    if raw_property_value(&node, "interrupt-parent").is_some() {
-        let phandle = raw_u32_property(&node, "interrupt-parent")?;
-        return resolve_interrupt_phandle(fdt, phandle);
+    match fallible_raw_property_value(&node, "interrupt-parent") {
+        Ok(Some(_)) => {
+            let phandle = raw_u32_property(&node, "interrupt-parent")?;
+            return resolve_interrupt_phandle(fdt, phandle);
+        }
+        Ok(None) => {}
+        Err(_) => return None,
     }
 
     // The pinned fdt crate's typed InterruptParent parser does not follow an
@@ -628,9 +637,13 @@ pub fn interrupt_parent<'a>(fdt: &Fdt<'a>, node: FdtNode<'a>) -> Option<FdtNode<
     // decode each raw property without its panic-mode typed parser.
     let mut ancestor = node.parent()?;
     loop {
-        if raw_property_value(&ancestor, "interrupt-parent").is_some() {
-            let phandle = raw_u32_property(&ancestor, "interrupt-parent")?;
-            return resolve_interrupt_phandle(fdt, phandle);
+        match fallible_raw_property_value(&ancestor, "interrupt-parent") {
+            Ok(Some(_)) => {
+                let phandle = raw_u32_property(&ancestor, "interrupt-parent")?;
+                return resolve_interrupt_phandle(fdt, phandle);
+            }
+            Ok(None) => {}
+            Err(_) => return None,
         }
         let Some(parent) = ancestor.parent() else {
             break;
@@ -695,10 +708,7 @@ pub fn get_interrupt<'a>(fdt: &Fdt<'a>, node: &FdtNode<'a>, idx: usize) -> Optio
 
     // This decoder currently supports direct interrupt-controller providers
     // such as the GIC, not arbitrary interrupt nexuses with interrupt-map.
-    if !parent
-        .raw_property("interrupt-controller")
-        .is_some_and(|property| property.value.is_empty())
-    {
+    if !raw_property_value(&parent, "interrupt-controller").is_some_and(|value| value.is_empty()) {
         return None;
     }
     let cells = usize::try_from(raw_u32_property(&parent, "#interrupt-cells")?).ok()?;
