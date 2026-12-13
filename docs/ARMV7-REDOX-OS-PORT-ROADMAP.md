@@ -23,6 +23,8 @@ The port will be delivered in distinct levels:
 | S3: Expanded hardware | USB and other needed peripherals | Enumerate and use supported devices |
 | S4: Graphical system | Display/input/graphics stack and desktop | Only after a supported graphics path exists |
 
+**Kernel milestone update (2026-12-13):** the project has passed K0 on single-core QEMU `virt`/Cortex-A7. The paired production loader reaches the real kernel's `startup::kmain` and scheduler entry. This is not yet K1: first userspace execution, complete runtime/syscall validation, SMP, H3-specific peripherals, and physical Orange Pi One boot remain open.
+
 The first end-to-end product target is **S0: a headless console Redox system**. Graphics, Wi-Fi, audio, accelerated video, and full desktop functionality are not prerequisites for calling the console port useful.
 
 Kernel-only success, a console system, and full board support must never be reported as the same thing.
@@ -61,7 +63,7 @@ The following observations come from the public GitHub mirrors of the Redox repo
 
 | Component | Existing ARM-related material | Remaining work |
 | --- | --- | --- |
-| Redox kernel | AArch64 implementation and a generic FDT parser | New AArch32 architecture, 32-bit audit, MMU, exceptions, interrupts, context, syscall entry |
+| Redox kernel | Partial AArch32 architecture backend; real kernel reaches kmain and scheduler on single-core QEMU virt | Complete runtime validation, first userspace process, malformed-DTB hardening, SMP, and Orange Pi One/H3 hardware bring-up |
 | Rust toolchain | Built-in bare-metal ARMv7-A targets | Validate the pinned nightly and integrate project target naming |
 | Redox bootloader | asm/arm/start.s contains a minimal vector/start stub, stack setup, and a call into kstart | This is not a complete ARM boot path; inspect linking, platform entry, memory/FDT, storage, and board hand-off |
 | Relibc | ARM assembly exists for setjmp/longjmp | The Redox runtime still needs ARM process, signal, TLS, syscall, and context support |
