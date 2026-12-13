@@ -663,28 +663,38 @@ fn fallible_node_phandle(node: &FallibleFdtNode<'_>) -> Option<u32> {
 /// Resolve a phandle by walking the same global DTB through the non-panicking
 /// parser. The original FDT argument preserves the existing call contract.
 pub(crate) fn resolve_interrupt_phandle<'a>(
-    _fdt: &Fdt<'a>,
+    fdt: &Fdt<'a>,
     phandle: u32,
 ) -> Option<FdtNode<'a>> {
     if phandle == 0 || phandle == u32::MAX {
         return None;
     }
 
+    // First resolve the phandle using the non-panicking parser. Store only the
+    // stable node ID, then retrieve that node from the caller's FDT view so the
+    // returned node retains exactly the tree lifetime supplied by the caller.
     let fallible_fdt = fallible_global_dtb()?.ok()?;
     let nodes = fallible_fdt.all_nodes().ok()?;
-    let mut resolved: Option<FdtNode<'static>> = None;
+    let mut resolved_id = None;
 
     for entry in nodes {
         let (_, candidate) = entry.ok()?;
         if fallible_node_phandle(&candidate) == Some(phandle) {
-            if resolved.is_some() {
+            if resolved_id.is_some() {
                 return None;
             }
-            resolved = Some(candidate.alt::<FdtParser<'static>>());
+            resolved_id = Some(candidate.id());
         }
     }
 
-    resolved
+    let resolved_id = resolved_id?;
+    for (_, candidate) in fdt.all_nodes() {
+        if candidate.id() == resolved_id {
+            return Some(candidate);
+        }
+    }
+
+    None
 }
 
 #[cfg_attr(not(dtb), expect(dead_code))]
