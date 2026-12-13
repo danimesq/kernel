@@ -1,6 +1,8 @@
 # 🌈 ARMv7 M3: full Redox kernel boot on QEMU
 
-> Status: production handoff integration is implemented in [bootloader PR #1](https://github.com/danimesq/bootloader/pull/1). The paired QEMU CI now builds both real binaries and requires the kernel's `ARMV7: KMAIN ENTERED` marker. The first successful integration run is still required before declaring M3 boot proven.
+> Status: the single-core QEMU production handoff gate is verified; first userspace execution and physical-board validation remain open.
+
+> **Verified update (2026-12-13):** M3's single-core QEMU production handoff gate has passed. Bootloader workflow [49064183863](https://github.com/danimesq/bootloader/actions/runs/49064183863) passed all seven jobs on bootloader HEAD `4d976f0ed3ebb24888f55403f362fb76c769ac31`; it builds the paired kernel branch and requires the real kernel's `ARMV7: KMAIN ENTERED` marker. Kernel HEAD `665cdd60182d0c820af3b9d9c5ef4c68b7791615` also passed its AArch32 build/ELF workflow [49065577582](https://github.com/danimesq/kernel/actions/runs/49065577582). The serial trace confirms TLBIALL completion, active kernel page tables, memory/per-CPU/allocator/logger/device initialization, kmain entry and scheduler entry. This remains QEMU `virt` evidence only. The 8-byte initfs fixture is not a valid bootstrap executable, so first userspace execution is a separate open gate. Orange Pi One/H3, SMP and physical-board support are not established by this milestone. Historical investigation steps below are retained as development history and are superseded where they describe the producer, QEMU handoff or kmain gate as still pending.
 
 ## 🌈 Context
 
@@ -18,13 +20,13 @@ The milestone is not complete merely because the ELF links, QEMU starts, or a st
 
 ### Required evidence
 
-- [ ] A documented, reproducible QEMU command and machine/CPU configuration.
+- [x] A documented, reproducible QEMU command and machine/CPU configuration.
 - [x] A boot hand-off matching the exact `startup::KernelArgs` ABI expected by this kernel, including the retained `KernelArgs*` direct-map address in r0.
 - [x] Valid kernel, stack, environment, hardware-description/DTB, memory-area and bootstrap/initfs ranges are produced and preflight-validated.
 - [x] The production loader creates the AArch32 SVC/LPAE translation regime and maps the kernel high-half image, RAM direct map and required MMIO.
-- [ ] The real kernel reaches its own serial success marker after `startup::kmain` begins, as confirmed by a completed QEMU integration run.
+- [x] The real kernel emits `ARMV7: KMAIN ENTERED`; serial evidence also confirms scheduler entry.
 - [x] CI builds both real ELFs, creates a RedoxFS fixture, launches the production loader in QEMU, captures serial output, requires the real marker and uploads logs.
-- [ ] The existing standalone smoke test remains separately labelled as a smoke test; it must not be reported as a full-kernel boot.
+- [x] The existing standalone smoke test remains separately labelled as a smoke test; it is not used as full-kernel boot evidence.
 
 A first M3 pass may use one CPU. PSCI secondary CPU release and complete SMP bring-up are explicitly not prerequisites for the first single-core full-kernel milestone, but their status and constraints must remain visible.
 
@@ -248,7 +250,7 @@ The last active task was **instrumenting entry into `startup::kmain` on ARMv7**.
 - `src/log.rs::Writer::new` acquires the global log, graphical-debug display and architecture serial writer. The ARM writer uses `arch::device::serial::COM1`. Before adding early prints, verify that `COM1` has been initialized and that taking these locks is safe at that point. For milestones before normal logging is ready, prefer a small ARM early-console helper that writes directly to the already initialized serial device; do not accidentally deadlock by recursively entering the logger.
 - The current `println!` macro routes through the global `log::Writer`; it is not automatically safe at every point in `start`.
 
-The investigation paused before changing these functions. No `kmain` instrumentation has been committed yet, and there is no full-kernel boot result.
+The investigation and instrumentation described above have since progressed: the real kernel reaches `kmain` and the scheduler in the paired production QEMU test. The minimal initfs still lacks a valid bootstrap executable, so first userspace execution remains unproven.
 
 ### Exact next implementation steps
 
@@ -283,4 +285,4 @@ Do not expand PR #7 into Rust compiler upstreaming, the `armv7-unknown-redox` us
 
 ## 🌈 Current evidence boundary
 
-At the time this plan was written, the merged #6 CI proves AArch32 compile/link/ELF validation and a separate Cortex-A7 smoke image. It does **not** prove that the real Redox kernel has booted, that the H3 QEMU board model boots it, that Orange Pi One hardware boots it, or that SD/MMC works.
+Current evidence: the paired production QEMU test boots the real Redox kernel through `kstart`, `start`, `startup::kmain` and scheduler entry on single-core QEMU `virt`/Cortex-A7. It does **not** prove first userspace execution, H3 QEMU board support, Orange Pi One hardware boot, SMP, or SD/MMC operation.
