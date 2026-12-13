@@ -275,18 +275,34 @@ Driver work should follow the intended system milestones rather than trying to s
 | P1 | GIC-400 path | IRQ delivery |
 | P1 | Timer | Scheduler and timekeeping |
 | P1 | Clock/reset/pinctrl dependencies | Enable selected board peripherals |
-| P2 | SD/MMC | Persistent root filesystem and packages |
+| P2 | SD/MMC userspace driver | Persistent root filesystem and packages |
 | P2 | RedoxFS/initfs integration | Bootable persistent system |
 | P3 | Ethernet | Networking |
 | P3 | USB host and devices | Keyboard, storage, and adapters |
+| P3 | TWI/I²C | Board peripherals and device discovery |
 | P4 | Display and input | Graphical interface |
 | P4 | Audio, video, Wi-Fi, camera, acceleration | Expanded multimedia/hardware support |
 
 This priority order is provisional. Confirm hardware blocks, clock/reset dependencies, pin routing, and DTB properties from the actual H3 board description.
 
+#### 🌈 Redox driver placement: sunxi-mmc
+
+The native Allwinner H3 `sunxi-mmc` host driver should be implemented as a **userspace driver daemon in the Redox drivers component/repository**, not as a monolithic kernel driver.
+
+- **`/kernel`:** provide and validate only the generic mechanisms the daemon needs, such as FDT/device discovery, physical MMIO mapping, interrupt delivery, memory management, and any required DMA/IOMMU or cache-maintenance primitives. Add a missing generic kernel capability only when the driver contract demonstrates that it is needed.
+- **`/base`:** integrate/package the driver in the ARMv7 base/initfs configuration and arrange its startup and permissions/namespaces. The driver implementation itself does not belong here.
+- **`/bootloader`:** keep firmware/loader responsibilities only. U-Boot may continue loading the kernel/initfs and performing early SD reads, but that is not the runtime Redox block driver.
+- **Redox drivers component:** implement the H3-specific controller daemon and expose a Redox block-device scheme/interface that the filesystem layer can consume.
+
+This follows Redox's userspace-driver architecture and keeps controller bugs outside the kernel. Do not put the complete Allwinner register driver in `src/arch/armv7` merely because the first H3 bring-up is happening in the kernel repository.
+
+For the first implementation, use **PIO (programmed I/O)**, not DMA. Keep the first transport path small and observable: controller reset/initialization, command issue, response decoding, status/error reporting, bounded timeouts, data transfer, block addressing/capacity, and read-integrity checks. Validate single- and multi-block reads as supported by the controller contract. Add writes only after read-only operation is reliable. DMA is a later optimization after PIO correctness, cache coherency, alignment, and buffer ownership are independently understood.
+
+The initial RedoxFS integration should be read-only. Verify known sectors and filesystem metadata through the userspace block interface before enabling writes or mounting a writable root filesystem.
+
 ### 🌈 4.9 Graphics and desktop
 
-Graphics are intentionally not part of the first end-to-end milestone.
+Graphics are intentionally not part of the first end-to-end console milestone, but graphics development and testing can proceed as a **separate ARMv7 QEMU track**. It must not be blocked by the fact that QEMU's `orangepi-pc` machine does not emulate the H3 display/GPU/audio path.
 
 A later graphics port requires more than an ARM kernel:
 
@@ -298,7 +314,15 @@ A later graphics port requires more than an ARM kernel:
 - compositor and desktop application availability;
 - acceleration strategy where supported.
 
-Start with a framebuffer only if the H3 display hardware and Redox graphics stack provide a maintainable path. Do not promise accelerated graphics solely because the SoC advertises a GPU.
+Do not treat generic QEMU graphics as proof of H3 display support. In particular, a virtio-gpu test does not validate the H3 Mali GPU, DE2 display engine, TCON, HDMI controller, PHY, connector, or board pin routing.
+
+#### 🌈 Separate QEMU graphics track
+
+Use a different ARMv7-capable QEMU machine for generic graphics development, independently of the H3 `orangepi-pc` platform track. The first candidate is QEMU `virt` with an emulated `virtio-gpu` device, subject to confirming that the pinned QEMU build exposes the device (`-device help`) and that the selected ARM machine accepts it.
+
+This track can validate the generic Redox graphics/userspace path and the virtio-gpu protocol/driver path where supported. A machine/device that exposes only a framebuffer can still validate framebuffer discovery, mapping, pixel formats, and scanout, but it does not validate a GPU command interface. Record the exact machine, device, QEMU version, display backend, and tested protocol for each CI gate.
+
+HDMI-specific validation is a separate boundary: generic QEMU display output is not an HDMI PHY simulation. H3-specific display work must later be adapted to the actual Allwinner H3 display pipeline and board description, then validated on Orange Pi One/PC hardware. The absence of H3 HDMI/GPU emulation in `orangepi-pc` is a limitation of that machine model, not a reason to abandon the independent ARMv7 graphics track or to claim that the physical H3 path is already tested.
 
 ## 🌈 5. End-to-end implementation phases
 
@@ -356,12 +380,18 @@ Start with a framebuffer only if the H3 display hardware and Redox graphics stac
 - [x] Boot the real Allwinner BootROM/U-Boot chain using QEMU `orangepi-pc` and `-sd`.
 - [x] Require U-Boot to load the real ARMv7 kernel ELF and initfs and read sectors from the raw RedoxFS partition.
 - [x] Preserve the SD image and serial log as CI artifacts.
-- [ ] Add H3 FDT/RAM discovery, UART, clock/reset/pinmux, GIC and timer support in the kernel platform layer.
-- [ ] Implement the native sunxi-mmc host driver and Redox block adapter; validate RedoxFS reads before writes or mounting.
+- [ ] Discover and validate H3 FDT nodes, RAM ranges, reservations, and board-specific differences.
+- [ ] Bring up the H3 UART, clocks, reset controls, pinmux, and serial console in Redox.
+- [ ] Bring up and validate the H3 GIC and timer path.
+- [ ] Implement the native H3 `sunxi-mmc` userspace driver in the Redox drivers component, starting with PIO.
+- [ ] Expose the controller through the Redox block-device interface and validate read-only RedoxFS access/integrity.
+- [ ] Add EMAC, USB 2.0 host, and TWI/I²C support after the console and storage foundations are stable.
 
-The first five checks passed in [bootloader CI run 49128287185](https://github.com/danimesq/bootloader/actions/runs/49128287185). The uploaded [SD image and serial log](https://github.com/danimesq/bootloader/actions/runs/49128287185/artifacts/16681759627) show U-Boot identifying the Orange Pi PC/H3, loading the kernel and initfs, and reading the RedoxFS partition. U-Boot performed the MMC operations; this does not yet validate a native Redox MMC driver or Redox kernel boot on H3.
+The first five checks passed in [bootloader CI run 49128287185](https://github.com/danimesq/bootloader/actions/runs/49128287185). The uploaded [SD image and serial log](https://github.com/danimesq/bootloader/actions/runs/49128287185/artifacts/16681759627) show U-Boot identifying the Orange Pi PC/H3, loading the kernel and initfs, and reading the RedoxFS partition. U-Boot performed the MMC operations; this does not validate a native Redox MMC driver or Redox kernel boot on H3.
 
-**Exit:** the Redox kernel itself boots on QEMU H3 with a serial console, and the native kernel SD/MMC path can read the RedoxFS partition.
+Keep QEMU `orangepi-pc` as the H3 peripheral laboratory. Do not assume its DTB, memory size, or pinmux is identical to the Orange Pi One. Validate each board's own FDT and wiring before reusing board-specific configuration. Do not move to physical Orange Pi One testing merely because the U-Boot SD transport gate passed; first complete the H3 kernel platform and userspace storage gates in QEMU to the extent the model supports them.
+
+**Exit:** the Redox kernel reaches a stable H3 serial-console/runtime state, and the native userspace SD/MMC driver exposes verified read-only block access to RedoxFS. This is distinct from U-Boot's already-passed SD reads.
 
 ### 🌈 Phase F — Orange Pi One physical validation
 
