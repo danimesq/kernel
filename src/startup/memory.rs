@@ -39,6 +39,23 @@ struct BootloaderMemoryEntry {
     pub kind: BootloaderMemoryKind,
 }
 
+// Keep synchronized with redox-os/bootloader::OsMemoryKind/OsMemoryEntry.
+const _: () = {
+    assert!(core::mem::size_of::<BootloaderMemoryKind>() == 8);
+    assert!(core::mem::size_of::<BootloaderMemoryEntry>() == 24);
+    assert!(core::mem::align_of::<BootloaderMemoryEntry>() == 8);
+    assert!(core::mem::offset_of!(BootloaderMemoryEntry, base) == 0);
+    assert!(core::mem::offset_of!(BootloaderMemoryEntry, size) == 8);
+    assert!(core::mem::offset_of!(BootloaderMemoryEntry, kind) == 16);
+    assert!(BootloaderMemoryKind::Null as u64 == 0);
+    assert!(BootloaderMemoryKind::Free as u64 == 1);
+    assert!(BootloaderMemoryKind::Reclaim as u64 == 2);
+    assert!(BootloaderMemoryKind::Reserved as u64 == 3);
+    assert!(BootloaderMemoryKind::Kernel as u64 == 0x100);
+    assert!(BootloaderMemoryKind::Device as u64 == 0x101);
+    assert!(BootloaderMemoryKind::IdentityMap as u64 == 0x102);
+};
+
 #[derive(Clone, Copy, Debug)]
 struct MemoryEntry {
     pub start: usize,
@@ -314,6 +331,70 @@ unsafe fn add_memory(areas: &mut [MemoryArea], area_i: &mut usize, mut area: Mem
     }
 }
 
+/// Return the highest page-table level that this architecture can encode
+/// as a block descriptor. Probe the descriptor conversion itself rather than
+/// a pointer-sized flag: ARMv7 LPAE uses 64-bit descriptors where block/page
+/// distinction is the clearing of bit[1], not a set-only usize flag.
+fn highest_huge_page_level<A: Arch>() -> u8 {
+    (NonZeroU8::new(1).unwrap()..NonZeroU8::MAX)
+        .position(|level| A::entry_set_large(level, A::ENTRY_FLAG_DEFAULT_PAGE_U64).is_none())
+        .map_or(0, |index| u8::try_from(index).unwrap())
+}
+
+#[cfg(target_arch = "arm")]
+fn armv7_early_halt(marker: &'static [u8]) -> ! {
+    crate::arch::armv7::debug::early_marker(marker);
+    loop {
+        unsafe {
+            core::arch::asm!("wfi", options(nomem, nostack, preserves_flags));
+        }
+    }
+}
+
+#[cfg(target_arch = "arm")]
+fn armv7_write_hex(writer: &mut crate::arch::armv7::debug::Writer<'_>, value: usize) {
+    const DIGITS: &[u8; 16] = b"0123456789ABCDEF";
+    let width = core::mem::size_of::<usize>() * 2;
+    let mut index = 0;
+    while index < width {
+        let shift = (width - index - 1) * 4;
+        let digit = ((value >> shift) & 0xF) as usize;
+        writer.write(&[DIGITS[digit]]);
+        index += 1;
+    }
+}
+
+#[cfg(target_arch = "arm")]
+fn armv7_early_halt_translation_mismatch(
+    label: &'static [u8],
+    virtual_address: usize,
+    expected_physical: usize,
+    actual_physical: usize,
+    kernel_base: usize,
+    kernel_virtual_base: usize,
+) -> ! {
+    let mut writer = crate::arch::armv7::debug::Writer::new();
+    writer.write(b"ARMV7: PAGE TABLE KERNEL TRANSLATION MISMATCH ");
+    writer.write(label);
+    writer.write(b" VA=0x");
+    armv7_write_hex(&mut writer, virtual_address);
+    writer.write(b" EXPECTED_PA=0x");
+    armv7_write_hex(&mut writer, expected_physical);
+    writer.write(b" ACTUAL_PA=0x");
+    armv7_write_hex(&mut writer, actual_physical);
+    writer.write(b" KERNEL_BASE=0x");
+    armv7_write_hex(&mut writer, kernel_base);
+    writer.write(b" KERNEL_VA_BASE=0x");
+    armv7_write_hex(&mut writer, kernel_virtual_base);
+    writer.write(b"\n");
+
+    loop {
+        unsafe {
+            core::arch::asm!("wfi", options(nomem, nostack, preserves_flags));
+        }
+    }
+}
+
 fn kernel_page_flags<A: Arch>(virt: VirtualAddress) -> PageFlags<A> {
     use crate::kernel_executable_offsets::*;
     let virt_addr = virt.data();
@@ -428,13 +509,18 @@ unsafe fn map_memory<A: Arch>(
     bump_allocator: &mut BumpAllocator<A>,
 ) {
     unsafe {
+        #[cfg(target_arch = "arm")]
+        crate::arch::armv7::debug::early_marker(b"PAGE TABLE BUILD BEGIN");
+
         let mut mapper = PageMapper::<A, _>::create(TableKind::Kernel, &mut *bump_allocator)
             .expect("failed to create Mapper");
+        #[cfg(target_arch = "arm")]
+        crate::arch::armv7::debug::early_marker(b"PAGE TABLE MAPPER READY");
 
-        let highest_huge_level = (NonZeroU8::new(1).unwrap()..NonZeroU8::MAX)
-            .position(|lvl| A::entry_flag_large(lvl).is_none())
-            .map_or(0, |i| u8::try_from(i).unwrap());
+        let highest_huge_level = highest_huge_page_level::<A>();
         info!("Highest huge page level: {highest_huge_level}");
+        #[cfg(target_arch = "arm")]
+        crate::arch::armv7::debug::early_marker(b"PAGE TABLE BLOCK LEVEL READY");
 
         // Map all physical areas at PHYS_OFFSET
         let physmap_flags = PageFlags::new()
@@ -456,6 +542,8 @@ unsafe fn map_memory<A: Arch>(
                 highest_huge_level,
             );
         }
+        #[cfg(target_arch = "arm")]
+        crate::arch::armv7::debug::early_marker(b"PAGE TABLE DIRECT MAP READY");
 
         // Map bootloader stack (also physically contiguous, but never in the memory map, as it
         // shouldn't be).
@@ -481,12 +569,14 @@ unsafe fn map_memory<A: Arch>(
         let kernel_area = (*MEMORY_MAP.get()).kernel().unwrap();
         let kernel_base = kernel_area.start;
         let kernel_size = kernel_area.end.saturating_sub(kernel_area.start);
-        // Map kernel at KERNEL_OFFSET
+        // KernelArgs.kernel_base is the physical address corresponding to the
+        // first page-rounded PT_LOAD virtual address, not the linker window
+        // base. The ELF header page at KERNEL_OFFSET is intentionally absent
+        // from PT_LOAD, so start the new mapping at __text_start().
+        let kernel_virtual_base = crate::kernel_executable_offsets::__text_start();
         for i in 0..kernel_size / A::PAGE_SIZE {
             let phys = PhysicalAddress::new(kernel_base + i * PAGE_SIZE);
-            let virt = VirtualAddress::new(
-                crate::kernel_executable_offsets::KERNEL_OFFSET() + i * PAGE_SIZE,
-            );
+            let virt = VirtualAddress::new(kernel_virtual_base + i * PAGE_SIZE);
             let flags = kernel_page_flags::<A>(virt);
             let flush = mapper
                 .map_phys(virt, phys, flags, 0)
@@ -508,6 +598,9 @@ unsafe fn map_memory<A: Arch>(
             }
         }
 
+        #[cfg(target_arch = "arm")]
+        crate::arch::armv7::debug::early_marker(b"PAGE TABLE KERNEL MAP READY");
+
         //map dev mem
         for area in (*MEMORY_MAP.get()).devices() {
             let base = area.start;
@@ -522,6 +615,9 @@ unsafe fn map_memory<A: Arch>(
                 flush.ignore(); // Not the active table
             }
         }
+
+        #[cfg(target_arch = "arm")]
+        crate::arch::armv7::debug::early_marker(b"PAGE TABLE DEVICE MAP READY");
 
         // Ensure graphical debug region remains paged
         {
@@ -544,9 +640,115 @@ unsafe fn map_memory<A: Arch>(
 
         debug!("Table: {:X}", mapper.table().phys().data());
         mapper.table().debug_entries(|args| debug!("{args}"));
+        #[cfg(target_arch = "arm")]
+        crate::arch::armv7::debug::early_marker(b"PAGE TABLE ENTRIES BUILT");
+
+        // Verify every address that must remain usable immediately after TTBR0
+        // is replaced. TLBIALL removes the old TLB translations, so these checks
+        // inspect the new, inactive table before activation.
+        #[cfg(target_arch = "arm")]
+        {
+            let current_pc: usize;
+            let vbar: u32;
+            core::arch::asm!(
+                "adr {pc}, .",
+                pc = out(reg) current_pc,
+                options(nomem, nostack, preserves_flags)
+            );
+            core::arch::asm!(
+                "mrc p15, 0, {value}, c12, c0, 0",
+                value = out(reg) vbar,
+                options(nomem, nostack, preserves_flags)
+            );
+
+            let current_sp = crate::arch::current_stack_ptr() as usize;
+            let kernel_virtual_base = crate::kernel_executable_offsets::__text_start();
+            let kernel_virtual_end = kernel_virtual_base
+                .checked_add(kernel_size)
+                .expect("kernel virtual span overflow");
+
+            // The contiguous physical Kernel area begins at the first PT_LOAD
+            // page. Check both reachability and the exact VA -> PA offset so a
+            // shifted high-half mapping cannot pass as merely "mapped".
+            for (label, address) in [
+                (&b"CURRENT_PC"[..], current_pc),
+                (&b"CURRENT_SP"[..], current_sp),
+                (&b"VBAR"[..], vbar as usize),
+            ] {
+                if address < kernel_virtual_base || address >= kernel_virtual_end {
+                    armv7_early_halt(b"PAGE TABLE KERNEL ADDRESS OUTSIDE PT_LOAD");
+                }
+
+                let expected_physical = kernel_base + (address - kernel_virtual_base);
+                // RMM's translate() returns the physical frame base encoded
+                // in the leaf descriptor. It deliberately does not add the
+                // byte offset from the queried virtual address.
+                let expected_frame = align_down(expected_physical);
+                match mapper.translate(VirtualAddress::new(address)) {
+                    Some((actual, _)) if actual.data() == expected_frame => {}
+                    Some((actual, _)) => {
+                        armv7_early_halt_translation_mismatch(
+                            label,
+                            address,
+                            expected_frame,
+                            actual.data(),
+                            kernel_base,
+                            kernel_virtual_base,
+                        );
+                    }
+                    None => {
+                        armv7_early_halt(b"PAGE TABLE REQUIRED MAPPING MISSING");
+                    }
+                }
+            }
+
+            let verify_direct_alias = |address: usize, expected_physical: usize| {
+                match mapper.translate(VirtualAddress::new(address)) {
+                    Some((actual, _)) if actual.data() == expected_physical => {}
+                    Some(_) => {
+                        armv7_early_halt(b"PAGE TABLE DIRECT MAP TRANSLATION MISMATCH");
+                    }
+                    None => {
+                        armv7_early_halt(b"PAGE TABLE DIRECT MAP MISSING");
+                    }
+                }
+            };
+
+            let kernel_args =
+                A::phys_to_virt(PhysicalAddress::new(args.stack_base as usize)).data();
+            verify_direct_alias(kernel_args, args.stack_base as usize);
+
+            let table_physical = mapper.table().phys().data();
+            let table_root = A::phys_to_virt(mapper.table().phys()).data();
+            verify_direct_alias(table_root, table_physical);
+
+            if args.hwdesc_base != 0 {
+                let fdt = A::phys_to_virt(PhysicalAddress::new(args.hwdesc_base as usize)).data();
+                verify_direct_alias(fdt, args.hwdesc_base as usize);
+            }
+
+            if args.bootstrap_base != 0 {
+                let bootstrap =
+                    A::phys_to_virt(PhysicalAddress::new(args.bootstrap_base as usize)).data();
+                verify_direct_alias(bootstrap, args.bootstrap_base as usize);
+            }
+
+            if let Ok((dt, _)) = args.dtb()
+                && let Some((uart_phys, _, _, _, _)) = crate::dtb::diag_uart_range(&dt)
+            {
+                let uart = A::phys_to_virt(uart_phys).data();
+                verify_direct_alias(uart, uart_phys.data());
+            }
+
+            crate::arch::armv7::debug::early_marker(b"PAGE TABLE LIVE MAPS VERIFIED");
+        }
 
         // Use the new table
+        #[cfg(target_arch = "arm")]
+        crate::arch::armv7::debug::early_marker(b"PAGE TABLE APPLY BEGIN");
         mapper.make_current();
+        #[cfg(target_arch = "arm")]
+        crate::arch::armv7::debug::early_marker(b"PAGE TABLE ACTIVE");
     }
 }
 
@@ -556,6 +758,8 @@ pub unsafe fn init(
     high_limit: Option<usize>,
 ) -> BumpAllocator<CurrentRmmArch> {
     register_memory_from_kernel_args(args);
+    #[cfg(target_arch = "arm")]
+    crate::arch::armv7::debug::early_marker(b"MEMORY AREAS REGISTERED");
 
     unsafe {
         let physmem_limit = MemoryEntry {

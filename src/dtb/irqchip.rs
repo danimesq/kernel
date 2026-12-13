@@ -1,39 +1,22 @@
-use super::{travel_interrupt_ctrl, Fdt};
+use super::{FallibleFdt, FallibleFdtNode, Fdt};
 use crate::{
     arch::device::irqchip::new_irqchip, cpu_set::LogicalCpuId, scheme::irq::irq_trigger,
     sync::CleanLockToken,
 };
 use alloc::{boxed::Box, vec::Vec};
-use fdt::properties::{
-    interrupts::{InterruptCells, InterruptSpecifier, Interrupts},
-    Compatible, PHandle,
-};
+use fdt::properties::PHandle;
 use syscall::{Error, Result, EINVAL};
 
 pub trait InterruptHandler {
     fn irq_handler(&mut self, irq: u32, token: &mut CleanLockToken);
 }
 
-#[derive(Debug, Copy, Clone)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
 #[allow(dead_code)]
 pub enum IrqCell {
     L1(u32),
     L2(u32, u32),
     L3(u32, u32, u32),
-}
-
-impl IrqCell {
-    pub(super) fn from_interrupt_specifier(
-        interrupt_specifier: InterruptSpecifier<'_>,
-    ) -> Option<Self> {
-        let mut iter = interrupt_specifier.iter();
-        match (iter.next(), iter.next(), iter.next(), iter.next()) {
-            (Some(a), None, None, None) => Some(IrqCell::L1(a)),
-            (Some(a), Some(b), None, None) => Some(IrqCell::L2(a, b)),
-            (Some(a), Some(b), Some(c), None) => Some(IrqCell::L3(a, b, c)),
-            _ => None,
-        }
-    }
 }
 
 pub trait InterruptController: InterruptHandler {
@@ -89,181 +72,427 @@ pub struct IrqDesc {
     pub handler: Option<Box<dyn InterruptHandler>>,
 }
 
-impl IrqChipList {
-    fn init_inner1(&mut self, fdt: &Fdt) {
-        for (_id, node) in fdt.all_nodes() {
-            if node
-                .property::<fdt::properties::interrupts::InterruptController>()
-                .is_some()
-            {
-                let Some(compatible) = node.property::<Compatible>() else {
-                    continue;
-                };
-                let compatible = compatible.first();
-                let Some(phandle) = node.property::<PHandle>() else {
-                    continue;
-                };
-                let Some(intr_cells) = node.property::<InterruptCells>() else {
-                    continue;
-                };
+fn irq_graph_error(message: &str) -> Error {
+    error!("invalid FDT IRQ controller graph: {}", message);
+    Error::new(EINVAL)
+}
 
-                debug!(
-                    "{}, compatible = {}, #interrupt-cells = 0x{:08x}, phandle = 0x{:08x}",
-                    node.name(),
-                    compatible,
-                    intr_cells.0,
-                    phandle.as_u32(),
-                );
-                let mut item = IrqChipItem {
-                    phandle,
-                    parents: Vec::new(),
-                    children: Vec::new(),
-                    ic: new_irqchip(compatible).unwrap(),
-                };
+fn collect_nodes<'a>(fdt: &FallibleFdt<'a>) -> Result<Vec<FallibleFdtNode<'a>>> {
+    let iterator = fdt
+        .all_nodes()
+        .map_err(|_| irq_graph_error("malformed FDT node tree"))?;
+    let mut nodes = Vec::new();
 
-                fn gate_interrupt_address(addr: IrqCell) -> Option<IrqCell> {
-                    match addr {
-                        IrqCell::L1(u32::MAX)
-                        | IrqCell::L2(u32::MAX, _)
-                        | IrqCell::L3(u32::MAX, _, _) => None,
-                        _ => Some(addr),
-                    }
-                }
+    for entry in iterator {
+        let (_, node) =
+            entry.map_err(|_| irq_graph_error("malformed FDT node tree"))?;
+        nodes.push(node);
+    }
 
-                if let Some(interrupts) = node.property::<Interrupts>() {
-                    match interrupts {
-                        Interrupts::Legacy(interrupts) => {
-                            let parent_phandle =
-                                interrupts.interrupt_parent().property::<PHandle>().unwrap();
-                            debug!("interrupt-parent = 0x{:08x}", parent_phandle.as_u32());
-                            debug!("interrupts begin:");
-                            for interrupt in interrupts.iter() {
-                                if let Some(parent_interrupt) =
-                                    IrqCell::from_interrupt_specifier(interrupt)
-                                {
-                                    debug!("{:?}, ", parent_interrupt);
-                                    item.parents.push(IrqConnection {
-                                        parent_phandle,
-                                        parent: 0,
-                                        parent_interrupt: gate_interrupt_address(parent_interrupt),
-                                    });
-                                }
-                            }
-                            debug!("interrupts end");
-                        }
-                        Interrupts::Extended(interrupts) => {
-                            for interrupt in interrupts.iter() {
-                                if let Some(parent_phandle) =
-                                    interrupt.interrupt_parent().property::<PHandle>()
-                                    && let Some(parent_interrupt) =
-                                        IrqCell::from_interrupt_specifier(
-                                            interrupt.interrupt_specifier(),
-                                        )
-                                {
-                                    debug!("{:?}, ", parent_interrupt);
-                                    item.parents.push(IrqConnection {
-                                        parent_phandle,
-                                        parent: 0,
-                                        parent_interrupt: gate_interrupt_address(parent_interrupt),
-                                    });
-                                }
-                            }
-                        }
-                    }
-                }
+    Ok(nodes)
+}
 
-                self.chips.push(item);
+fn raw_property<'a>(node: &FallibleFdtNode<'a>, name: &str) -> Result<Option<&'a [u8]>> {
+    node.raw_property(name)
+        .map(|property| property.map(|property| property.value))
+        .map_err(|_| irq_graph_error("malformed property encoding"))
+}
+
+fn raw_u32_property(node: &FallibleFdtNode<'_>, name: &str) -> Result<Option<u32>> {
+    let Some(value) = raw_property(node, name)? else {
+        return Ok(None);
+    };
+    let bytes: [u8; 4] = value
+        .try_into()
+        .map_err(|_| irq_graph_error("32-bit FDT property has an invalid length"))?;
+    Ok(Some(u32::from_be_bytes(bytes)))
+}
+
+fn node_phandle(node: &FallibleFdtNode<'_>) -> Result<Option<u32>> {
+    let standard = raw_u32_property(node, "phandle")?;
+    let legacy = raw_u32_property(node, "linux,phandle")?;
+    match (standard, legacy) {
+        (Some(a), Some(b)) if a != b => {
+            Err(irq_graph_error("phandle and linux,phandle disagree"))
+        }
+        (Some(value), _) | (_, Some(value)) if value != 0 && value != u32::MAX => {
+            Ok(Some(value))
+        }
+        (Some(_), _) | (_, Some(_)) => Err(irq_graph_error("reserved phandle value")),
+        _ => Ok(None),
+    }
+}
+
+fn resolve_phandle<'a>(
+    nodes: &[FallibleFdtNode<'a>],
+    phandle: u32,
+) -> Result<FallibleFdtNode<'a>> {
+    if phandle == 0 || phandle == u32::MAX {
+        return Err(irq_graph_error("reserved interrupt phandle"));
+    }
+
+    let mut resolved = None;
+    for candidate in nodes {
+        if node_phandle(candidate)? == Some(phandle) {
+            if resolved.is_some() {
+                return Err(irq_graph_error("duplicate phandle in FDT"));
             }
+            resolved = Some(*candidate);
         }
     }
 
-    fn init_inner2(&mut self) -> Vec<usize> {
-        let mut roots = Vec::new();
+    resolved.ok_or_else(|| irq_graph_error("interrupt phandle does not resolve"))
+}
 
-        for child_i in 0..self.chips.len() {
-            let child = &mut self.chips[child_i];
-            let phandle = child.phandle;
+fn first_compatible<'a>(node: &FallibleFdtNode<'a>) -> Result<&'a str> {
+    let value = raw_property(node, "compatible")?
+        .ok_or_else(|| irq_graph_error("interrupt controller has no compatible property"))?;
+    if value.last() != Some(&0) {
+        return Err(irq_graph_error("unterminated compatible string list"));
+    }
+    let first = value
+        .split(|byte| *byte == 0)
+        .next()
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| irq_graph_error("empty compatible string"))?;
+    core::str::from_utf8(first).map_err(|_| irq_graph_error("compatible string is not UTF-8"))
+}
 
-            if child.parents.is_empty() {
-                roots.push(child_i);
+fn require_interrupt_controller(node: &FallibleFdtNode<'_>) -> Result<()> {
+    match raw_property(node, "interrupt-controller")? {
+        Some(value) if value.is_empty() => Ok(()),
+        Some(_) => Err(irq_graph_error("interrupt-controller marker is not empty")),
+        None => Err(irq_graph_error("interrupt parent is not an interrupt controller")),
+    }
+}
+
+fn interrupt_cells(node: &FallibleFdtNode<'_>) -> Result<usize> {
+    let cells = raw_u32_property(node, "#interrupt-cells")?
+        .ok_or_else(|| irq_graph_error("interrupt controller has no valid #interrupt-cells"))?;
+    let cells =
+        usize::try_from(cells).map_err(|_| irq_graph_error("#interrupt-cells does not fit usize"))?;
+    if !(1..=3).contains(&cells) {
+        return Err(irq_graph_error("only 1, 2, or 3 interrupt cells are supported"));
+    }
+    Ok(cells)
+}
+
+fn inherited_interrupt_parent<'a>(
+    nodes: &[FallibleFdtNode<'a>],
+    node: FallibleFdtNode<'a>,
+) -> Result<FallibleFdtNode<'a>> {
+    let mut candidate = Some(node);
+    while let Some(current) = candidate {
+        if let Some(value) = raw_property(&current, "interrupt-parent")? {
+            let bytes: [u8; 4] = value
+                .try_into()
+                .map_err(|_| irq_graph_error("interrupt-parent must contain one cell"))?;
+            return resolve_phandle(nodes, u32::from_be_bytes(bytes));
+        }
+        candidate = current.parent();
+    }
+
+    node.parent()
+        .ok_or_else(|| irq_graph_error("interrupt has no parent controller"))
+}
+
+fn gate_interrupt_address(addr: IrqCell) -> Option<IrqCell> {
+    match addr {
+        IrqCell::L1(u32::MAX) | IrqCell::L2(u32::MAX, _) | IrqCell::L3(u32::MAX, _, _) => None,
+        _ => Some(addr),
+    }
+}
+
+fn decode_irq_specifier(bytes: &[u8], cells: usize) -> Result<IrqCell> {
+    crate::dtb::decode_legacy_interrupt(bytes, cells, 0)
+        .ok_or_else(|| irq_graph_error("truncated or malformed interrupt specifier"))
+}
+
+fn parse_controller_connections<'a>(
+    nodes: &[FallibleFdtNode<'a>],
+    node: FallibleFdtNode<'a>,
+) -> Result<Vec<IrqConnection>> {
+    let mut connections = Vec::new();
+
+    // interrupts-extended takes precedence and carries a phandle before each
+    // variable-length specifier. Resolve every provider independently.
+    if let Some(bytes) = raw_property(&node, "interrupts-extended")? {
+        if bytes.is_empty() {
+            return Err(irq_graph_error("empty interrupts-extended property"));
+        }
+
+        let mut offset = 0usize;
+        while offset < bytes.len() {
+            let phandle_end = offset
+                .checked_add(core::mem::size_of::<u32>())
+                .ok_or_else(|| irq_graph_error("interrupts-extended offset overflow"))?;
+            let phandle_bytes = bytes
+                .get(offset..phandle_end)
+                .ok_or_else(|| irq_graph_error("truncated interrupts-extended phandle"))?;
+            let phandle = u32::from_be_bytes(
+                phandle_bytes
+                    .try_into()
+                    .map_err(|_| irq_graph_error("invalid interrupts-extended phandle"))?,
+            );
+            offset = phandle_end;
+
+            let parent = resolve_phandle(nodes, phandle)?;
+            require_interrupt_controller(&parent)?;
+            let cells = interrupt_cells(&parent)?;
+            let specifier_size = cells
+                .checked_mul(core::mem::size_of::<u32>())
+                .ok_or_else(|| irq_graph_error("interrupt specifier size overflow"))?;
+            let specifier_end = offset
+                .checked_add(specifier_size)
+                .ok_or_else(|| irq_graph_error("interrupts-extended offset overflow"))?;
+            let specifier = bytes
+                .get(offset..specifier_end)
+                .ok_or_else(|| irq_graph_error("truncated interrupts-extended specifier"))?;
+            let parent_interrupt = decode_irq_specifier(specifier, cells)?;
+
+            connections.push(IrqConnection {
+                parent_phandle: PHandle::new(phandle),
+                parent: 0,
+                parent_interrupt: gate_interrupt_address(parent_interrupt),
+            });
+            offset = specifier_end;
+        }
+
+        return Ok(connections);
+    }
+
+    let Some(bytes) = raw_property(&node, "interrupts")? else {
+        return Ok(connections);
+    };
+    if bytes.is_empty() {
+        return Ok(connections);
+    }
+
+    let parent = inherited_interrupt_parent(nodes, node)?;
+    require_interrupt_controller(&parent)?;
+    let parent_phandle = node_phandle(&parent)?
+        .ok_or_else(|| irq_graph_error("interrupt parent has no valid phandle"))?;
+    let cells = interrupt_cells(&parent)?;
+    let specifier_size = cells
+        .checked_mul(core::mem::size_of::<u32>())
+        .ok_or_else(|| irq_graph_error("interrupt specifier size overflow"))?;
+    if bytes.len() % specifier_size != 0 {
+        return Err(irq_graph_error("legacy interrupts property has a truncated specifier"));
+    }
+
+    for index in 0..(bytes.len() / specifier_size) {
+        let start = index
+            .checked_mul(specifier_size)
+            .ok_or_else(|| irq_graph_error("legacy interrupt offset overflow"))?;
+        let end = start
+            .checked_add(specifier_size)
+            .ok_or_else(|| irq_graph_error("legacy interrupt offset overflow"))?;
+        let specifier = bytes
+            .get(start..end)
+            .ok_or_else(|| irq_graph_error("legacy interrupt specifier is out of bounds"))?;
+        let parent_interrupt = decode_irq_specifier(specifier, cells)?;
+        connections.push(IrqConnection {
+            parent_phandle: PHandle::new(parent_phandle),
+            parent: 0,
+            parent_interrupt: gate_interrupt_address(parent_interrupt),
+        });
+    }
+
+    Ok(connections)
+}
+
+// Build a deterministic parent-before-child order. Each child is released only
+// after all of its distinct parent controllers have been initialized.
+fn topological_order(parent_indices: &[Vec<usize>]) -> Option<Vec<usize>> {
+    let count = parent_indices.len();
+    let mut indegree = Vec::with_capacity(count);
+    let mut children: Vec<Vec<usize>> = (0..count).map(|_| Vec::new()).collect();
+
+    for (child, parents) in parent_indices.iter().enumerate() {
+        let mut unique_parents = Vec::new();
+        for &parent in parents {
+            if parent >= count || parent == child {
+                return None;
+            }
+            if !unique_parents.contains(&parent) {
+                unique_parents.push(parent);
+                children.get_mut(parent)?.push(child);
+            }
+        }
+        indegree.push(unique_parents.len());
+    }
+
+    let mut queue = Vec::new();
+    for (index, degree) in indegree.iter().enumerate() {
+        if *degree == 0 {
+            queue.push(index);
+        }
+    }
+
+    let mut order = Vec::with_capacity(count);
+    let mut cursor = 0usize;
+    while cursor < queue.len() {
+        let current = queue[cursor];
+        order.push(current);
+        let current_children = children.get(current)?;
+        for &child in current_children {
+            let degree = indegree.get_mut(child)?;
+            *degree = degree.checked_sub(1)?;
+            if *degree == 0 {
+                queue.push(child);
+            }
+        }
+        cursor += 1;
+    }
+
+    (order.len() == count).then_some(order)
+}
+
+impl IrqChipList {
+    fn init_inner1(&mut self, fdt: &FallibleFdt) -> Result<()> {
+        self.chips.clear();
+        let nodes = collect_nodes(fdt)?;
+
+        for node in nodes.iter().copied() {
+            let Some(marker) = raw_property(&node, "interrupt-controller")? else {
                 continue;
+            };
+            if !marker.is_empty() {
+                return Err(irq_graph_error("interrupt-controller marker must be empty"));
             }
 
-            for conn_i in 0..child.parents.len() {
-                let parent_phandle = self.chips[child_i].parents[conn_i].parent_phandle;
-                let parent_i = self
+            let compatible = first_compatible(&node)?;
+            let phandle = node_phandle(&node)?
+                .ok_or_else(|| irq_graph_error("interrupt controller has a missing or invalid phandle"))?;
+            if self
+                .chips
+                .iter()
+                .any(|chip| chip.phandle.as_u32() == phandle)
+            {
+                return Err(irq_graph_error("duplicate interrupt-controller phandle"));
+            }
+
+            // Validate this even for root controllers. A malformed interrupt
+            // domain must not be allowed to participate in later translation.
+            let _ = interrupt_cells(&node)?;
+            let parents = parse_controller_connections(&nodes, node)?;
+            let ic = new_irqchip(compatible)
+                .ok_or_else(|| irq_graph_error("no interrupt-controller implementation"))?;
+
+            self.chips.push(IrqChipItem {
+                phandle: PHandle::new(phandle),
+                parents,
+                children: Vec::new(),
+                ic,
+            });
+        }
+
+        Ok(())
+    }
+
+    fn init_inner2(&mut self) -> Result<Vec<usize>> {
+        let count = self.chips.len();
+
+        // Resolve phandles in a read-only pass, then write indices in a
+        // separate pass. This keeps the vector borrows disjoint and explicit.
+        let mut resolved_parents = Vec::new();
+        for child_index in 0..count {
+            for (connection_index, connection) in self.chips[child_index].parents.iter().enumerate() {
+                let parent_phandle = connection.parent_phandle;
+                let parent_index = self
                     .chips
                     .iter()
-                    .position(|x| parent_phandle == x.phandle)
-                    .unwrap_or_else(|| {
-                        panic!(
-                            "Cannot find parent intc {} (connection from {})",
-                            parent_phandle.as_u32(),
-                            phandle.as_u32(),
-                        )
-                    });
-                self.chips[child_i].parents[conn_i].parent = parent_i;
-                let parent = &mut self.chips[parent_i];
-                if !parent.children.contains(&child_i) {
-                    parent.children.push(child_i);
+                    .position(|chip| chip.phandle == parent_phandle)
+                    .ok_or_else(|| irq_graph_error("interrupt parent phandle has no controller node"))?;
+                if parent_index == child_index {
+                    return Err(irq_graph_error("interrupt controller cannot parent itself"));
+                }
+                resolved_parents.push((child_index, connection_index, parent_index));
+            }
+        }
+        for (child_index, connection_index, parent_index) in resolved_parents {
+            let connection = self
+                .chips
+                .get_mut(child_index)
+                .and_then(|chip| chip.parents.get_mut(connection_index))
+                .ok_or_else(|| irq_graph_error("resolved IRQ connection index is out of range"))?;
+            connection.parent = parent_index;
+        }
+
+        let mut parent_indices = Vec::with_capacity(count);
+        for child_index in 0..count {
+            let mut unique_parents = Vec::new();
+            for connection in &self.chips[child_index].parents {
+                if !unique_parents.contains(&connection.parent) {
+                    unique_parents.push(connection.parent);
+                }
+            }
+            parent_indices.push(unique_parents);
+        }
+
+        let order = topological_order(&parent_indices)
+            .ok_or_else(|| irq_graph_error("interrupt controller graph contains a cycle or invalid edge"))?;
+
+        for (child_index, parents) in parent_indices.iter().enumerate() {
+            for &parent_index in parents {
+                let parent = self
+                    .chips
+                    .get_mut(parent_index)
+                    .ok_or_else(|| irq_graph_error("interrupt graph parent index is out of range"))?;
+                if !parent.children.contains(&child_index) {
+                    parent.children.push(child_index);
                 }
             }
         }
-        roots
+
+        Ok(order)
     }
 
     fn init_inner3(
         &mut self,
         fdt_opt: Option<&Fdt>,
         irq_desc: &mut [IrqDesc; 1024],
-        mut queue: Vec<usize>,
-    ) {
-        //run init
-        let mut irq_idx: usize = 0;
-        let mut queue_idx = 0;
-        while queue_idx < queue.len() {
-            let cur_idx = queue[queue_idx];
-            let cur_chip = &mut self.chips[cur_idx];
-            for child in &cur_chip.children {
-                if let Some(child_pos) = queue.iter().position(|x| *child == *x) {
-                    assert!(
-                        child_pos > queue_idx,
-                        "IRQ chip tree has a cycle with phandle {} in it",
-                        cur_chip.phandle.as_u32(),
-                    );
-                } else {
-                    queue.push(*child);
-                }
-            }
-            cur_chip
-                .ic
-                .irq_init(fdt_opt, irq_desc, cur_idx, &mut irq_idx)
-                .expect("Failed to initialize irq chip");
+        order: Vec<usize>,
+    ) -> Result<()> {
+        let mut irq_idx = 0usize;
 
-            let cur_chip = &self.chips[cur_idx];
-            for connection in &cur_chip.parents {
-                debug_assert!(queue[0..queue_idx].contains(&connection.parent));
-                if let Some(parent_interrupt) = connection.parent_interrupt {
-                    let parent = &self.chips[connection.parent];
-                    match parent.ic.irq_xlate(parent_interrupt) {
-                        Ok(virq) => {
-                            // assert is unused
-                            irq_desc[virq].basic.child_ic_idx = Some(cur_idx);
-                        }
-                        _ => {
-                            error!(
-                                "Cannot connect irq chip {} to parent irq {} : {:?}",
-                                cur_chip.phandle.as_u32(),
-                                parent.phandle.as_u32(),
-                                parent_interrupt,
-                            );
-                        }
-                    }
-                }
-            }
+        for current_index in order {
+            let parent_connections = {
+                let current = self
+                    .chips
+                    .get_mut(current_index)
+                    .ok_or_else(|| irq_graph_error("topological IRQ order contains an invalid index"))?;
+                current
+                    .ic
+                    .irq_init(fdt_opt, irq_desc, current_index, &mut irq_idx)
+                    .map_err(|_| irq_graph_error("interrupt controller initialization failed"))?;
+                current
+                    .parents
+                    .iter()
+                    .filter_map(|connection| {
+                        connection
+                            .parent_interrupt
+                            .map(|interrupt| (connection.parent, interrupt))
+                    })
+                    .collect::<Vec<_>>()
+            };
 
-            queue_idx += 1;
+            for (parent_index, parent_interrupt) in parent_connections {
+                let virq = self
+                    .chips
+                    .get(parent_index)
+                    .ok_or_else(|| irq_graph_error("resolved parent index is out of range"))?
+                    .ic
+                    .irq_xlate(parent_interrupt)
+                    .map_err(|_| irq_graph_error("parent controller rejected child interrupt specifier"))?;
+                let descriptor = irq_desc
+                    .get_mut(virq)
+                    .ok_or_else(|| irq_graph_error("translated virtual IRQ exceeds descriptor table"))?;
+                descriptor.basic.child_ic_idx = Some(current_index);
+            }
         }
+
+        Ok(())
     }
 }
 
@@ -311,7 +540,12 @@ impl IrqChipCore {
             3 => IrqCell::L3(irq_data[0], irq_data[1], irq_data[2]),
             _ => return Err(Error::new(EINVAL)),
         };
-        self.irq_chip_list.chips[ic_idx].ic.irq_xlate(irq_data)
+        self.irq_chip_list
+            .chips
+            .get(ic_idx)
+            .ok_or_else(|| Error::new(EINVAL))?
+            .ic
+            .irq_xlate(irq_data)
     }
 
     pub fn trigger_virq(&mut self, virq: u32, token: &mut CleanLockToken) {
@@ -332,16 +566,23 @@ impl IrqChipCore {
         }
     }
 
-    pub fn init(&mut self, fdt_opt: Option<&Fdt>) {
+    pub fn init(&mut self, fdt_opt: Option<&Fdt>) -> Result<()> {
         for (i, desc) in self.irq_desc.iter_mut().enumerate() {
             desc.basic.idx = i;
         }
         if let Some(fdt) = fdt_opt {
-            self.irq_chip_list.init_inner1(fdt);
+            let fallible_fdt = crate::dtb::fallible_global_dtb()
+                .ok_or_else(|| irq_graph_error("global FDT is unavailable"))?
+                .map_err(|_| irq_graph_error("global FDT header is malformed"))?;
+            self.irq_chip_list.init_inner1(&fallible_fdt)?;
+
+            // Keep the controller hook's original FDT parameter for API
+            // compatibility. Its structure has now passed a NoPanic walk.
+            let _ = fdt;
         }
-        let roots = self.irq_chip_list.init_inner2();
+        let order = self.irq_chip_list.init_inner2()?;
         self.irq_chip_list
-            .init_inner3(fdt_opt, &mut self.irq_desc, roots);
+            .init_inner3(fdt_opt, &mut self.irq_desc, order)
     }
 
     pub fn phandle_to_ic_idx(&self, phandle: PHandle) -> Option<usize> {
@@ -385,9 +626,9 @@ pub static mut IRQ_CHIP: IrqChipCore = IrqChipCore {
 };
 
 pub fn init(fdt: &Fdt) {
-    travel_interrupt_ctrl(fdt);
-    unsafe {
-        IRQ_CHIP.init(Some(fdt));
+    let result = unsafe { IRQ_CHIP.init(Some(fdt)) };
+    if let Err(error) = result {
+        error!("FDT IRQ controller initialization was rejected: {:?}", error);
     }
 }
 
@@ -428,3 +669,45 @@ pub fn available_irqs_iter(_cpu_id: LogicalCpuId) -> impl Iterator<Item = u8> + 
     error!("available_irqs_iter has been called");
     0..0
 }
+
+#[cfg(test)]
+mod tests {
+    use super::topological_order;
+
+    #[test]
+    fn parents_are_initialized_before_their_children() {
+        let parents = alloc::vec![alloc::vec![], alloc::vec![0], alloc::vec![1], alloc::vec![2]];
+        assert_eq!(topological_order(&parents), Some(alloc::vec![0, 1, 2, 3]));
+    }
+
+    #[test]
+    fn child_waits_for_all_distinct_parents() {
+        let parents = alloc::vec![alloc::vec![], alloc::vec![], alloc::vec![0, 1], alloc::vec![2]];
+        assert_eq!(topological_order(&parents), Some(alloc::vec![0, 1, 2, 3]));
+    }
+
+    #[test]
+    fn repeated_interrupts_from_one_parent_create_one_graph_edge() {
+        let parents = alloc::vec![alloc::vec![], alloc::vec![0, 0], alloc::vec![1]];
+        assert_eq!(topological_order(&parents), Some(alloc::vec![0, 1, 2]));
+    }
+
+    #[test]
+    fn rejects_parent_indices_outside_the_graph() {
+        let parents = alloc::vec![alloc::vec![2], alloc::vec![]];
+        assert_eq!(topological_order(&parents), None);
+    }
+
+    #[test]
+    fn rejects_self_parent_edges() {
+        let parents = alloc::vec![alloc::vec![0]];
+        assert_eq!(topological_order(&parents), None);
+    }
+
+    #[test]
+    fn rejects_cycles() {
+        let parents = alloc::vec![alloc::vec![1], alloc::vec![0]];
+        assert_eq!(topological_order(&parents), None);
+    }
+}
+

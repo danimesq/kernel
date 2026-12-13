@@ -20,6 +20,26 @@ const fn ttbr0_base_address(register: u64) -> PhysicalAddress {
     PhysicalAddress::new_u64(register & TTBR0_BASE_ADDRESS_MASK)
 }
 
+/// Write a temporary byte marker directly to the QEMU virt PL011 UART.
+///
+/// The kernel has already selected this UART from the FDT and registers its
+/// MMIO range before replacing TTBR0. This bypasses COM1 locks and the logger,
+/// so it can distinguish a TTBR/TLB transition fault from logger state.
+#[cfg(target_arch = "arm")]
+#[inline(never)]
+unsafe fn early_uart_marker(bytes: &[u8]) {
+    const UART_BASE: usize = 0x8900_0000;
+    const UART_FR: *const u32 = (UART_BASE + 0x18) as *const u32;
+    const UART_DR: *mut u32 = UART_BASE as *mut u32;
+
+    for byte in bytes {
+        while unsafe { core::ptr::read_volatile(UART_FR) } & (1 << 5) != 0 {
+            core::hint::spin_loop();
+        }
+        unsafe { core::ptr::write_volatile(UART_DR, u32::from(*byte)) };
+    }
+}
+
 /// Build the AArch32 TLBI-by-MVA operand. The MVA occupies [31:12],
 /// [11:8] is SBZ, and the current backend uses ASID 0 because it does
 /// not yet manage address-space identifiers.
@@ -66,7 +86,10 @@ impl Arch for Armv7LpaeArch {
         Self::ENTRY_FLAG_DEFAULT_PAGE as u64 | Self::ENTRY_FLAG_NO_EXEC_U64;
     const ENTRY_FLAG_DEFAULT_TABLE_U64: u64 =
         Self::ENTRY_FLAG_DEFAULT_TABLE as u64 | Self::ENTRY_FLAG_TABLE_NO_EXEC_U64;
-    const ENTRY_FLAG_TABLE_NO_EXEC_U64: u64 = (1u64 << 60) | (1u64 << 59); // XNTable | PXNTable
+    // This kernel page-table subtree contains both executable .text leaves and
+    // execute-never data leaves. Do not set XNTable/PXNTable on intermediate
+    // descriptors; keep execute permissions at the leaf-page level.
+    const ENTRY_FLAG_TABLE_NO_EXEC_U64: u64 = 0;
     const ENTRY_FLAG_TABLE_NO_GLOBAL_U64: u64 = 0;
 
     const PAGE_ADDRESS_SHIFT: usize = 32;
@@ -126,14 +149,24 @@ impl Arch for Armv7LpaeArch {
         #[cfg(target_arch = "arm")]
         unsafe {
             let zero: u32 = 0;
+
+            // Keep each stage separate while diagnosing the QEMU Cortex-A7
+            // LPAE handoff. These markers bypass the logger and COM1 lock.
+            early_uart_marker(b"TLBI:BEGIN\r\n");
+            core::arch::asm!("dsb ishst", options(nostack, preserves_flags));
+            early_uart_marker(b"TLBI:DSB-ISHST-DONE\r\n");
+            // ARMv7-A TLBIALL invalidates all unlocked unified-TLB entries
+            // on this PE. The Rt operand is architecturally ignored.
             core::arch::asm!(
-                "dsb ishst",
                 "mcr p15, 0, {zero}, c8, c7, 0",
-                "dsb ish",
-                "isb",
                 zero = in(reg) zero,
                 options(nostack, preserves_flags)
             );
+            early_uart_marker(b"TLBI:MCR-DONE\r\n");
+            core::arch::asm!("dsb ish", options(nostack, preserves_flags));
+            early_uart_marker(b"TLBI:DSB-ISH-DONE\r\n");
+            core::arch::asm!("isb", options(nostack, preserves_flags));
+            early_uart_marker(b"TLBI:ISB-DONE\r\n");
         }
     }
 
@@ -161,6 +194,9 @@ impl Arch for Armv7LpaeArch {
     unsafe fn set_table(_table_kind: TableKind, address: PhysicalAddress) {
         #[cfg(target_arch = "arm")]
         unsafe {
+            #[cfg(target_arch = "arm")]
+            early_uart_marker(b"\r\nRMM:SET-TTBR-BEGIN\r\n");
+
             let table_base = address.data_u64();
             assert_eq!(
                 table_base & !TTBR0_BASE_ADDRESS_MASK,
@@ -177,7 +213,12 @@ impl Arch for Armv7LpaeArch {
                 high = in(reg) high,
                 options(nostack, preserves_flags)
             );
+            #[cfg(target_arch = "arm")]
+            early_uart_marker(b"RMM:TTBR-WRITTEN\r\n");
+
             Self::invalidate_all();
+            #[cfg(target_arch = "arm")]
+            early_uart_marker(b"RMM:TLBI-COMPLETE\r\n");
         }
         #[cfg(not(target_arch = "arm"))]
         let _ = address;
@@ -237,9 +278,23 @@ mod tests {
 
     #[test]
     fn block_descriptor_uses_lpae_type_bit() {
+        let page_flags = Armv7LpaeArch::ENTRY_FLAG_DEFAULT_PAGE_U64;
+        assert!(Armv7LpaeArch::entry_set_large(
+            core::num::NonZeroU8::new(1).unwrap(),
+            page_flags,
+        ).is_some());
+        assert!(Armv7LpaeArch::entry_set_large(
+            core::num::NonZeroU8::new(2).unwrap(),
+            page_flags,
+        ).is_some());
+        assert!(Armv7LpaeArch::entry_set_large(
+            core::num::NonZeroU8::new(3).unwrap(),
+            page_flags,
+        ).is_none());
+
         let page = PageEntry::<Armv7LpaeArch>::try_new_u64(
             0x4000_0000,
-            Armv7LpaeArch::ENTRY_FLAG_DEFAULT_PAGE_U64,
+            page_flags,
         ).unwrap();
         let block = unsafe {
             PageEntry::<Armv7LpaeArch>::from_data_u64(
@@ -265,6 +320,18 @@ mod tests {
     fn page_flags_include_privileged_and_unprivileged_xn() {
         let flags = PageFlags::<Armv7LpaeArch>::new();
         assert_eq!(flags.data_u64() & ((1u64 << 53) | (1u64 << 54)), (1u64 << 53) | (1u64 << 54));
+    }
+
+    #[test]
+    fn table_descriptors_leave_execute_policy_to_leaf_pages() {
+        let xn_mask = (1u64 << 53) | (1u64 << 54);
+        let table_flags = PageFlags::<Armv7LpaeArch>::new_table();
+        let data_page_flags = PageFlags::<Armv7LpaeArch>::new();
+        let executable_page_flags = PageFlags::<Armv7LpaeArch>::new().execute(true);
+
+        assert_eq!(table_flags.data_u64() & xn_mask, 0);
+        assert_eq!(data_page_flags.data_u64() & xn_mask, xn_mask);
+        assert_eq!(executable_page_flags.data_u64() & xn_mask, 0);
     }
 
     #[test]

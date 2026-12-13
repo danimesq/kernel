@@ -22,11 +22,8 @@ pub(crate) fn new_irqchip(compatible: &str) -> Option<Box<dyn InterruptControlle
     }
 }
 
-pub(crate) fn ic_for_chip(fdt: &Fdt<'_>, node: &FdtNode<'_>) -> Option<usize> {
-    let property = node
-        .raw_property("interrupt-parent")
-        .or_else(|| fdt.find_node("/").and_then(|root| root.raw_property("interrupt-parent")))?;
-    let phandle = property.as_value::<u32>().ok()?;
+pub(crate) fn ic_for_chip<'a>(fdt: &Fdt<'a>, node: &FdtNode<'a>) -> Option<usize> {
+    let phandle = crate::dtb::interrupt_parent_phandle(fdt, *node)?;
     unsafe { IRQ_CHIP.phandle_to_ic_idx(PHandle::new(phandle)) }
 }
 

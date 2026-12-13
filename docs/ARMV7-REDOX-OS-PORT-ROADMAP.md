@@ -23,6 +23,8 @@ The port will be delivered in distinct levels:
 | S3: Expanded hardware | USB and other needed peripherals | Enumerate and use supported devices |
 | S4: Graphical system | Display/input/graphics stack and desktop | Only after a supported graphics path exists |
 
+**Kernel milestone update (2026-12-13):** single-core QEMU `virt`/Cortex-A7 proves the real kernel's `startup::kmain`, scheduler entry, first User-mode ELF entry and a real `SVC SYS_WRITE`. This is not a complete K1/U0 runtime: Relibc, process/signal/thread coverage, broader syscall validation and SMP remain open. The separate QEMU `orangepi-pc` / Allwinner H3 track passed its first SD transport gate in [bootloader CI run 49128287185](https://github.com/danimesq/bootloader/actions/runs/49128287185): U-Boot loaded the real kernel and initfs from FAT32 and read 256 sectors from the raw RedoxFS partition. U-Boot performed those reads; the Redox kernel did not boot on H3 in that test. Follow-up work captures the U-Boot control FDT selected by `orangepi_pc_defconfig`; this is not a QEMU-generated or yet a runtime handoff DTB. The kernel now preserves the U-Boot-configured H3 DesignWare UART rather than applying the generic 16550 divisor. H3 clock/pinmux control, GIC/timer runtime validation, native userspace sunxi-mmc, H3 kernel handoff and Orange Pi One physical validation remain open.
+
 The first end-to-end product target is **S0: a headless console Redox system**. Graphics, Wi-Fi, audio, accelerated video, and full desktop functionality are not prerequisites for calling the console port useful.
 
 Kernel-only success, a console system, and full board support must never be reported as the same thing.
@@ -61,9 +63,9 @@ The following observations come from the public GitHub mirrors of the Redox repo
 
 | Component | Existing ARM-related material | Remaining work |
 | --- | --- | --- |
-| Redox kernel | AArch64 implementation and a generic FDT parser | New AArch32 architecture, 32-bit audit, MMU, exceptions, interrupts, context, syscall entry |
+| Redox kernel | Real kernel reaches kmain/scheduler, enters a test ELF in User mode and completes one SVC SYS_WRITE on single-core QEMU virt; H3 DW-APB UART init is guarded by preserving U-Boot's configuration | Complete runtime/Relibc coverage, malformed-DTB hardening, SMP, H3 CCU/pinctrl integration, GIC/architected-timer validation and userspace sunxi-mmc |
 | Rust toolchain | Built-in bare-metal ARMv7-A targets | Validate the pinned nightly and integrate project target naming |
-| Redox bootloader | asm/arm/start.s contains a minimal vector/start stub, stack setup, and a call into kstart | This is not a complete ARM boot path; inspect linking, platform entry, memory/FDT, storage, and board hand-off |
+| Redox bootloader | A production QEMU-virt handoff reaches the first userspace syscall; a separate Orange Pi PC/H3 SD-image and BootROM/U-Boot QEMU workflow is being introduced | Finish H3-specific kernel/loader platform handoff and native SD/MMC support; do not treat U-Boot reading the SD sectors as a Redox MMC driver |
 | Relibc | ARM assembly exists for setjmp/longjmp | The Redox runtime still needs ARM process, signal, TLS, syscall, and context support |
 | Redox build configuration | Config directories exist for AArch64, x86_64, i586, and RISC-V | Add ARMv7 target and board profiles |
 | Cookbook/initfs | The base-initfs recipe already supports target-specific initialization files, with an AArch64 example | Add ARMv7 and Orange Pi One init/driver configuration |
@@ -273,18 +275,33 @@ Driver work should follow the intended system milestones rather than trying to s
 | P1 | GIC-400 path | IRQ delivery |
 | P1 | Timer | Scheduler and timekeeping |
 | P1 | Clock/reset/pinctrl dependencies | Enable selected board peripherals |
-| P2 | SD/MMC | Persistent root filesystem and packages |
+| P2 | SD/MMC userspace driver | Persistent root filesystem and packages |
 | P2 | RedoxFS/initfs integration | Bootable persistent system |
 | P3 | Ethernet | Networking |
 | P3 | USB host and devices | Keyboard, storage, and adapters |
+| P3 | TWI/I²C | Board peripherals and device discovery |
 | P4 | Display and input | Graphical interface |
 | P4 | Audio, video, Wi-Fi, camera, acceleration | Expanded multimedia/hardware support |
 
 This priority order is provisional. Confirm hardware blocks, clock/reset dependencies, pin routing, and DTB properties from the actual H3 board description.
 
+#### 🌈 Redox driver placement: sunxi-mmc
+
+The upstream `redox-os/drivers` repository is archived. The active project tree has its drivers inside **`danimesq/base`**, under `drivers/`, and its Cargo workspace already includes the storage, graphics, networking, and USB driver packages. Implement the native Allwinner H3 host driver there, at **`danimesq/base/drivers/storage/sunxi-mmc/`** (package/daemon name to follow the existing `*-sdhcid` / `*-blkd` conventions). Do not create or target a separate `drivers` repository.
+
+- **`/kernel` (`danimesq/kernel`):** provide and validate only generic mechanisms the userspace daemon needs, such as FDT handoff/discovery, safe physical MMIO mapping, interrupt delivery, memory management, and any specifically required DMA/cache-maintenance primitives. Add a generic kernel capability only when the driver contract demonstrates that it is missing.
+- **`/base` (`danimesq/base`):** own the actual `sunxi-mmc` userspace daemon, its block-device integration, Cargo workspace membership, ARMv7 build selection, initfs packaging, service startup, and required permissions/namespaces.
+- **`/bootloader` (`danimesq/bootloader`):** keep firmware/loader responsibilities. U-Boot may load the kernel/initfs and perform early SD reads, but that is not the runtime Redox block driver.
+
+This follows Redox's userspace-driver architecture and keeps controller bugs outside the kernel. Do not put the complete Allwinner register driver in `src/arch/armv7` merely because the first H3 bring-up is happening in the kernel repository.
+
+For the first implementation, use **PIO (programmed I/O)**, not DMA. Keep the first transport path small and observable: controller reset/initialization, command issue, response decoding, status/error reporting, bounded timeouts, data transfer, block addressing/capacity, and read-integrity checks. Validate single- and multi-block reads as supported by the controller contract. Add writes only after read-only operation is reliable. DMA is a later optimization after PIO correctness, cache coherency, alignment, and buffer ownership are independently understood.
+
+The initial RedoxFS integration should be read-only. Verify known sectors and filesystem metadata through the userspace block interface before enabling writes or mounting a writable root filesystem.
+
 ### 🌈 4.9 Graphics and desktop
 
-Graphics are intentionally not part of the first end-to-end milestone.
+Graphics are intentionally not part of the first end-to-end console milestone, but graphics development and testing can proceed as a **separate ARMv7 QEMU track**. It must not be blocked by the fact that QEMU's `orangepi-pc` machine does not emulate the H3 display/GPU/audio path.
 
 A later graphics port requires more than an ARM kernel:
 
@@ -296,7 +313,15 @@ A later graphics port requires more than an ARM kernel:
 - compositor and desktop application availability;
 - acceleration strategy where supported.
 
-Start with a framebuffer only if the H3 display hardware and Redox graphics stack provide a maintainable path. Do not promise accelerated graphics solely because the SoC advertises a GPU.
+Do not treat generic QEMU graphics as proof of H3 display support. In particular, a virtio-gpu test does not validate the H3 Mali GPU, DE2 display engine, TCON, HDMI controller, PHY, connector, or board pin routing.
+
+#### 🌈 Separate QEMU graphics track
+
+Use a different ARMv7-capable QEMU machine for generic graphics development, independently of the H3 `orangepi-pc` platform track. The first candidate is QEMU `virt` with an emulated `virtio-gpu` device, subject to confirming that the pinned QEMU build exposes the device (`-device help`) and that the selected ARM machine accepts it.
+
+This track can validate the generic Redox graphics/userspace path and the virtio-gpu protocol/driver path where supported. A machine/device that exposes only a framebuffer can still validate framebuffer discovery, mapping, pixel formats, and scanout, but it does not validate a GPU command interface. Record the exact machine, device, QEMU version, display backend, and tested protocol for each CI gate.
+
+HDMI-specific validation is a separate boundary: generic QEMU display output is not an HDMI PHY simulation. H3-specific display work must later be adapted to the actual Allwinner H3 display pipeline and board description, then validated on Orange Pi One/PC hardware. The absence of H3 HDMI/GPU emulation in `orangepi-pc` is a limitation of that machine model, not a reason to abandon the independent ARMv7 graphics track or to claim that the physical H3 path is already tested.
 
 ## 🌈 5. End-to-end implementation phases
 
@@ -347,28 +372,49 @@ Start with a framebuffer only if the H3 display hardware and Redox graphics stac
 
 **Exit:** the system boots to a usable serial shell on QEMU. This is the first complete OS milestone.
 
-### 🌈 Phase E — Orange Pi One board boot
+### 🌈 Phase E — Allwinner H3 platform development on QEMU
 
-- [ ] Validate board U-Boot and DTB.
-- [ ] Boot kernel to serial marker.
-- [ ] Boot the minimal initfs.
-- [ ] Reach serial shell using RAM-backed or controlled initfs.
-- [ ] Validate clocks, interrupt controller, timer, and memory on the real H3.
+- [x] Build U-Boot SPL from the pinned `orangepi_pc_defconfig`.
+- [x] Generate a Redox SD image with the BootROM SPL area, FAT32 boot staging partition and raw RedoxFS partition.
+- [x] Boot the real Allwinner BootROM/U-Boot chain using QEMU `orangepi-pc` and `-sd`.
+- [x] Require U-Boot to load the real ARMv7 kernel ELF and initfs and read sectors from the raw RedoxFS partition.
+- [x] Preserve the SD image and serial log as CI artifacts.
+- [ ] Discover and validate H3 FDT nodes, RAM ranges, reservations, and board-specific differences.
+- [x] Preserve U-Boot's H3 DesignWare APB UART configuration during early kernel console setup; do not apply the legacy 16550 divisor before the CCU clock rate is known.
+- [ ] Implement H3 CCU clock/reset and PIO pinctrl support; derive the UART bus clock/divisor and then replace the temporary preserve-U-Boot policy with explicit configuration.
+- [ ] Validate H3 UART console continuity and the selected PA4/PA5 pinmux in QEMU.
+- [ ] Validate GICv2 discovery and delivery on H3.
+- [ ] Validate the ARM architected `arm,armv7-timer` non-secure physical PPI (interrupt index 1) on H3; the separate Allwinner PIT at `0x01c20c00` is optional follow-up, not a prerequisite for using the architected timer.
+- [ ] Implement the native H3 `sunxi-mmc` userspace driver in `danimesq/base/drivers/storage/sunxi-mmc/`, starting with PIO.
+- [ ] Expose the controller through the Redox block-device interface and validate read-only RedoxFS access/integrity.
+- [ ] Add EMAC, USB 2.0 host, and TWI/I²C support after the console and storage foundations are stable.
+
+The first five checks passed in [bootloader CI run 49128287185](https://github.com/danimesq/bootloader/actions/runs/49128287185). The uploaded [SD image and serial log](https://github.com/danimesq/bootloader/actions/runs/49128287185/artifacts/16681759627) show U-Boot identifying the Orange Pi PC/H3, loading the kernel and initfs, and reading the RedoxFS partition. U-Boot performed the MMC operations; this does not validate a native Redox MMC driver or Redox kernel boot on H3.
+
+Keep QEMU `orangepi-pc` as the H3 peripheral laboratory. The current CI captures the U-Boot control FDT compiled from `sun8i-h3-orangepi-pc.dts`; it is not a DTB synthesized by QEMU and not yet evidence of the final runtime FDT passed to Redox. Do not assume this control tree, memory size, or pinmux is identical to the Orange Pi One. Validate each board's own FDT and wiring before reusing board-specific configuration. Do not move to physical Orange Pi One testing merely because the U-Boot SD transport gate passed; first complete the H3 kernel platform and userspace storage gates in QEMU to the extent the model supports them.
+
+**Exit:** the Redox kernel reaches a stable H3 serial-console/runtime state, and the native userspace SD/MMC driver exposes verified read-only block access to RedoxFS. This is distinct from U-Boot's already-passed SD reads.
+
+### 🌈 Phase F — Orange Pi One physical validation
+
+- [ ] Confirm the exact Orange Pi One revision, DRAM size and board DTB.
+- [ ] Validate the matching U-Boot and SD image on the physical board.
+- [ ] Boot the H3 kernel to the serial marker, then to the minimal initfs.
+- [ ] Reach a serial shell using RAM-backed or controlled initfs.
+- [ ] Confirm clocks, interrupts, timer, memory and SD/MMC behavior match QEMU within board-specific differences.
 - [ ] Document SD-card recovery and update procedure.
 
-**Exit:** S0 is reproduced on Orange Pi One hardware.
+**Exit:** the QEMU H3 bring-up is reproduced on Orange Pi One hardware without relying on unverified address or pinmux assumptions.
 
-### 🌈 Phase F — Persistent storage (S1)
+### 🌈 Phase G — Persistent storage (S1)
 
-- [ ] Bring up SD/MMC controller and required clocks/pins.
-- [ ] Add block-device support.
-- [ ] Integrate RedoxFS and initfs with the board storage path.
+- [ ] Integrate RedoxFS and initfs with the native H3 SD/MMC block path.
 - [ ] Build/install packages into a persistent image.
 - [ ] Test clean shutdown/reboot and filesystem integrity.
 
 **Exit:** system boots from persistent storage and survives repeated reboot tests.
 
-### 🌈 Phase G — Networking and peripherals (S2/S3)
+### 🌈 Phase H — Networking and peripherals (S2/S3)
 
 - [ ] Bring up Ethernet and required PHY/clock/reset support.
 - [ ] Add network interface integration.
@@ -378,7 +424,7 @@ Start with a framebuffer only if the H3 display hardware and Redox graphics stac
 
 **Exit:** networking and selected peripherals have repeatable hardware tests.
 
-### 🌈 Phase H — Hard-float profile
+### 🌈 Phase I — Hard-float profile
 
 - [ ] Complete the soft-float system first.
 - [ ] Add the separate hard-float target/profile.
@@ -389,7 +435,7 @@ Start with a framebuffer only if the H3 display hardware and Redox graphics stac
 
 **Exit:** a separate hard-float image boots and passes the same core-system tests.
 
-### 🌈 Phase I — SMP and graphical expansion
+### 🌈 Phase J — SMP and graphical expansion
 
 - [ ] Enable and stress-test all H3 CPU cores.
 - [ ] Validate inter-processor interrupts, coherency, and TLB shootdown.

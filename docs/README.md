@@ -10,6 +10,8 @@ This directory contains the engineering plan for bringing Redox OS to 32-bit ARM
 | [M1: Target and architecture integration](ARMV7-M1-ARCHITECTURE-INTEGRATION.md) | Makefile target mapping, linker layout, provisional AArch32 entry contract, and the RMM/context compile blockers |
 | [Kernel implementation plan](ARMV7-KERNEL-PORT-PLAN.md) | Kernel architecture, target integration, boot contract, MMU, exceptions, interrupts, scheduler, QEMU, H3, testing, and kernel milestones |
 | [Toolchain and ABI decisions](ARMV7-TOOLCHAIN-AND-ABI.md) | Rust targets, ARM compiler backend, 32-bit target naming, soft-float versus hard-float, VFP state, and ELF validation |
+| [FDT dependency policy](FDT-DEPENDENCY.md) | Why the `fdt` crate is pinned to an exact Git revision, the ARMv7 inherited `interrupt-parent` compatibility path, and criteria for a safe future update |
+| [FDT interrupt parsing security review](FDT-INTERRUPT-PARSING-SECURITY-REVIEW.md) | Defensive review of the interrupt-parent workaround, panic-mode parsing risk, malformed-DTB test gaps, and hardening requirements |
 | [Full Redox OS roadmap](ARMV7-REDOX-OS-PORT-ROADMAP.md) | End-to-end OS port across kernel, Relibc, bootloader, build system, cookbook, initfs, packages, drivers, and console/desktop milestones |
 | [RedoxFS 0.9+ kernel integration plan](REDOXFS-0.9-KERNEL-INTEGRATION-PLAN.md) | Kernel/syscall/storage/scheme compatibility required by RedoxFS 0.9+, without embedding the filesystem library in the kernel |
 

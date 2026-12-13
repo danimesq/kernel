@@ -87,6 +87,18 @@ unsafe fn handle_abort(
         };
         let from_user = stack.registers.cpsr & CPSR_MODE_MASK == CPSR_USER_MODE;
 
+        if from_user {
+            warn!(
+                "ARMV7 USER {} ABORT: pc={:#010x} far={:#010x} fsr={:#010x} status={:#x} cpsr={:#010x}",
+                if instruction { "PREFETCH" } else { "DATA" },
+                stack.registers.pc,
+                address,
+                fsr,
+                status,
+                stack.registers.cpsr,
+            );
+        }
+
         let mut flags = GenericPfFlags::empty();
         flags.set(GenericPfFlags::PRESENT, !translation_fault(status));
         flags.set(

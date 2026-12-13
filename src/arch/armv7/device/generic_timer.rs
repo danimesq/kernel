@@ -50,7 +50,7 @@ pub unsafe fn init(fdt: &Fdt<'_>) {
 
     // The non-secure physical timer is interrupt index 1 in the ARM timer
     // binding. Do not silently choose the secure or virtual timer.
-    let Some(interrupt) = get_interrupt(&node, 1) else {
+    let Some(interrupt) = get_interrupt(fdt, &node, 1) else {
         error!("ARM architected timer has no non-secure physical interrupt");
         return;
     };
