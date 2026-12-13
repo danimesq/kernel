@@ -640,6 +640,17 @@ pub fn interrupt_parent<'a>(fdt: &Fdt<'a>, node: FdtNode<'a>) -> Option<FdtNode<
     node.parent()
 }
 
+/// Return the phandle of the same inherited provider used by the
+/// interrupt-specifier decoder, so IRQ translation cannot resolve a
+/// different controller from the one that supplied #interrupt-cells.
+pub(crate) fn interrupt_parent_phandle<'a>(
+    fdt: &Fdt<'a>,
+    node: FdtNode<'a>,
+) -> Option<u32> {
+    let parent = interrupt_parent(fdt, node)?;
+    node_phandle(&parent)
+}
+
 #[cfg(dtb)]
 fn decode_legacy_interrupt(bytes: &[u8], cells: usize, idx: usize) -> Option<IrqCell> {
     if !(1..=3).contains(&cells) {
