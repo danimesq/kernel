@@ -35,6 +35,24 @@ type FdtParser<'a> = (
 pub(crate) type Fdt<'a> = fdt::Fdt<'a, FdtParser<'a>>;
 pub(crate) type FdtNode<'a> = fdt::nodes::Node<'a, FdtParser<'a>>;
 
+type FallibleFdtParser<'a> = (
+    fdt::parsing::aligned::AlignedParser<'a>,
+    fdt::parsing::NoPanic,
+);
+pub(crate) type FallibleFdt<'a> = fdt::Fdt<'a, FallibleFdtParser<'a>>;
+pub(crate) type FallibleFdtNode<'a> = fdt::nodes::Node<'a, FallibleFdtParser<'a>>;
+
+/// Build a non-panicking parser over the same immutable DTB supplied at boot.
+/// The kernel keeps the regular parser for established call sites, while
+/// security-sensitive discovery can walk this view and handle malformed trees.
+pub(crate) fn fallible_global_dtb(
+) -> Option<Result<FallibleFdt<'static>, FdtError>> {
+    let dtb = *DTB_BINARY.get()?;
+    let data32 = unsafe { slice::from_raw_parts(dtb.as_ptr() as *const u32, dtb.len() / 4) };
+    Some(fdt::Fdt::new_fallible(data32))
+}
+
+
 /// Initializes the DTB from the provided base address and size.
 ///
 /// # Safety
