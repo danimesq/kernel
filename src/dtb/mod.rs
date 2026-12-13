@@ -9,10 +9,10 @@ use core::slice;
 use fdt::{
     properties::{
         cells::{AddressCells, CellSizes, SizeCells},
-        interrupts::{InterruptCells, InterruptController, InterruptParent},
+        interrupts::InterruptController,
         ranges::Ranges,
         reg::{Reg, RegEntry},
-        Compatible, PHandle, Status,
+        Compatible, Status,
     },
     FdtError,
 };
@@ -64,48 +64,40 @@ pub unsafe fn init(dtb: Option<(usize, usize)>) {
 
 #[cfg_attr(not(dtb), expect(dead_code))]
 pub fn travel_interrupt_ctrl(fdt: &Fdt) {
-    if let Some(root_intr_parent) = fdt
-        .find_node("/")
-        .unwrap()
-        .property::<InterruptParent>()
-        .and_then(|int_parent| int_parent.property::<PHandle>())
-    {
-        debug!("root parent = 0x{:08x}", root_intr_parent.as_u32());
-    }
     for (_id, node) in fdt.all_nodes() {
-        if node.property::<InterruptController>().is_some() {
-            let Some(compatible) = node.property::<Compatible>() else {
-                continue;
-            };
-            let compatible = compatible.first();
-            let Some(phandle) = node.property::<PHandle>() else {
-                continue;
-            };
-            let phandle = phandle.as_u32();
-            if let Some(intr_cells) = node.property::<InterruptCells>() {
-                let intr = node
-                    .property::<InterruptParent>()
-                    .and_then(|int_parent| int_parent.property::<PHandle>());
-                let intr_data = node.raw_property("interrupts");
+        let Some(marker) = raw_property_value(&node, "interrupt-controller") else {
+            continue;
+        };
+        if !marker.is_empty() {
+            warn!("ignoring malformed non-empty interrupt-controller marker");
+            continue;
+        }
 
-                debug!(
-                    "{}, compatible = {}, #interrupt-cells = 0x{:08x}, phandle = 0x{:08x}",
-                    node.name(),
-                    compatible,
-                    intr_cells.0,
-                    phandle
-                );
-                if let Some(intr) = intr {
-                    if let Some(intr_data) = intr_data {
-                        debug!("interrupt-parent = 0x{:08x}", intr.as_u32());
-                        debug!("interrupts begin:");
-                        for &chunk in intr_data.value.as_chunks::<4>().0 {
-                            debug!("0x{:08x}, ", u32::from_be_bytes(chunk));
-                        }
-                    }
-                    debug!("interrupts end");
-                }
+        let compatible = raw_property_value(&node, "compatible")
+            .and_then(|value| value.split(|byte| *byte == 0).next())
+            .and_then(|value| core::str::from_utf8(value).ok())
+            .unwrap_or("<invalid-compatible>");
+        let phandle = node_phandle(&node).unwrap_or(u32::MAX);
+        let cells = raw_u32_property(&node, "#interrupt-cells").unwrap_or(0);
+
+        debug!(
+            "{}, compatible = {}, #interrupt-cells = 0x{:08x}, phandle = 0x{:08x}",
+            node.name(),
+            compatible,
+            cells,
+            phandle,
+        );
+
+        if let Some(parent) = raw_u32_property(&node, "interrupt-parent") {
+            debug!("interrupt-parent = 0x{:08x}", parent);
+        }
+        if let Some(interrupts) = raw_property_value(&node, "interrupts") {
+            debug!("interrupts begin:");
+            for chunk in interrupts.chunks_exact(4) {
+                let cell = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                debug!("0x{:08x}, ", cell);
             }
+            debug!("interrupts end");
         }
     }
 }
@@ -576,15 +568,25 @@ pub fn get_mmio_address(
     Some(mapped_addr)
 }
 
-/// Read a single big-endian 32-bit FDT property without invoking the
-/// pinned parser's panic-mode typed-property decoder.
-fn raw_u32_property(node: &FdtNode<'_>, name: &str) -> Option<u32> {
-    let value = node.raw_property(name)?.value;
+/// Read a raw FDT property through the parser's fallible mode. This avoids
+/// routing malformed property data through the repository's panic-mode alias.
+pub(crate) fn raw_property_value<'a>(node: &FdtNode<'a>, name: &str) -> Option<&'a [u8]> {
+    node.fallible()
+        .raw_property(name)
+        .ok()
+        .flatten()
+        .map(|property| property.value)
+}
+
+/// Read a single big-endian 32-bit FDT property without invoking a
+/// panic-mode typed-property decoder.
+pub(crate) fn raw_u32_property(node: &FdtNode<'_>, name: &str) -> Option<u32> {
+    let value = raw_property_value(node, name)?;
     let bytes: [u8; 4] = value.try_into().ok()?;
     Some(u32::from_be_bytes(bytes))
 }
 
-fn node_phandle(node: &FdtNode<'_>) -> Option<u32> {
+pub(crate) fn node_phandle(node: &FdtNode<'_>) -> Option<u32> {
     let standard = raw_u32_property(node, "phandle");
     let legacy = raw_u32_property(node, "linux,phandle");
     match (standard, legacy) {
@@ -596,7 +598,7 @@ fn node_phandle(node: &FdtNode<'_>) -> Option<u32> {
 
 /// Resolve exactly one node for a phandle. Duplicate phandles are malformed
 /// and are rejected instead of silently selecting the first match.
-fn resolve_interrupt_phandle<'a>(fdt: &Fdt<'a>, phandle: u32) -> Option<FdtNode<'a>> {
+pub(crate) fn resolve_interrupt_phandle<'a>(fdt: &Fdt<'a>, phandle: u32) -> Option<FdtNode<'a>> {
     if phandle == 0 || phandle == u32::MAX {
         return None;
     }
@@ -616,7 +618,7 @@ fn resolve_interrupt_phandle<'a>(fdt: &Fdt<'a>, phandle: u32) -> Option<FdtNode<
 pub fn interrupt_parent<'a>(fdt: &Fdt<'a>, node: FdtNode<'a>) -> Option<FdtNode<'a>> {
     // Explicit properties take precedence. A malformed explicit value fails
     // closed rather than falling back to a different interrupt domain.
-    if node.raw_property("interrupt-parent").is_some() {
+    if raw_property_value(&node, "interrupt-parent").is_some() {
         let phandle = raw_u32_property(&node, "interrupt-parent")?;
         return resolve_interrupt_phandle(fdt, phandle);
     }
@@ -626,7 +628,7 @@ pub fn interrupt_parent<'a>(fdt: &Fdt<'a>, node: FdtNode<'a>) -> Option<FdtNode<
     // decode each raw property without its panic-mode typed parser.
     let mut ancestor = node.parent()?;
     loop {
-        if ancestor.raw_property("interrupt-parent").is_some() {
+        if raw_property_value(&ancestor, "interrupt-parent").is_some() {
             let phandle = raw_u32_property(&ancestor, "interrupt-parent")?;
             return resolve_interrupt_phandle(fdt, phandle);
         }
@@ -652,7 +654,7 @@ pub(crate) fn interrupt_parent_phandle<'a>(
 }
 
 #[cfg(dtb)]
-fn decode_legacy_interrupt(bytes: &[u8], cells: usize, idx: usize) -> Option<IrqCell> {
+pub(crate) fn decode_legacy_interrupt(bytes: &[u8], cells: usize, idx: usize) -> Option<IrqCell> {
     if !(1..=3).contains(&cells) {
         return None;
     }
@@ -685,10 +687,10 @@ fn decode_legacy_interrupt(bytes: &[u8], cells: usize, idx: usize) -> Option<Irq
 pub fn get_interrupt<'a>(fdt: &Fdt<'a>, node: &FdtNode<'a>, idx: usize) -> Option<IrqCell> {
     // interrupts-extended has its own per-entry phandles and takes precedence
     // over the legacy property. This ARMv7 timer path does not decode it yet.
-    if node.raw_property("interrupts-extended").is_some() {
+    if raw_property_value(node, "interrupts-extended").is_some() {
         return None;
     }
-    let interrupts = node.raw_property("interrupts")?;
+    let interrupts = raw_property_value(node, "interrupts")?;
     let parent = interrupt_parent(fdt, *node)?;
 
     // This decoder currently supports direct interrupt-controller providers
@@ -700,7 +702,7 @@ pub fn get_interrupt<'a>(fdt: &Fdt<'a>, node: &FdtNode<'a>, idx: usize) -> Optio
         return None;
     }
     let cells = usize::try_from(raw_u32_property(&parent, "#interrupt-cells")?).ok()?;
-    decode_legacy_interrupt(interrupts.value, cells, idx)
+    decode_legacy_interrupt(interrupts, cells, idx)
 }
 
 pub fn diag_uart_node<'a>(dtb: &Fdt<'a>) -> Option<FdtNode<'a>> {
