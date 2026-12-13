@@ -303,9 +303,11 @@ impl IrqChipList {
     fn init_inner2(&mut self) -> Result<Vec<usize>> {
         let count = self.chips.len();
 
-        // Resolve every parent phandle before building any edges.
+        // Resolve phandles in a read-only pass, then write indices in a
+        // separate pass. This keeps the vector borrows disjoint and explicit.
+        let mut resolved_parents = Vec::new();
         for child_index in 0..count {
-            for connection in &mut self.chips[child_index].parents {
+            for (connection_index, connection) in self.chips[child_index].parents.iter().enumerate() {
                 let parent_phandle = connection.parent_phandle;
                 let parent_index = self
                     .chips
@@ -315,8 +317,16 @@ impl IrqChipList {
                 if parent_index == child_index {
                     return Err(irq_graph_error("interrupt controller cannot parent itself"));
                 }
-                connection.parent = parent_index;
+                resolved_parents.push((child_index, connection_index, parent_index));
             }
+        }
+        for (child_index, connection_index, parent_index) in resolved_parents {
+            let connection = self
+                .chips
+                .get_mut(child_index)
+                .and_then(|chip| chip.parents.get_mut(connection_index))
+                .ok_or_else(|| irq_graph_error("resolved IRQ connection index is out of range"))?;
+            connection.parent = parent_index;
         }
 
         let mut parent_indices = Vec::with_capacity(count);
