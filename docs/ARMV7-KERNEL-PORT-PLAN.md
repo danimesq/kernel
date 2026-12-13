@@ -240,7 +240,7 @@ The UART should use the smallest possible code path and no interrupts. First boo
 
 ### 🌈 6.2 Allwinner H3: QEMU Orange Pi PC first, Orange Pi One later
 
-Use QEMU's `orangepi-pc` machine as the first H3-family development environment. Its BootROM/SPL/U-Boot SD-image path is now CI-verified. It models an Allwinner H3 board and is distinct from the generic QEMU `virt` machine. It is named Orange Pi PC, not Orange Pi One, so its generated DTB and board wiring must not be treated as an exact Orange Pi One description.
+Use QEMU's `orangepi-pc` machine as the first H3-family development environment. Its BootROM/SPL/U-Boot SD-image path is CI-verified. It models an Allwinner H3 board and is distinct from generic QEMU `virt`. It is named Orange Pi PC, not Orange Pi One. QEMU does not synthesize the guest FDT for this Redox handoff path; the current CI captures the control FDT compiled by U-Boot's `orangepi_pc_defconfig`. That control FDT is useful for H3 discovery, but is not yet evidence of the final runtime FDT after U-Boot fixups or the blob passed to Redox.
 
 QEMU documents an Allwinner BootROM path which loads a bootloader from an SD image passed with `-sd`. The H3 model includes Cortex-A7 SMP, GIC, timer, UART, SD/MMC, EMAC, USB 2.0, clock-control and TWI/I²C devices. Its model does not provide HDMI/GPU display output or audio. See the paired bootloader's [Orange Pi PC QEMU plan](https://github.com/danimesq/bootloader/blob/armv7-kernel-handoff-abi/docs/ARMV7-ORANGEPI-PC-QEMU.md).
 
@@ -256,15 +256,15 @@ That proves the emulated BootROM/U-Boot/SD-media path only. It does not prove th
 
 The H3 kernel platform must then be brought up in QEMU before physical-board testing. Expected platform work includes:
 
-- a board/SoC-specific FDT path with validated RAM and reserved regions;
-- the actual H3 UART compatible, clock, pinmux and register contract;
-- GIC CPU interface/distributor setup and a reliable timer source;
-- Allwinner clock/reset/pinctrl services required by the first devices;
-- a native sunxi-mmc host driver, including command/data transfers, response/error handling, DMA or PIO constraints, block addressing, capacity and timeout/reset handling;
-- a Redox block-device adapter and RedoxFS read-only validation before writes or root mounting;
+- a board/SoC-specific FDT path with validated RAM and reserved regions; first inspect the U-Boot control FDT, then capture the runtime tree at the eventual handoff;
+- H3 UART0 discovery (`snps,dw-apb-uart`, `0x01c28000`, 32-bit registers with a 4-byte stride) and a safe console path;
+- H3 CCU clock/reset and PIO pinctrl services. The kernel currently preserves U-Boot's configured H3 UART because the generic 16550 initializer programs divisor 1 for a legacy 1.8432 MHz input; do not re-enable that initializer until the effective CCU UART clock is decoded and the divisor is calculated;
+- GICv2 CPU interface/distributor validation and the ARM architected `arm,armv7-timer` path. The current generic-timer code selects interrupt index 1 (the non-secure physical timer PPI); the SoC also has an optional Allwinner PIT at `0x01c20c00` (24 MHz oscillator, SPIs 18/19);
+- a native sunxi-mmc host driver as a userspace daemon in `danimesq/base/drivers/storage/sunxi-mmc/`, not in the kernel or the archived standalone drivers repository; begin with PIO command/data transfers, response/error handling, bounded timeouts, block addressing and capacity;
+- a Redox block-device adapter and read-only RedoxFS validation before writes or root mounting;
 - EMAC and USB host support after console and storage are stable.
 
-Linux H3 device-tree sources and Allwinner technical documentation are useful references, but Linux driver code must not be copied without checking its assumptions and license. The H3 UART address and pin routing must come from the selected DTB and board documentation. Do not hard-code a guessed UART or assume every Orange Pi board revision exposes the same connector configuration.
+Linux/U-Boot H3 device-tree sources and Allwinner technical documentation are useful references, but Linux driver code must not be copied without checking its assumptions and license. For Orange Pi PC, the selected DTS routes UART0 to PA4/PA5 and the console alias uses `serial0:115200n8`; confirm the final runtime FDT and U-Boot clock/pinmux state before enabling or reconfiguring the UART. Do not assume every Orange Pi board revision exposes the same connector configuration.
 
 ### 🌈 6.3 Board hand-off requirements
 
