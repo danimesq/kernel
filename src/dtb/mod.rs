@@ -579,7 +579,7 @@ pub fn get_mmio_address(
 /// Read a single big-endian 32-bit FDT property without invoking the
 /// pinned parser's panic-mode typed-property decoder.
 fn raw_u32_property(node: &FdtNode<'_>, name: &str) -> Option<u32> {
-    let value = &node.raw_property(name)?.value;
+    let value = node.raw_property(name)?.value;
     let bytes: [u8; 4] = value.try_into().ok()?;
     Some(u32::from_be_bytes(bytes))
 }
