@@ -23,7 +23,7 @@ The port will be delivered in distinct levels:
 | S3: Expanded hardware | USB and other needed peripherals | Enumerate and use supported devices |
 | S4: Graphical system | Display/input/graphics stack and desktop | Only after a supported graphics path exists |
 
-**Kernel milestone update (2026-12-13):** single-core QEMU `virt`/Cortex-A7 proves the real kernel's `startup::kmain`, scheduler entry, first User-mode ELF entry and a real `SVC SYS_WRITE`. This is not a complete K1/U0 runtime: Relibc, process/signal/thread coverage, broader syscall validation and SMP remain open. The separate QEMU `orangepi-pc` / Allwinner H3 track has now passed its first SD transport gate in [bootloader CI run 49128287185](https://github.com/danimesq/bootloader/actions/runs/49128287185): the Allwinner BootROM loaded U-Boot SPL, U-Boot read the real Redox kernel and initfs from FAT32, and 256 sectors from the raw RedoxFS partition. U-Boot performed those reads; the Redox kernel did not boot on H3 in this test. Native H3 UART/clock/GIC/timer/sunxi-mmc support, H3 kernel handoff, and Orange Pi One physical validation remain later work.
+**Kernel milestone update (2026-12-13):** single-core QEMU `virt`/Cortex-A7 proves the real kernel's `startup::kmain`, scheduler entry, first User-mode ELF entry and a real `SVC SYS_WRITE`. This is not a complete K1/U0 runtime: Relibc, process/signal/thread coverage, broader syscall validation and SMP remain open. The separate QEMU `orangepi-pc` / Allwinner H3 track passed its first SD transport gate in [bootloader CI run 49128287185](https://github.com/danimesq/bootloader/actions/runs/49128287185): U-Boot loaded the real kernel and initfs from FAT32 and read 256 sectors from the raw RedoxFS partition. U-Boot performed those reads; the Redox kernel did not boot on H3 in that test. Follow-up work captures the U-Boot control FDT selected by `orangepi_pc_defconfig`; this is not a QEMU-generated or yet a runtime handoff DTB. The kernel now preserves the U-Boot-configured H3 DesignWare UART rather than applying the generic 16550 divisor. H3 clock/pinmux control, GIC/timer runtime validation, native userspace sunxi-mmc, H3 kernel handoff and Orange Pi One physical validation remain open.
 
 The first end-to-end product target is **S0: a headless console Redox system**. Graphics, Wi-Fi, audio, accelerated video, and full desktop functionality are not prerequisites for calling the console port useful.
 
@@ -63,7 +63,7 @@ The following observations come from the public GitHub mirrors of the Redox repo
 
 | Component | Existing ARM-related material | Remaining work |
 | --- | --- | --- |
-| Redox kernel | Real kernel reaches kmain/scheduler, enters a test ELF in User mode and completes one SVC SYS_WRITE on single-core QEMU virt | Complete runtime/Relibc coverage, malformed-DTB hardening, SMP, and native Allwinner H3 drivers including UART/clock/GIC/timer/sunxi-mmc |
+| Redox kernel | Real kernel reaches kmain/scheduler, enters a test ELF in User mode and completes one SVC SYS_WRITE on single-core QEMU virt; H3 DW-APB UART init is guarded by preserving U-Boot's configuration | Complete runtime/Relibc coverage, malformed-DTB hardening, SMP, H3 CCU/pinctrl integration, GIC/architected-timer validation and userspace sunxi-mmc |
 | Rust toolchain | Built-in bare-metal ARMv7-A targets | Validate the pinned nightly and integrate project target naming |
 | Redox bootloader | A production QEMU-virt handoff reaches the first userspace syscall; a separate Orange Pi PC/H3 SD-image and BootROM/U-Boot QEMU workflow is being introduced | Finish H3-specific kernel/loader platform handoff and native SD/MMC support; do not treat U-Boot reading the SD sectors as a Redox MMC driver |
 | Relibc | ARM assembly exists for setjmp/longjmp | The Redox runtime still needs ARM process, signal, TLS, syscall, and context support |
@@ -380,15 +380,18 @@ HDMI-specific validation is a separate boundary: generic QEMU display output is 
 - [x] Require U-Boot to load the real ARMv7 kernel ELF and initfs and read sectors from the raw RedoxFS partition.
 - [x] Preserve the SD image and serial log as CI artifacts.
 - [ ] Discover and validate H3 FDT nodes, RAM ranges, reservations, and board-specific differences.
-- [ ] Bring up the H3 UART, clocks, reset controls, pinmux, and serial console in Redox.
-- [ ] Bring up and validate the H3 GIC and timer path.
-- [ ] Implement the native H3 `sunxi-mmc` userspace driver in the Redox drivers component, starting with PIO.
+- [x] Preserve U-Boot's H3 DesignWare APB UART configuration during early kernel console setup; do not apply the legacy 16550 divisor before the CCU clock rate is known.
+- [ ] Implement H3 CCU clock/reset and PIO pinctrl support; derive the UART bus clock/divisor and then replace the temporary preserve-U-Boot policy with explicit configuration.
+- [ ] Validate H3 UART console continuity and the selected PA4/PA5 pinmux in QEMU.
+- [ ] Validate GICv2 discovery and delivery on H3.
+- [ ] Validate the ARM architected `arm,armv7-timer` non-secure physical PPI (interrupt index 1) on H3; the separate Allwinner PIT at `0x01c20c00` is optional follow-up, not a prerequisite for using the architected timer.
+- [ ] Implement the native H3 `sunxi-mmc` userspace driver in `danimesq/base/drivers/storage/sunxi-mmc/`, starting with PIO.
 - [ ] Expose the controller through the Redox block-device interface and validate read-only RedoxFS access/integrity.
 - [ ] Add EMAC, USB 2.0 host, and TWI/I²C support after the console and storage foundations are stable.
 
 The first five checks passed in [bootloader CI run 49128287185](https://github.com/danimesq/bootloader/actions/runs/49128287185). The uploaded [SD image and serial log](https://github.com/danimesq/bootloader/actions/runs/49128287185/artifacts/16681759627) show U-Boot identifying the Orange Pi PC/H3, loading the kernel and initfs, and reading the RedoxFS partition. U-Boot performed the MMC operations; this does not validate a native Redox MMC driver or Redox kernel boot on H3.
 
-Keep QEMU `orangepi-pc` as the H3 peripheral laboratory. Do not assume its DTB, memory size, or pinmux is identical to the Orange Pi One. Validate each board's own FDT and wiring before reusing board-specific configuration. Do not move to physical Orange Pi One testing merely because the U-Boot SD transport gate passed; first complete the H3 kernel platform and userspace storage gates in QEMU to the extent the model supports them.
+Keep QEMU `orangepi-pc` as the H3 peripheral laboratory. The current CI captures the U-Boot control FDT compiled from `sun8i-h3-orangepi-pc.dts`; it is not a DTB synthesized by QEMU and not yet evidence of the final runtime FDT passed to Redox. Do not assume this control tree, memory size, or pinmux is identical to the Orange Pi One. Validate each board's own FDT and wiring before reusing board-specific configuration. Do not move to physical Orange Pi One testing merely because the U-Boot SD transport gate passed; first complete the H3 kernel platform and userspace storage gates in QEMU to the extent the model supports them.
 
 **Exit:** the Redox kernel reaches a stable H3 serial-console/runtime state, and the native userspace SD/MMC driver exposes verified read-only block access to RedoxFS. This is distinct from U-Boot's already-passed SD reads.
 
