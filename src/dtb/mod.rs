@@ -576,71 +576,109 @@ pub fn get_mmio_address(
     Some(mapped_addr)
 }
 
+/// Read a single big-endian 32-bit FDT property without invoking the
+/// pinned parser's panic-mode typed-property decoder.
+fn raw_u32_property(node: &FdtNode<'_>, name: &str) -> Option<u32> {
+    let value = &node.raw_property(name)?.value;
+    let bytes: [u8; 4] = value.as_slice().try_into().ok()?;
+    Some(u32::from_be_bytes(bytes))
+}
+
+fn node_phandle(node: &FdtNode<'_>) -> Option<u32> {
+    raw_u32_property(node, "phandle")
+        .or_else(|| raw_u32_property(node, "linux,phandle"))
+}
+
+/// Resolve exactly one node for a phandle. Duplicate phandles are malformed
+/// and are rejected instead of silently selecting the first match.
+fn resolve_interrupt_phandle<'a>(fdt: &Fdt<'a>, phandle: u32) -> Option<FdtNode<'a>> {
+    let mut resolved = None;
+    for (_, candidate) in fdt.all_nodes() {
+        if node_phandle(&candidate) == Some(phandle) {
+            if resolved.is_some() {
+                return None;
+            }
+            resolved = Some(candidate);
+        }
+    }
+    resolved
+}
+
 #[cfg_attr(not(dtb), expect(dead_code))]
 pub fn interrupt_parent<'a>(fdt: &Fdt<'a>, node: FdtNode<'a>) -> Option<FdtNode<'a>> {
-    // The pinned fdt crate's InterruptParent parser falls back to the
-    // immediate parent node without following an interrupt-parent property
-    // on that ancestor. Resolve the inherited provider through the ancestry.
+    // Explicit properties take precedence. A malformed explicit value fails
+    // closed rather than falling back to a different interrupt domain.
     if node.raw_property("interrupt-parent").is_some() {
-        return node
-            .property::<InterruptParent>()
-            .map(|parent| (*parent).clone());
+        let phandle = raw_u32_property(&node, "interrupt-parent")?;
+        return resolve_interrupt_phandle(fdt, phandle);
     }
 
-    let mut ancestor_id = node.parent()?.id();
-    while let Some((_, ancestor)) = fdt
-        .all_nodes()
-        .find(|(_, candidate)| candidate.id() == ancestor_id)
-    {
+    // The pinned fdt crate's typed InterruptParent parser does not follow an
+    // ancestor's explicit interrupt-parent. Walk the actual ancestry and
+    // decode each raw property without its panic-mode typed parser.
+    let mut ancestor = node.parent()?;
+    loop {
         if ancestor.raw_property("interrupt-parent").is_some() {
-            return ancestor
-                .property::<InterruptParent>()
-                .map(|parent| (*parent).clone());
+            let phandle = raw_u32_property(&ancestor, "interrupt-parent")?;
+            return resolve_interrupt_phandle(fdt, phandle);
         }
-
         let Some(parent) = ancestor.parent() else {
             break;
         };
-        ancestor_id = parent.id();
+        ancestor = parent;
     }
 
-    // If no ancestor declares an explicit interrupt-parent, the immediate
-    // device-tree parent is the default interrupt domain.
+    // With no explicit provider, Device Tree defaults to the immediate parent.
     node.parent()
 }
 
 #[cfg(dtb)]
-pub fn get_interrupt<'a>(fdt: &Fdt<'a>, node: &FdtNode<'a>, idx: usize) -> Option<IrqCell> {
-    // Decode legacy interrupts with the resolved interrupt domain. This
-    // avoids the pinned fdt crate's incorrect inherited-parent fallback.
-    let interrupts = node.raw_property("interrupts")?;
-    let parent = interrupt_parent(fdt, *node)?;
-    let cells = parent.property::<InterruptCells>()?.0;
+fn decode_legacy_interrupt(bytes: &[u8], cells: usize, idx: usize) -> Option<IrqCell> {
+    if !(1..=3).contains(&cells) {
+        return None;
+    }
     let specifier_size = cells.checked_mul(core::mem::size_of::<u32>())?;
-
-    if !(1..=3).contains(&cells) || specifier_size == 0
-        || interrupts.value.len() % specifier_size != 0
-    {
+    if bytes.len() % specifier_size != 0 {
         return None;
     }
 
     let start = idx.checked_mul(specifier_size)?;
-    let specifier = interrupts.value.get(start..start.checked_add(specifier_size)?)?;
-    let first = u32::from_be_bytes(specifier.get(0..4)?.try_into().ok()?);
+    let specifier = bytes.get(start..start.checked_add(specifier_size)?)?;
+    let read_cell = |cell: usize| {
+        let offset = cell.checked_mul(4)?;
+        let bytes: [u8; 4] = specifier.get(offset..offset.checked_add(4)?)?.try_into().ok()?;
+        Some(u32::from_be_bytes(bytes))
+    };
 
     match cells {
-        1 => Some(IrqCell::L1(first)),
-        2 => {
-            let second = u32::from_be_bytes(specifier.get(4..8)?.try_into().ok()?);
-            Some(IrqCell::L2(first, second))
-        }
-        3 => {
-            let second = u32::from_be_bytes(specifier.get(4..8)?.try_into().ok()?);
-            let third = u32::from_be_bytes(specifier.get(8..12)?.try_into().ok()?);
-            Some(IrqCell::L3(first, second, third))
-        }
+        1 => Some(IrqCell::L1(read_cell(0)?)),
+        2 => Some(IrqCell::L2(read_cell(0)?, read_cell(1)?)),
+        3 => Some(IrqCell::L3(
+            read_cell(0)?,
+            read_cell(1)?,
+            read_cell(2)?,
+        )),
         _ => None,
     }
+}
+
+#[cfg(dtb)]
+pub fn get_interrupt<'a>(fdt: &Fdt<'a>, node: &FdtNode<'a>, idx: usize) -> Option<IrqCell> {
+    // interrupts-extended has its own per-entry phandles and takes precedence
+    // over the legacy property. This ARMv7 timer path does not decode it yet.
+    if node.raw_property("interrupts-extended").is_some() {
+        return None;
+    }
+    let interrupts = node.raw_property("interrupts")?;
+    let parent = interrupt_parent(fdt, *node)?;
+
+    // This decoder currently supports direct interrupt-controller providers
+    // such as the GIC, not arbitrary interrupt nexuses with interrupt-map.
+    if parent.raw_property("interrupt-controller").is_none() {
+        return None;
+    }
+    let cells = usize::try_from(raw_u32_property(&parent, "#interrupt-cells")?).ok()?;
+    decode_legacy_interrupt(interrupts.value, cells, idx)
 }
 
 pub fn diag_uart_node<'a>(dtb: &Fdt<'a>) -> Option<FdtNode<'a>> {
@@ -689,8 +727,8 @@ pub fn fill_env_data(dt: &Fdt, env_base: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::{
-        explicit_cell_sizes, translate_mmio_address, visit_fdt_memory_reservations,
-        visit_fixed_reserved_memory_ranges, Fdt,
+        decode_legacy_interrupt, explicit_cell_sizes, translate_mmio_address,
+        visit_fdt_memory_reservations, visit_fixed_reserved_memory_ranges, Fdt,
     };
 
     #[repr(C, align(4))]
@@ -724,6 +762,40 @@ mod tests {
             .unwrap()
             .unwrap();
         translate_mmio_address(&fdt, &node, &region)
+    }
+
+    #[test]
+    fn decodes_legacy_interrupt_specifiers_with_one_two_and_three_cells() {
+        assert_eq!(
+            decode_legacy_interrupt(&[0, 0, 0, 5], 1, 0),
+            Some(super::IrqCell::L1(5))
+        );
+        assert_eq!(
+            decode_legacy_interrupt(&[0, 0, 0, 5, 0, 0, 0, 4], 2, 0),
+            Some(super::IrqCell::L2(5, 4))
+        );
+        assert_eq!(
+            decode_legacy_interrupt(
+                &[0, 0, 0, 0, 0, 0, 0, 9, 0, 0, 0, 4],
+                3,
+                0
+            ),
+            Some(super::IrqCell::L3(0, 9, 4))
+        );
+    }
+
+    #[test]
+    fn rejects_unsupported_or_truncated_interrupt_specifiers() {
+        assert_eq!(decode_legacy_interrupt(&[], 0, 0), None);
+        assert_eq!(decode_legacy_interrupt(&[0; 16], 4, 0), None);
+        assert_eq!(decode_legacy_interrupt(&[0; 5], 1, 0), None);
+        assert_eq!(decode_legacy_interrupt(&[0; 4], 2, 0), None);
+    }
+
+    #[test]
+    fn rejects_interrupt_specifier_indices_outside_the_property() {
+        assert_eq!(decode_legacy_interrupt(&[0, 0, 0, 5], 1, 1), None);
+        assert_eq!(decode_legacy_interrupt(&[0; 8], 2, usize::MAX), None);
     }
 
     #[test]
