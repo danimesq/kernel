@@ -10,10 +10,11 @@ Functional validation and security validation are separate. A green QEMU handoff
 
 ## Current implementation observations
 
-The generic-timer path was partially hardened in commit `90419f7e6aa387364e4d4c1316e6062214dfe37e`:
+The generic-timer path was partially hardened across commits `90419f7e6aa387364e4d4c1316e6062214dfe37e`, `1210e9b18f3b80f9a057e358ad0b955f696d9f3c`, `0d36300732b4d4589925aaecdbe582d39a73bb23`, `b02d6c20b68f867a673d3f2b5c5d9b41972bb1b8`, and `dde56f98d691a3d343eb7488106d18c67dcd6dc7`:
 
 - `interrupt-parent`, `phandle`, `linux,phandle`, and `#interrupt-cells` are decoded from raw properties with exact four-byte length checks, avoiding the pinned parser's panic-mode typed-property decoder in this helper.
-- Ancestor lookup follows the actual parent chain and resolves an explicit phandle only when exactly one node matches. Duplicate or malformed references fail closed.
+- Ancestor lookup follows the actual parent chain and resolves an explicit phandle only when exactly one node matches. Zero/all-ones phandles, conflicting `phandle`/`linux,phandle` values, duplicate references and malformed values fail closed.
+- The ARMv7 `ic_for_chip()` lookup now consumes the same resolved inherited parent as the specifier decoder, instead of independently checking only a node-local or root-level property.
 - The timer decoder requires an `interrupt-controller` marker, supports only 1–3 cells, rejects partial specifiers and out-of-range indices, uses checked arithmetic and slice `.get()`, and converts big-endian cells explicitly.
 - `interrupts-extended` takes precedence and is explicitly rejected by this timer-only decoder rather than silently falling back to `interrupts`.
 - Pure decoder tests cover 1-, 2-, and 3-cell values, unsupported cell counts, truncated properties and invalid indices.
