@@ -13,6 +13,7 @@ This directory contains the engineering plan for bringing Redox OS to 32-bit ARM
 | [FDT dependency policy](FDT-DEPENDENCY.md) | Why the `fdt` crate is pinned to an exact Git revision, the ARMv7 inherited `interrupt-parent` compatibility path, and criteria for a safe future update |
 | [FDT interrupt parsing security review](FDT-INTERRUPT-PARSING-SECURITY-REVIEW.md) | Defensive review of the interrupt-parent workaround, panic-mode parsing risk, malformed-DTB test gaps, and hardening requirements |
 | [Full Redox OS roadmap](ARMV7-REDOX-OS-PORT-ROADMAP.md) | End-to-end OS port across kernel, Relibc, bootloader, build system, cookbook, initfs, packages, drivers, and console/desktop milestones |
+| [H3 / Orange Pi PC hardware inventory](ARMV7-H3-ORANGEPI-PC-HARDWARE-INVENTORY.md) | Pinned U-Boot H3 bindings, QEMU memory map, UART/CCU/PIO/GIC/timers/MMC/EMAC/USB/TWI resources, Redox implementation status, and staged bring-up gates |
 
 The repository's original [AArch64 port outline](../ARM-AARCH64-PORT-OUTLINE.md) remains a useful architecture-port reference. ARMv7-A is a distinct AArch32 implementation and must not reuse AArch64 register, exception, or page-table code without an explicit compatibility layer.
 
