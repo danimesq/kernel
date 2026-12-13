@@ -341,6 +341,16 @@ fn highest_huge_page_level<A: Arch>() -> u8 {
         .map_or(0, |index| u8::try_from(index).unwrap())
 }
 
+#[cfg(target_arch = "arm")]
+fn armv7_early_halt(marker: &[u8]) -> ! {
+    crate::arch::armv7::debug::early_marker(marker);
+    loop {
+        unsafe {
+            core::arch::asm!("wfi", options(nomem, nostack, preserves_flags));
+        }
+    }
+}
+
 fn kernel_page_flags<A: Arch>(virt: VirtualAddress) -> PageFlags<A> {
     use crate::kernel_executable_offsets::*;
     let virt_addr = virt.data();
@@ -622,81 +632,57 @@ unsafe fn map_memory<A: Arch>(
                 ("exception vector table", vbar as usize),
             ] {
                 if address < kernel_virtual_base || address >= kernel_virtual_end {
-                    crate::arch::armv7::debug::early_marker(
-                        b"PAGE TABLE KERNEL ADDRESS OUTSIDE PT_LOAD",
-                    );
-                    panic!(
-                        "{name} at {address:#010x} is outside the ELF PT_LOAD span \
-                         {kernel_virtual_base:#010x}..{kernel_virtual_end:#010x}"
-                    );
+                    armv7_early_halt(b"PAGE TABLE KERNEL ADDRESS OUTSIDE PT_LOAD");
                 }
 
                 let expected = kernel_base + (address - kernel_virtual_base);
                 match mapper.translate(VirtualAddress::new(address)) {
                     Some((actual, _)) if actual.data() == expected => {}
-                    Some((actual, _)) => {
-                        crate::arch::armv7::debug::early_marker(
-                            b"PAGE TABLE KERNEL TRANSLATION MISMATCH",
-                        );
-                        panic!(
-                            "{name} at {address:#010x} maps to {:#010x}, expected {expected:#010x}",
-                            actual.data()
-                        );
+                    Some(_) => {
+                        armv7_early_halt(b"PAGE TABLE KERNEL TRANSLATION MISMATCH");
                     }
                     None => {
-                        crate::arch::armv7::debug::early_marker(
-                            b"PAGE TABLE REQUIRED MAPPING MISSING",
-                        );
-                        panic!("new ARMv7 page table does not map {name} at {address:#010x}");
+                        armv7_early_halt(b"PAGE TABLE REQUIRED MAPPING MISSING");
                     }
                 }
             }
 
-            let verify_direct_alias = |name: &str, address: usize, expected_physical: usize| {
+            let verify_direct_alias = |address: usize, expected_physical: usize| {
                 match mapper.translate(VirtualAddress::new(address)) {
                     Some((actual, _)) if actual.data() == expected_physical => {}
-                    Some((actual, _)) => {
-                        crate::arch::armv7::debug::early_marker(
-                            b"PAGE TABLE DIRECT MAP TRANSLATION MISMATCH",
-                        );
-                        panic!(
-                            "{name} at {address:#010x} maps to {:#010x}, expected {expected_physical:#010x}",
-                            actual.data()
-                        );
+                    Some(_) => {
+                        armv7_early_halt(b"PAGE TABLE DIRECT MAP TRANSLATION MISMATCH");
                     }
                     None => {
-                        crate::arch::armv7::debug::early_marker(
-                            b"PAGE TABLE DIRECT MAP MISSING",
-                        );
-                        panic!("new ARMv7 page table does not map {name} at {address:#010x}");
+                        armv7_early_halt(b"PAGE TABLE DIRECT MAP MISSING");
                     }
                 }
             };
 
             let kernel_args =
                 A::phys_to_virt(PhysicalAddress::new(args.stack_base as usize)).data();
-            verify_direct_alias("KernelArgs", kernel_args, args.stack_base as usize);
+            verify_direct_alias(kernel_args, args.stack_base as usize);
 
             let table_physical = mapper.table().phys().data();
             let table_root = A::phys_to_virt(mapper.table().phys()).data();
-            verify_direct_alias("LPAE root", table_root, table_physical);
+            verify_direct_alias(table_root, table_physical);
 
             if args.hwdesc_base != 0 {
                 let fdt = A::phys_to_virt(PhysicalAddress::new(args.hwdesc_base as usize)).data();
-                verify_direct_alias("retained FDT", fdt, args.hwdesc_base as usize);
+                verify_direct_alias(fdt, args.hwdesc_base as usize);
             }
 
             if args.bootstrap_base != 0 {
                 let bootstrap =
                     A::phys_to_virt(PhysicalAddress::new(args.bootstrap_base as usize)).data();
-                verify_direct_alias("bootstrap image", bootstrap, args.bootstrap_base as usize);
+                verify_direct_alias(bootstrap, args.bootstrap_base as usize);
             }
 
             if let Ok((dt, _)) = args.dtb()
                 && let Some((uart_phys, _, _, _, _)) = crate::dtb::diag_uart_range(&dt)
             {
                 let uart = A::phys_to_virt(uart_phys).data();
-                verify_direct_alias("diagnostic UART", uart, uart_phys.data());
+                verify_direct_alias(uart, uart_phys.data());
             }
 
             crate::arch::armv7::debug::early_marker(b"PAGE TABLE LIVE MAPS VERIFIED");
