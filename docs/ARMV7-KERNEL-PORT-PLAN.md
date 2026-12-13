@@ -1,8 +1,10 @@
 # 🌈 ARMv7-A Redox Kernel Port Plan
 
-> **Status:** implementation in progress. The AArch32 architecture backend now builds as an ARM ELF and the real kernel reaches `startup::kmain` plus scheduler entry through the paired production QEMU handoff. This is a single-core QEMU `virt` milestone, not a complete ARMv7 kernel runtime or Orange Pi One port.
+> **Status:** implementation in progress. The AArch32 architecture backend builds as an ARM ELF, and the real kernel now reaches `startup::kmain`, scheduler entry, User mode and a real first `SVC SYS_WRITE` on single-core QEMU `virt`. This verifies the first userspace execution path, not a complete Redox userspace/runtime or an Allwinner H3 port.
 >
-> **Verified evidence (2026-12-13):** kernel HEAD `665cdd60182d0c820af3b9d9c5ef4c68b7791615` passed [AArch32 build/ELF workflow 49065577582](https://github.com/danimesq/kernel/actions/runs/49065577582). The paired production handoff passed all seven bootloader CI jobs in [run 49064183863](https://github.com/danimesq/bootloader/actions/runs/49064183863), including TLBIALL, device initialization, kmain and scheduler entry. The test initfs contains only the magic bytes, so first userspace execution remains unverified. H3/Orange Pi hardware, SMP and non-QEMU devices remain open.
+> **Verified evidence (2026-12-13):** kernel HEAD `53a38f2948e8b1d833a2e00e3909a196a3e563fa` passed the [AArch32 build/ELF workflow 49125778435](https://github.com/danimesq/kernel/actions/runs/49125778435) and [toolchain audit 49125778439](https://github.com/danimesq/kernel/actions/runs/49125778439). The paired production handoff, official initfs builder and RedoxFS 0.8 path passed [bootloader CI run 49122407406, attempt 3](https://github.com/danimesq/bootloader/actions/runs/49122407406); serial evidence includes `ARMV7: USERSPACE ENTRY SVC WRITE PASSED`. This remains QEMU `virt` evidence.
+>
+> **H3 development track (started 2026-12-13):** the paired bootloader branch now contains an [Orange Pi PC / Allwinner H3 QEMU plan](https://github.com/danimesq/bootloader/blob/armv7-kernel-handoff-abi/docs/ARMV7-ORANGEPI-PC-QEMU.md), an SD-image builder and a CI workflow. Its first gate boots the Allwinner BootROM/U-Boot chain from SD and asks U-Boot to read the Redox kernel, initfs and raw RedoxFS partition. This is an SD transport/firmware test only: it does **not** yet boot the Redox kernel on H3 and does **not** prove a native Redox sunxi-mmc driver. The Orange Pi One remains a later physical validation target.
 >
 > **Scope:** the Redox kernel in this repository, from a 32-bit ARMv7-A linkable image through a repeatable QEMU boot, kernel runtime, and Orange Pi One bring-up.
 >
@@ -236,32 +238,33 @@ Only add the final command to a checked-in script or test target after it has be
 
 The UART should use the smallest possible code path and no interrupts. First boot must not depend on the scheduler, heap, filesystem, or device-driver framework.
 
-### 🌈 6.2 Orange Pi One / Allwinner H3
+### 🌈 6.2 Allwinner H3: QEMU Orange Pi PC first, Orange Pi One later
 
-The Orange Pi One is the physical validation target, not the first development environment.
+Use QEMU's `orangepi-pc` machine as the first H3-family development environment. It models an Allwinner H3 board and is distinct from the generic QEMU `virt` machine. It is named Orange Pi PC, not Orange Pi One, so its generated DTB and board wiring must not be treated as an exact Orange Pi One description.
 
-The H3 platform is expected to use:
+QEMU documents an Allwinner BootROM path which loads a bootloader from an SD image passed with `-sd`. The H3 model includes Cortex-A7 SMP, GIC, timer, UART, SD/MMC, EMAC, USB 2.0, clock-control and TWI/I²C devices. Its model does not provide HDMI/GPU display output or audio. See the paired bootloader's [Orange Pi PC QEMU plan](https://github.com/danimesq/bootloader/blob/armv7-kernel-handoff-abi/docs/ARMV7-ORANGEPI-PC-QEMU.md).
 
-- a quad-core ARM Cortex-A7 cluster;
-- an ARM Generic Interrupt Controller compatible with the GIC-400 family;
-- Allwinner-specific clock, reset, pin-control, timer, and peripheral blocks;
-- a board-specific DTB;
-- a boot chain that ultimately hands control to the kernel through U-Boot or a board-compatible loader.
+The first CI gate is intentionally below the kernel-driver boundary:
 
-Linux H3 device-tree sources and Allwinner technical documentation are useful references, but Linux driver code must not be copied without checking its assumptions and license.
+1. build U-Boot SPL for `orangepi_pc_defconfig`;
+2. place the integrated U-Boot image at the Allwinner BootROM SD offset;
+3. generate a FAT32 boot partition containing the real ARMv7 kernel ELF and initfs;
+4. add a raw RedoxFS partition to the same SD image;
+5. boot QEMU's Allwinner BootROM and make U-Boot read the kernel, initfs and RedoxFS sectors.
 
-Initial H3 device priorities:
+That proves the emulated BootROM/U-Boot/SD-media path only. It does not prove that Redox has a native H3 MMC controller driver, that the Redox kernel boots on `orangepi-pc`, or that the two Orange Pi board layouts are interchangeable.
 
-1. chosen console and UART used by the board's boot environment;
-2. FDT and RAM discovery;
-3. GIC CPU interface/distributor setup;
-4. a reliable timer source;
-5. clock/reset/pinctrl support needed by selected devices;
-6. SD/MMC storage for a practical bootable system;
-7. USB and Ethernet as later core-system capabilities;
-8. graphics, audio, Wi-Fi, and other features only after the core system is stable.
+The H3 kernel platform must then be brought up in QEMU before physical-board testing. Expected platform work includes:
 
-The H3 UART address and pin routing must come from the actual board DTB and hardware documentation. Do not hard-code a guessed UART or assume every Orange Pi board revision exposes the same connector configuration.
+- a board/SoC-specific FDT path with validated RAM and reserved regions;
+- the actual H3 UART compatible, clock, pinmux and register contract;
+- GIC CPU interface/distributor setup and a reliable timer source;
+- Allwinner clock/reset/pinctrl services required by the first devices;
+- a native sunxi-mmc host driver, including command/data transfers, response/error handling, DMA or PIO constraints, block addressing, capacity and timeout/reset handling;
+- a Redox block-device adapter and RedoxFS read-only validation before writes or root mounting;
+- EMAC and USB host support after console and storage are stable.
+
+Linux H3 device-tree sources and Allwinner technical documentation are useful references, but Linux driver code must not be copied without checking its assumptions and license. The H3 UART address and pin routing must come from the selected DTB and board documentation. Do not hard-code a guessed UART or assume every Orange Pi board revision exposes the same connector configuration.
 
 ### 🌈 6.3 Board hand-off requirements
 
