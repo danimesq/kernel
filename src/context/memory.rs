@@ -36,6 +36,58 @@ use super::context::HardBlockedReason;
 
 pub const MMAP_MIN_DEFAULT: usize = PAGE_SIZE;
 
+/// Remove dirty cache lines left by the kernel's cacheable linear-map alias
+/// before physically-contiguous pages are exposed through a non-cacheable
+/// userspace DMA mapping.
+///
+/// The ARMv7 kernel maps ordinary RAM through a cacheable direct map. The page
+/// allocator zeroes newly allocated frames through that alias, so a later
+/// non-cacheable userspace mapping alone would not prevent those dirty lines
+/// from being written back over device-produced data.
+#[cfg(target_arch = "arm")]
+fn clean_invalidate_dma_frame_alias(frame: Frame) {
+    let alias = crate::memory::RmmA::phys_to_virt(frame.base()).data();
+
+    // CTR.DminLine is the log2 number of words in the smallest D-cache line.
+    let ctr: u32;
+    unsafe {
+        core::arch::asm!(
+            "mrc p15, 0, {ctr}, c0, c0, 1",
+            ctr = out(reg) ctr,
+            options(nostack, preserves_flags)
+        );
+    }
+
+    let line_size = 4usize << ((ctr >> 16) & 0x0f);
+    assert!(
+        line_size.is_power_of_two()
+            && line_size <= PAGE_SIZE
+            && PAGE_SIZE.is_multiple_of(line_size),
+        "unsupported ARMv7 D-cache line size"
+    );
+
+    // The direct-map alias is page-aligned, and every supported cache line
+    // divides PAGE_SIZE, so all lines in this frame can be maintained safely.
+    unsafe {
+        core::arch::asm!("dsb sy", options(nostack, preserves_flags));
+        for offset in (0..PAGE_SIZE).step_by(line_size) {
+            let address = (alias + offset) as u32;
+            // DCCIMVAC: clean and invalidate by MVA to the point of coherency.
+            core::arch::asm!(
+                "mcr p15, 0, {address}, c7, c14, 1",
+                address = in(reg) address,
+                options(nostack, preserves_flags)
+            );
+        }
+        core::arch::asm!(
+            "dsb sy",
+            "isb",
+            options(nostack, preserves_flags)
+        );
+    }
+}
+
+
 pub fn page_flags(flags: MapFlags) -> PageFlags<RmmA> {
     PageFlags::new()
         .user(true)
@@ -1431,6 +1483,12 @@ impl Grant {
 
         for (i, page) in span.pages().enumerate() {
             let frame = base.next_by(i);
+
+            // The allocator zeroes through the kernel's cacheable linear map.
+            // Clear that alias before userspace receives this memory as
+            // Normal non-cacheable DMA RAM.
+            #[cfg(target_arch = "arm")]
+            clean_invalidate_dma_frame_alias(frame);
 
             get_page_info(frame)
                 .expect("PageInfo must exist for allocated frame")
