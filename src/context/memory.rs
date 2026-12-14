@@ -3238,7 +3238,42 @@ impl TlbShootdownActions {
         this.set(Self::REVOKE_EXEC, old.has_execute() && !new.has_execute());
         this
     }
-} 
+}
+
+#[cfg(test)]
+mod page_flags_width_tests {
+    use super::*;
+
+    fn allocated_grant_info(flags: PageFlags<RmmA>) -> GrantInfo {
+        GrantInfo {
+            page_count: 1,
+            flags,
+            mapped: true,
+            provider: Provider::Allocated {
+                cow_file_ref: None,
+                phys_contiguous: false,
+            },
+        }
+    }
+
+    #[test]
+    fn adjacent_lpae_grants_compare_the_full_64_bit_page_flags() {
+        // ARMv7 LPAE stores UXN/PXN in descriptor bits 53 and 54. Set both
+        // bits even when the unit test itself is running on a 64-bit host.
+        let flags = PageFlags::<RmmA>::new()
+            .custom_flag_u64(1u64 << 53, true)
+            .custom_flag_u64(1u64 << 54, true);
+        let same_flags = flags;
+        let different_flags = flags.custom_flag_u64(1u64 << 54, false);
+
+        assert!(flags.data_u64() > u64::from(u32::MAX));
+        assert!(allocated_grant_info(flags)
+            .can_be_merged_if_adjacent(&allocated_grant_info(same_flags)));
+        assert!(!allocated_grant_info(flags)
+            .can_be_merged_if_adjacent(&allocated_grant_info(different_flags)));
+    }
+}
+ 
 
 #[cfg(test)]
 mod page_flags_width_tests {
