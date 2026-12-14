@@ -34,6 +34,15 @@ use crate::{
 
 use super::context::HardBlockedReason;
 
+/// Compare complete architectural page descriptors without truncating LPAE flags.
+///
+/// ARMv7 LPAE uses 64-bit page-table descriptors even though userspace and
+/// kernel pointers are 32-bit. In particular, UXN/PXN live above bit 32.
+#[inline(always)]
+fn page_flags_equal<A: rmm::Arch>(left: PageFlags<A>, right: PageFlags<A>) -> bool {
+    left.data_u64() == right.data_u64()
+}
+
 pub const MMAP_MIN_DEFAULT: usize = PAGE_SIZE;
 
 pub fn page_flags(flags: MapFlags) -> PageFlags<RmmA> {
@@ -2332,7 +2341,7 @@ impl GrantInfo {
     }
 
     pub fn can_be_merged_if_adjacent(&self, with: &Self) -> bool {
-        if self.mapped != with.mapped || self.flags.data() != with.flags.data() {
+        if self.mapped != with.mapped || !page_flags_equal(self.flags, with.flags) {
             return false;
         }
 
@@ -3228,5 +3237,24 @@ impl TlbShootdownActions {
         this.set(Self::REVOKE_WRITE, old.has_write() && !new.has_write());
         this.set(Self::REVOKE_EXEC, old.has_execute() && !new.has_execute());
         this
+    }
+} 
+
+#[cfg(test)]
+mod page_flags_width_tests {
+    use super::{page_flags_equal, PageFlags, RmmA};
+
+    #[test]
+    fn page_flag_comparison_preserves_bits_above_aarch32_pointer_width() {
+        // ARMv7 LPAE uses UXN/PXN at bits 53 and 54. Construct those
+        // architectural bits even when this unit test itself runs on x86_64.
+        let user_nx = PageFlags::<RmmA>::new()
+            .custom_flag_u64(1u64 << 53, true)
+            .custom_flag_u64(1u64 << 54, true);
+        let user_x = user_nx.custom_flag_u64(1u64 << 54, false);
+
+        assert!(user_nx.data_u64() > u64::from(u32::MAX));
+        assert!(page_flags_equal(user_nx, user_nx));
+        assert!(!page_flags_equal(user_nx, user_x));
     }
 }
