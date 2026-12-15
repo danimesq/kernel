@@ -563,16 +563,17 @@ pub fn lseek(fd: FileHandle, pos: i64, whence: usize, token: &mut CleanLockToken
     Ok(guard.offset as usize)
 }
 pub fn sys_read(fd: FileHandle, buf: UserSliceWo, token: &mut CleanLockToken) -> Result<usize> {
-    let (bytes_read, desc_arc, positioned) = file_op_generic_ext(
+    let (bytes_read, desc_arc) = file_op_generic_ext(
         fd,
         token,
         |desc_arc, desc| {
+            let positioned = desc.internal_flags.contains(InternalFlags::POSITIONED);
             (
-                desc_arc.clone(),
+                positioned.then(|| desc_arc.clone()),
                 desc.number,
                 desc.offset as u64,
                 desc.flags,
-                desc.internal_flags.contains(InternalFlags::POSITIONED),
+                positioned,
             )
         },
         |scheme, (desc_arc, desc_number, desc_offset, desc_flags, positioned), token| {
@@ -580,27 +581,27 @@ pub fn sys_read(fd: FileHandle, buf: UserSliceWo, token: &mut CleanLockToken) ->
             Ok((
                 scheme.kreadoff(desc_number, buf, offset, desc_flags, desc_flags, token)?,
                 desc_arc,
-                positioned,
             ))
         },
     )?;
-    if positioned {
+    if let Some(desc_arc) = desc_arc {
         let offset = &mut desc_arc.write(token.token()).offset;
         *offset = offset.saturating_add(bytes_read as u64)
     }
     Ok(bytes_read)
 }
 pub fn sys_write(fd: FileHandle, buf: UserSliceRo, token: &mut CleanLockToken) -> Result<usize> {
-    let (bytes_written, desc_arc, positioned) = file_op_generic_ext(
+    let (bytes_written, desc_arc) = file_op_generic_ext(
         fd,
         token,
         |desc_arc, desc| {
+            let positioned = desc.internal_flags.contains(InternalFlags::POSITIONED);
             (
-                desc_arc.clone(),
+                positioned.then(|| desc_arc.clone()),
                 desc.number,
                 desc.offset as u64,
                 desc.flags,
-                desc.internal_flags.contains(InternalFlags::POSITIONED),
+                positioned,
             )
         },
         |scheme, (desc_arc, desc_number, desc_offset, desc_flags, positioned), token| {
@@ -608,11 +609,10 @@ pub fn sys_write(fd: FileHandle, buf: UserSliceRo, token: &mut CleanLockToken) -
             Ok((
                 scheme.kwriteoff(desc_number, buf, offset, desc_flags, desc_flags, token)?,
                 desc_arc,
-                positioned,
             ))
         },
     )?;
-    if positioned {
+    if let Some(desc_arc) = desc_arc {
         let offset = &mut desc_arc.write(token.token()).offset;
         *offset = offset.saturating_add(bytes_written as u64)
     }
