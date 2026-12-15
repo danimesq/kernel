@@ -429,6 +429,11 @@ impl Context {
         #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
         {
             self.drop_observer.addr_space = addr_space.as_ref().map(Arc::downgrade);
+            println!(
+                "ARMV7: CONTEXT ADDRESS SPACE OBSERVER ARMED id={} present={}",
+                self.debug_id,
+                self.drop_observer.addr_space.is_some()
+            );
         }
 
         if self.is_current_context() {
