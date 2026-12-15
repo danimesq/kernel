@@ -199,6 +199,11 @@ pub struct Context {
     // the kernel except kmain. It was added to fix a userspace hang, and should be removed once a
     // proper fix is found.
     pub(super) preempt_locks: usize,
+
+    // Declared last so this observer runs after every owned resource field has
+    // been dropped, including the address-space Arc and kernel stack.
+    #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+    drop_observer: ContextDropObserver,
 }
 
 #[derive(Debug)]
@@ -216,26 +221,28 @@ pub struct SignalState {
     pub procctl_off: u16,
 }
 
-// The destructor runs only after the final strong Arc to this context is released.
-// Keep this probe feature-gated: it is serial evidence for the single-core QEMU lifecycle test.
 #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
-impl Drop for Context {
+#[derive(Debug)]
+struct ContextDropObserver {
+    debug_id: u32,
+}
+
+#[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+impl Drop for ContextDropObserver {
     fn drop(&mut self) {
-        if self.userspace {
-            println!(
-                "ARMV7: CONTEXT FINAL ARC RELEASE BEGIN id={} addr_space_present={}",
-                self.debug_id,
-                self.addr_space.is_some()
-            );
-        }
+        println!(
+            "ARMV7: CONTEXT FIELDS RELEASED id={}",
+            self.debug_id
+        );
     }
 }
 
 impl Context {
     pub fn new(owner_proc_id: Option<NonZeroUsize>, kstack: Kstack) -> Result<Context> {
         static DEBUG_ID: AtomicU32 = AtomicU32::new(1);
+        let debug_id = DEBUG_ID.fetch_add(1, Ordering::Relaxed);
         let this = Self {
-            debug_id: DEBUG_ID.fetch_add(1, Ordering::Relaxed),
+            debug_id,
             sig: None,
             status: Status::HardBlocked {
                 reason: HardBlockedReason::NotYetStarted,
@@ -278,6 +285,9 @@ impl Context {
             syscall_debug_info: crate::syscall::debug::SyscallDebugInfo::default(),
 
             preempt_locks: 0,
+
+            #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+            drop_observer: ContextDropObserver { debug_id },
         };
         cpu_stats::add_context();
         Ok(this)
