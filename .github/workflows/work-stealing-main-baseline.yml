@@ -1,0 +1,37 @@
+name: Work-stealing test baseline
+
+on:
+  push:
+    branches:
+      - "diag/work-stealing-main-baseline-20261214"
+
+permissions:
+  contents: read
+
+jobs:
+  work-stealing-baseline:
+    name: Isolated work-stealing test on main baseline
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Check out main-baseline snapshot
+        uses: actions/checkout@v4
+
+      - name: Install NASM
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y nasm
+
+      - name: Run the existing scheduler test in isolation
+        run: |
+          set -o pipefail
+          cargo test --bin kernel --no-default-features context::switch::tests::test_work_stealing -- --exact --test-threads=1 2>&1 | tee work-stealing-main-baseline.log
+
+      - name: Upload baseline test log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: work-stealing-main-baseline
+          path: work-stealing-main-baseline.log
+          if-no-files-found: warn
+          retention-days: 14
