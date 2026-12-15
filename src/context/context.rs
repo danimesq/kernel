@@ -247,6 +247,14 @@ impl Drop for ContextDropObserver {
             }
         }
         println!("ARMV7: CONTEXT FIELDS RELEASED id={}", self.debug_id);
+        // Capture allocator state only after every owned Context field has been
+        // dropped. The QEMU fixture compares this against exit_context's snapshot.
+        println!(
+            "ARMV7: CONTEXT RECLAIM SNAPSHOT AFTER id={} free_frames={} used_frames={}",
+            self.debug_id,
+            crate::memory::free_frames(),
+            crate::memory::used_frames()
+        );
     }
 }
 
