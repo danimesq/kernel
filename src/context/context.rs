@@ -1,4 +1,4 @@
-use alloc::{collections::BTreeSet, sync::Arc, vec::Vec};
+use alloc::{collections::BTreeSet, sync::{Arc, Weak}, vec::Vec};
 use arrayvec::ArrayString;
 use core::{
     mem::{self, size_of, ManuallyDrop},
@@ -225,15 +225,28 @@ pub struct SignalState {
 #[derive(Debug)]
 struct ContextDropObserver {
     debug_id: u32,
+    addr_space: Option<Weak<AddrSpaceWrapper>>,
 }
 
 #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
 impl Drop for ContextDropObserver {
     fn drop(&mut self) {
-        println!(
-            "ARMV7: CONTEXT FIELDS RELEASED id={}",
-            self.debug_id
-        );
+        // This observer is the last Context field. Its Drop therefore runs
+        // after the context's own address-space Arc and file table are gone.
+        if let Some(addr_space) = self.addr_space.as_ref() {
+            match addr_space.upgrade() {
+                Some(addr_space) => println!(
+                    "ARMV7: CONTEXT ADDRESS SPACE REF RELEASED id={} remaining_strong_refs={}",
+                    self.debug_id,
+                    Arc::strong_count(&addr_space).saturating_sub(1)
+                ),
+                None => println!(
+                    "ARMV7: CONTEXT ADDRESS SPACE REF RELEASED id={} remaining_strong_refs=0 FINAL",
+                    self.debug_id
+                ),
+            }
+        }
+        println!("ARMV7: CONTEXT FIELDS RELEASED id={}", self.debug_id);
     }
 }
 
@@ -287,7 +300,7 @@ impl Context {
             preempt_locks: 0,
 
             #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
-            drop_observer: ContextDropObserver { debug_id },
+            drop_observer: ContextDropObserver { debug_id, addr_space: None },
         };
         cpu_stats::add_context();
         Ok(this)
@@ -412,6 +425,11 @@ impl Context {
         {
             return addr_space;
         };
+
+        #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+        {
+            self.drop_observer.addr_space = addr_space.as_ref().map(Arc::downgrade);
+        }
 
         if self.is_current_context() {
             // TODO: Share more code with context::arch::switch_to.
