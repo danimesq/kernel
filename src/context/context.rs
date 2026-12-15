@@ -428,7 +428,12 @@ impl Context {
 
         #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
         {
-            self.drop_observer.addr_space = addr_space.as_ref().map(Arc::downgrade);
+            // Keep the last observed address space when teardown clears the
+            // Context's strong Arc. The observer must survive set_addr_space(None)
+            // so its Drop can verify that the address space was actually released.
+            if let Some(addr_space) = addr_space.as_ref() {
+                self.drop_observer.addr_space = Some(Arc::downgrade(addr_space));
+            }
             println!(
                 "ARMV7: CONTEXT ADDRESS SPACE OBSERVER ARMED id={} present={}",
                 self.debug_id,
