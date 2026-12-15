@@ -835,6 +835,10 @@ impl AddrSpace {
         this.inner_drop(token);
         unsafe {
             core::ptr::drop_in_place(&mut this.grants);
+            // The final address-space owner has now been consumed and its grants
+            // returned. Emit this before Table::drop returns the page-table frame.
+            #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+            println!("ARMV7: ADDRESS SPACE FINAL OWNER RELEASED; GRANTS CLEANED");
             core::ptr::drop_in_place(&mut this.table);
         }
     }
