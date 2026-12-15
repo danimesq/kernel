@@ -2332,7 +2332,7 @@ impl GrantInfo {
     }
 
     pub fn can_be_merged_if_adjacent(&self, with: &Self) -> bool {
-        if self.mapped != with.mapped || self.flags.data() != with.flags.data() {
+        if self.mapped != with.mapped || self.flags.data_u64() != with.flags.data_u64() {
             return false;
         }
 
