@@ -334,6 +334,16 @@ pub unsafe fn deallocate_p2frame(orig_frame: Frame, order: u32) {
 
     // info!("FREED {current:?} ORDER {order} FRAME_ORDER {largest_order}");
     freelist.used_frames -= 1 << order;
+    drop(freelist);
+
+    // Count the exact page range accepted by the buddy allocator. This is
+    // intentionally probe-only because serial output perturbs normal timing.
+    #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+    println!(
+        "ARMV7: FRAME PAGES RETURNED TO ALLOCATOR base={:#x} pages={}",
+        orig_frame.base().data(),
+        1usize << order
+    );
 }
 
 pub unsafe fn deallocate_frame(frame: Frame) {
