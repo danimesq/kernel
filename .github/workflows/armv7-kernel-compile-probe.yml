@@ -58,6 +58,12 @@ jobs:
           set -o pipefail
           cargo test --manifest-path rmm/Cargo.toml --lib 2>&1 | tee rmm-tests.log
 
+      - name: Install NASM for kernel host tests
+        if: always()
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y nasm
+
       - name: Run kernel host tests for page-flag invariants
         if: always()
         id: kernel_host_tests
