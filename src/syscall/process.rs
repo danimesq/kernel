@@ -45,6 +45,24 @@ pub fn exit_context(
     token: &mut CleanLockToken,
     context_lock: Arc<RwLock<crate::sync::L4, context::Context>>,
 ) {
+    // The paired ARMv7 QEMU fixture snapshots physical allocator accounting
+    // before any process-owned resource is reclaimed.
+    #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+    {
+        let (debug_id, userspace) = {
+            let guard = context_lock.read(token.token());
+            (guard.debug_id, guard.userspace)
+        };
+        if userspace {
+            println!(
+                "ARMV7: CONTEXT RECLAIM SNAPSHOT BEFORE id={} free_frames={} used_frames={}",
+                debug_id,
+                crate::memory::free_frames(),
+                crate::memory::used_frames()
+            );
+        }
+    }
+
     let (addrspace_opt, mut close_files) = {
         let mut context = context_lock.write(token.token());
         let (context, token) = context.token_split();
