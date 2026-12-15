@@ -3273,23 +3273,3 @@ mod page_flags_width_tests {
             .can_be_merged_if_adjacent(&allocated_grant_info(different_flags)));
     }
 }
- 
-
-#[cfg(test)]
-mod page_flags_width_tests {
-    use super::{page_flags_equal, PageFlags, RmmA};
-
-    #[test]
-    fn page_flag_comparison_preserves_bits_above_aarch32_pointer_width() {
-        // ARMv7 LPAE uses UXN/PXN at bits 53 and 54. Construct those
-        // architectural bits even when this unit test itself runs on x86_64.
-        let user_nx = PageFlags::<RmmA>::new()
-            .custom_flag_u64(1u64 << 53, true)
-            .custom_flag_u64(1u64 << 54, true);
-        let user_x = user_nx.custom_flag_u64(1u64 << 54, false);
-
-        assert!(user_nx.data_u64() > u64::from(u32::MAX));
-        assert!(page_flags_equal(user_nx, user_nx));
-        assert!(!page_flags_equal(user_nx, user_x));
-    }
-}
