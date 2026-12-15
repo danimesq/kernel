@@ -328,3 +328,14 @@ Do not add an H3 `KMAIN ENTERED` marker requirement to the existing
 SD-transport workflow until the H3 loader is genuinely entering the kernel.
 Keep QEMU `virt` as the passing control case. Do not use the Orange Pi One
 physical board to debug this software handoff.
+
+
+## AArch32 ForceKill lifecycle proof
+
+The paired QEMU userspace smoke now validates self-termination at two independent kernel boundaries:
+
+1. `exit_context()` changes the userspace context status to `Status::Dead` and emits `ARMV7: USERSPACE CONTEXT STATUS DEAD`.
+2. The context is removed from the global scheduler registry, with `ARMV7: USERSPACE CONTEXT REMOVED FROM SCHEDULER REGISTRY` emitted only when removal succeeds.
+3. `switch_to()` observes the dead userspace context as the previous context, marks it `running = false`, verifies that the next context is distinct, and emits `ARMV7: SCHEDULER SWITCHED AWAY FROM DEAD USER CONTEXT`.
+
+The bootloader QEMU acceptance script requires all three markers and rejects the userspace `PROC EXIT RETURNED` marker. This proves the test context entered the kernel's dead state, was removed from the scheduler's context registry, and was switched off the CPU. It is a single-core QEMU lifecycle test, not an SMP-wide reclamation or physical-board proof.

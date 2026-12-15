@@ -1229,6 +1229,19 @@ unsafe fn switch_to(
     // Set the previous context as "not running"
     prev_context.running = false;
 
+    // This is the independent scheduler-side observation for the ARMv7
+    // ForceKill smoke: the dead userspace context has lost its CPU execution
+    // slot and a distinct next context has been selected.
+    #[cfg(target_arch = "arm")]
+    if prev_context.userspace && prev_context.status.is_dead() {
+        assert!(!prev_context.running);
+        assert!(!core::ptr::eq(prev_context, next_context));
+        println!(
+            "ARMV7: SCHEDULER SWITCHED AWAY FROM DEAD USER CONTEXT id={}",
+            prev_context.debug_id
+        );
+    }
+
     // Set the next context as "running"
     next_context.running = true;
     // Set the CPU ID for the next context
