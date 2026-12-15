@@ -216,6 +216,21 @@ pub struct SignalState {
     pub procctl_off: u16,
 }
 
+// The destructor runs only after the final strong Arc to this context is released.
+// Keep this probe feature-gated: it is serial evidence for the single-core QEMU lifecycle test.
+#[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+impl Drop for Context {
+    fn drop(&mut self) {
+        if self.userspace {
+            println!(
+                "ARMV7: CONTEXT FINAL ARC RELEASE BEGIN id={} addr_space_present={}",
+                self.debug_id,
+                self.addr_space.is_some()
+            );
+        }
+    }
+}
+
 impl Context {
     pub fn new(owner_proc_id: Option<NonZeroUsize>, kstack: Kstack) -> Result<Context> {
         static DEBUG_ID: AtomicU32 = AtomicU32::new(1);
