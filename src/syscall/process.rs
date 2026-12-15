@@ -68,7 +68,7 @@ pub fn exit_context(
         let mut guard = context_lock.write(token.token());
         guard.status = context::Status::Dead { excp };
 
-        #[cfg(target_arch = "arm")]
+        #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
         if guard.userspace {
             println!("ARMV7: USERSPACE CONTEXT STATUS DEAD id={}", guard.debug_id);
         }
@@ -93,7 +93,7 @@ pub fn exit_context(
                 panic!("This context is not in the cpu")
             }
         }
-        #[cfg(target_arch = "arm")]
+        #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
         if was_userspace && removed_from_scheduler_registry {
             println!(
                 "ARMV7: USERSPACE CONTEXT REMOVED FROM SCHEDULER REGISTRY id={}",

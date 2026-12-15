@@ -114,6 +114,9 @@ syscall_debug = []
 
 sys_fdstat = []
 
+# Emits lifecycle markers for the single-core AArch32 ForceKill QEMU acceptance test.
+armv7-forcekill-probe = []
+
 [profile.dev]
 # Avoids having to define the eh_personality lang item and reduces kernel size
 panic = "abort"

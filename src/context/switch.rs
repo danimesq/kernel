@@ -1232,7 +1232,7 @@ unsafe fn switch_to(
     // This is the independent scheduler-side observation for the ARMv7
     // ForceKill smoke: the dead userspace context has lost its CPU execution
     // slot and a distinct next context has been selected.
-    #[cfg(target_arch = "arm")]
+    #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
     if prev_context.userspace && prev_context.status.is_dead() {
         assert!(!prev_context.running);
         assert!(!core::ptr::eq(prev_context, next_context));
