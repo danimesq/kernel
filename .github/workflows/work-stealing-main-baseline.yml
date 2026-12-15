@@ -32,16 +32,10 @@ jobs:
         continue-on-error: true
         run: |
           set -o pipefail
-          test_binary="$(find target/debug/deps -maxdepth 1 -type f -name 'kernel-*' -perm -111 -printf '%T@ %p\\n' | sort -nr | head -n1 | cut -d' ' -f2-)"
+          test_binary="$(find target/debug/deps -maxdepth 1 -type f -name 'kernel-*' -perm -111 | head -n1)"
           test -n "$test_binary"
           echo "Running $test_binary under GDB"
-          gdb --batch --quiet \\
-            -ex "set pagination off" \\
-            -ex "handle SIGSEGV stop print nopass" \\
-            -ex run \\
-            -ex "echo \\n--- SIGSEGV BACKTRACE ---\\n" \\
-            -ex "thread apply all bt full" \\
-            --args "$test_binary" context::switch::tests::test_work_stealing --exact --test-threads=1 2>&1 | tee work-stealing-gdb.log
+          gdb --batch --quiet -ex "set pagination off" -ex "handle SIGSEGV stop print nopass" -ex run -ex "echo \\n--- SIGSEGV BACKTRACE ---\\n" -ex "thread apply all bt full" --args "$test_binary" context::switch::tests::test_work_stealing --exact --test-threads=1 2>&1 | tee work-stealing-gdb.log
 
       - name: Upload baseline test log
         if: always()
