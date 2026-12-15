@@ -3248,7 +3248,9 @@ mod page_flags_width_tests {
         GrantInfo {
             page_count: 1,
             flags,
-            mapped: true,
+            // The fixture is allocated but not installed in an address space.
+            // GrantInfo's Drop invariant requires every test fixture to be unmapped.
+            mapped: false,
             provider: Provider::Allocated {
                 cow_file_ref: None,
                 phys_contiguous: false,
