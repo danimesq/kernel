@@ -42,6 +42,8 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: work-stealing-main-baseline
-          path: |\n            work-stealing-main-baseline.log\n            work-stealing-gdb.log
+          path: |
+            work-stealing-main-baseline.log
+            work-stealing-gdb.log
           if-no-files-found: warn
           retention-days: 14
