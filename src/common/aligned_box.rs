@@ -76,9 +76,22 @@ impl<T, const ALIGN: usize> AlignedBox<[T], ALIGN> {
     where
         T: ValidForZero,
     {
-        let boxed: &mut [T] = Box::leak(Vec::with_capacity(len).into_boxed_slice());
+        // Host tests need actual backing storage for every requested element.
+        // Vec::with_capacity(len) still has length zero, so converting it directly
+        // into a boxed slice only creates a dangling empty-slice pointer.
+        // Preserve the production alignment contract with the host allocator.
+        let layout = layout_upgrade_align(Layout::array::<T>(len).unwrap(), ALIGN);
+        let ptr = if layout.size() == 0 {
+            layout.align() as *mut u8
+        } else {
+            unsafe { std::alloc::alloc_zeroed(layout) }
+        };
+        if ptr.is_null() {
+            return Err(Enomem);
+        }
+
         Ok(Self {
-            inner: core::ptr::slice_from_raw_parts_mut(core::ptr::from_mut(boxed).cast(), len),
+            inner: core::ptr::slice_from_raw_parts_mut(ptr.cast(), len),
         })
     }
 }
