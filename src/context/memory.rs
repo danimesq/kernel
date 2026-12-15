@@ -2429,6 +2429,10 @@ impl Drop for AddrSpace {
     fn drop(&mut self) {
         let mut token = unsafe { CleanLockToken::new() };
         self.inner_drop(&mut token);
+        // AddrSpace is owned by AddrSpaceWrapper's inner lock. Reaching this
+        // destructor proves the wrapper's final Arc owner has gone away.
+        #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+        println!("ARMV7: ADDRESS SPACE FINAL OWNER RELEASED; GRANTS CLEANED");
         #[cfg(feature = "drop_panic")]
         {
             panic!("AddrSpace dropped");
@@ -2450,6 +2454,10 @@ impl Drop for Table {
         unsafe {
             deallocate_frame(Frame::containing(self.utable.table().phys()));
         }
+        // This marker is emitted only after the page-table frame was returned
+        // to the physical-frame allocator.
+        #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+        println!("ARMV7: ADDRESS SPACE PAGE TABLE RETURNED TO ALLOCATOR");
     }
 }
 
