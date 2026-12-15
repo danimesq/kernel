@@ -1,0 +1,48 @@
+name: Work-stealing test on exact PR base
+
+on:
+  push:
+    branches:
+      - "diag/work-stealing-pr-base-4bb737-20261214"
+
+permissions:
+  contents: read
+
+jobs:
+  work-stealing-pr-base:
+    name: Isolated work-stealing test on PR base commit
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Check out exact PR base
+        uses: actions/checkout@v4
+
+      - name: Install NASM and GDB
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y nasm gdb
+
+      - name: Run the scheduler test in isolation
+        run: |
+          set -o pipefail
+          cargo test --bin kernel --no-default-features context::switch::tests::test_work_stealing -- --exact --test-threads=1 2>&1 | tee work-stealing-pr-base.log
+
+      - name: Capture scheduler SIGSEGV backtrace
+        if: always()
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          test_binary="$(find target/debug/deps -maxdepth 1 -type f -name 'kernel-*' -perm -111 | head -n1)"
+          test -n "$test_binary"
+          gdb --batch --quiet -ex "set pagination off" -ex "handle SIGSEGV stop print nopass" -ex run -ex "bt full" --args "$test_binary" context::switch::tests::test_work_stealing --exact --test-threads=1 2>&1 | tee work-stealing-gdb.log
+
+      - name: Upload exact-base diagnostic logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: work-stealing-exact-pr-base
+          path: |
+            work-stealing-pr-base.log
+            work-stealing-gdb.log
+          if-no-files-found: warn
+          retention-days: 14
