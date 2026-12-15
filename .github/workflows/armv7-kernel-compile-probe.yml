@@ -58,6 +58,13 @@ jobs:
           set -o pipefail
           cargo test --manifest-path rmm/Cargo.toml --lib 2>&1 | tee rmm-tests.log
 
+      - name: Run kernel host tests for page-flag invariants
+        if: always()
+        id: kernel_host_tests
+        run: |
+          set -o pipefail
+          cargo test --bin kernel --no-default-features 2>&1 | tee kernel-host-tests.log
+
       - name: Check the complete AArch32 kernel
         if: always()
         id: kernel_check
@@ -152,6 +159,7 @@ jobs:
           RMM_TARGET_OUTCOME: ${{ steps.rmm_target_check.outcome }}
           RMM_BUILD_OUTCOME: ${{ steps.rmm_target_build.outcome }}
           RMM_TEST_OUTCOME: ${{ steps.rmm_tests.outcome }}
+          KERNEL_HOST_TEST_OUTCOME: ${{ steps.kernel_host_tests.outcome }}
           QEMU_INSTALL_OUTCOME: ${{ steps.qemu_install.outcome }}
           QEMU_BOOT_OUTCOME: ${{ steps.qemu_boot.outcome }}
         run: |
@@ -164,6 +172,9 @@ jobs:
             echo
             echo "## RMM host unit tests"
             echo "RMM test result: $RMM_TEST_OUTCOME"
+            echo
+            echo "## Kernel host unit tests"
+            echo "Kernel host test result: $KERNEL_HOST_TEST_OUTCOME"
             echo
             echo "## ARMv7 syscall ABI compile"
             echo "Syscall crate result: $SYSCALL_OUTCOME"
@@ -202,6 +213,7 @@ jobs:
             armv7-kernel-elf.txt
             armv7-syscall-check.log
             rmm-tests.log
+            kernel-host-tests.log
             rmm-armv7-check.log
             rmm-armv7-build.log
           if-no-files-found: warn
@@ -214,6 +226,7 @@ jobs:
           RMM_TARGET_OUTCOME: ${{ steps.rmm_target_check.outcome }}
           RMM_BUILD_OUTCOME: ${{ steps.rmm_target_build.outcome }}
           RMM_TEST_OUTCOME: ${{ steps.rmm_tests.outcome }}
+          KERNEL_HOST_TEST_OUTCOME: ${{ steps.kernel_host_tests.outcome }}
           KERNEL_CHECK_OUTCOME: ${{ steps.kernel_check.outcome }}
           KERNEL_BUILD_OUTCOME: ${{ steps.kernel_build.outcome }}
           ELF_OUTCOME: ${{ steps.elf_inspect.outcome }}
@@ -226,6 +239,7 @@ jobs:
             "$RMM_TARGET_OUTCOME" \
             "$RMM_BUILD_OUTCOME" \
             "$RMM_TEST_OUTCOME" \
+            "$KERNEL_HOST_TEST_OUTCOME" \
             "$KERNEL_CHECK_OUTCOME" \
             "$KERNEL_BUILD_OUTCOME" \
             "$ELF_OUTCOME" \
