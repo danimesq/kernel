@@ -69,7 +69,7 @@ jobs:
         id: kernel_host_tests
         run: |
           set -o pipefail
-          cargo test --bin kernel --no-default-features 2>&1 | tee kernel-host-tests.log
+          cargo test --bin kernel --no-default-features -- --test-threads=1 2>&1 | tee kernel-host-tests.log
 
       - name: Check the complete AArch32 kernel
         if: always()
