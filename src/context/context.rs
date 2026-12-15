@@ -1,4 +1,4 @@
-use alloc::{collections::BTreeSet, sync::{Arc, Weak}, vec::Vec};
+use alloc::{collections::BTreeSet, sync::Arc, vec::Vec};
 use arrayvec::ArrayString;
 use core::{
     mem::{self, size_of, ManuallyDrop},
@@ -225,7 +225,7 @@ pub struct SignalState {
 #[derive(Debug)]
 struct ContextDropObserver {
     debug_id: u32,
-    addr_space: Option<Weak<AddrSpaceWrapper>>,
+    addr_space: Option<alloc::sync::Weak<AddrSpaceWrapper>>,
 }
 
 #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
