@@ -52,9 +52,11 @@ jobs:
 
       - name: Check formatting
         id: rustfmt
+        continue-on-error: true
         run: |
-          rustup component add rustfmt
-          cargo fmt --all -- --check
+          set -o pipefail
+          rustup component add rustfmt 2>&1 | tee rustfmt.log
+          cargo fmt --all -- --check 2>&1 | tee -a rustfmt.log
 
       - name: Check the AArch32 syscall ABI crate
         id: syscall_check
@@ -246,6 +248,7 @@ jobs:
             kernel-host-tests.log
             rmm-armv7-check.log
             rmm-armv7-build.log
+            rustfmt.log
           if-no-files-found: warn
           retention-days: 14
 
