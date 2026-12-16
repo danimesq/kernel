@@ -96,11 +96,16 @@ jobs:
         continue-on-error: true
         run: |
           set -euo pipefail
-          cargo test --bin kernel --no-default-features shared_descriptor_close_detaches_without_closing_until_last_arc -- --nocapture 2>&1 | tee fd-close-observer.log
-          cargo test --bin kernel --no-default-features munmap_preflight -- --nocapture 2>&1 | tee -a fd-close-observer.log
-          cargo test --bin kernel --no-default-features fd_metadata_tests -- --nocapture 2>&1 | tee -a fd-close-observer.log
-          cargo test --bin kernel --no-default-features fd_ownership_tests -- --nocapture 2>&1 | tee -a fd-close-observer.log
-          cargo test --bin kernel --no-default-features pipe::tests -- --nocapture 2>&1 | tee -a fd-close-observer.log
+          echo "=== shared descriptor close observer ===" | tee fd-close-observer.log
+          timeout 60s cargo test --bin kernel --no-default-features shared_descriptor_close_detaches_without_closing_until_last_arc -- --nocapture 2>&1 | tee -a fd-close-observer.log
+          echo "=== munmap transactional preflight ===" | tee -a fd-close-observer.log
+          timeout 60s cargo test --bin kernel --no-default-features munmap_preflight -- --nocapture 2>&1 | tee -a fd-close-observer.log
+          echo "=== UserScheme response and handler teardown ===" | tee -a fd-close-observer.log
+          timeout 60s cargo test --bin kernel --no-default-features fd_metadata_tests -- --nocapture 2>&1 | tee -a fd-close-observer.log
+          echo "=== FD_EXCLUSIVE and CONSUME ===" | tee -a fd-close-observer.log
+          timeout 60s cargo test --bin kernel --no-default-features fd_ownership_tests -- --nocapture 2>&1 | tee -a fd-close-observer.log
+          echo "=== PipeScheme queue, capacity and interruption ===" | tee -a fd-close-observer.log
+          timeout 60s cargo test --bin kernel --no-default-features pipe::tests -- --nocapture 2>&1 | tee -a fd-close-observer.log
 
       - name: Run kernel host tests for page-flag invariants
         if: always()
