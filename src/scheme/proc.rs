@@ -1951,28 +1951,31 @@ impl ContextHandle {
                         if fd1 == fd2 {
                             return Ok(0);
                         }
-                        let leftover = {
+                        let (leftover, old1, old2) = {
                             let mut context_guard = context.read(token.token());
                             let (context, mut lock_token) = context_guard.token_split();
                             let file1_opt = context.remove_file(fd1, &mut lock_token);
                             let file2_opt = context.remove_file(fd2, &mut lock_token);
                             match (file1_opt, file2_opt) {
                                 (Some(file1), Some(file2)) => {
-                                    context
-                                        .insert_file(fd1, file2, &mut lock_token)
+                                    let (_, old1) = context
+                                        .insert_file_checked(fd1, file2, &mut lock_token)
                                         .expect("removed fd slot must remain allocated");
-                                    context
-                                        .insert_file(fd2, file1, &mut lock_token)
+                                    let (_, old2) = context
+                                        .insert_file_checked(fd2, file1, &mut lock_token)
                                         .expect("removed fd slot must remain allocated");
-                                    None
+                                    (None, old1, old2)
                                 }
-                                (Some(file), None) | (None, Some(file)) => Some(file),
+                                (Some(file), None) | (None, Some(file)) => (Some(file), None, None),
                                 (None, None) => return Err(Error::new(EBADF)),
                             }
                         };
                         if let Some(file) = leftover {
                             let _ = file.close(token);
                             return Err(Error::new(EBADF));
+                        }
+                        for file in [old1, old2].into_iter().flatten() {
+                            let _ = file.close(token);
                         }
                         Ok(0)
                     }
