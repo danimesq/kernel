@@ -174,8 +174,10 @@ impl FileDescriptor {
 #[cfg(test)]
 pub(crate) mod close_observer {
     use super::LockedFileDescription;
-    use alloc::sync::Arc;
+    use alloc::{boxed::Box, sync::Arc};
     use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    use crate::{cpu_set::LogicalCpuId, percpu::PercpuBlock};
 
     // Test-only, pointer-scoped counters. Unrelated kernel tests and descriptor
     // closes cannot affect the observations for the descriptor under test.
@@ -188,7 +190,9 @@ pub(crate) mod close_observer {
     static SCHEME_CLOSE_COMPLETIONS: AtomicUsize = AtomicUsize::new(0);
     static LAST_ARC_STRONG_COUNT: AtomicUsize = AtomicUsize::new(0);
 
-    pub(crate) struct ObserverGuard;
+    pub(crate) struct ObserverGuard {
+        _percpu: Box<PercpuBlock>,
+    }
 
     pub(crate) fn watch(description: &Arc<LockedFileDescription>) -> ObserverGuard {
         while OBSERVER_LOCKED
@@ -198,6 +202,11 @@ pub(crate) mod close_observer {
             core::hint::spin_loop();
         }
 
+        // Descriptor close reaches event::unregister_file, which consults
+        // PercpuBlock::current(). Give the host test thread a stable mock CPU.
+        let percpu = Box::new(PercpuBlock::init(LogicalCpuId::new(0)));
+        PercpuBlock::set_mock_current(&*percpu);
+
         DESCRIPTOR_CLOSES.store(0, Ordering::Relaxed);
         DETACHES.store(0, Ordering::Relaxed);
         FINAL_CLOSE_ATTEMPTS.store(0, Ordering::Relaxed);
@@ -206,7 +215,7 @@ pub(crate) mod close_observer {
         LAST_ARC_STRONG_COUNT.store(0, Ordering::Relaxed);
         OBSERVED_DESCRIPTION.store(Arc::as_ptr(description) as usize, Ordering::Release);
 
-        ObserverGuard
+        ObserverGuard { _percpu: percpu }
     }
 
     fn is_observed(description_ptr: usize) -> bool {
@@ -257,6 +266,7 @@ pub(crate) mod close_observer {
 
     impl Drop for ObserverGuard {
         fn drop(&mut self) {
+            PercpuBlock::set_mock_current(core::ptr::null());
             OBSERVED_DESCRIPTION.store(0, Ordering::Release);
             OBSERVER_LOCKED.store(false, Ordering::Release);
         }
