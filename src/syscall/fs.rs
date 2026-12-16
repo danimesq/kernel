@@ -382,10 +382,15 @@ fn call_fdwrite(
     //  either in the current file table or in other file tables, regardless of whether EXCLUSIVE is
     //  requested.
     let flags_to_scheme = if flags.contains(CallFlags::FD_EXCLUSIVE) {
-        for desc in &descs_to_send {
-            if Arc::strong_count(desc) > 1 {
-                return Err(Error::new(EBUSY));
-            }
+        if descs_to_send
+            .iter()
+            .any(|desc| Arc::strong_count(desc) > 1)
+        {
+            // The batch has already been moved or cloned into this call. An
+            // exclusive-send rejection must dispose of these new references;
+            // silently dropping Arc would skip the scheme's close/detach path.
+            context::context::close_descriptions(descs_to_send, token);
+            return Err(Error::new(EBUSY));
         }
 
         CallFlags::FD_EXCLUSIVE
