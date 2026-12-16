@@ -285,3 +285,58 @@ Continue on danimesq/kernel branch audit/fd-transfer-error-cleanup-20261216. Rea
 5. Repeat the existing Proc creation/configuration failpoint campaign, followed by ARMv7 checks, ELF validation, and the separately classified QEMU acceptance path.
 
 No source code was changed during this continuation. This section records repository inspection and the local validation blocker only.
+
+
+## Implementation update after 2026-12-16 11:42 BRT
+
+### Implemented: checked metadata narrowing for 32-bit targets
+
+Changed `src/scheme/user.rs`:
+
+- Added `metadata_to_usize`, which rejects values above the target word maximum before conversion.
+- Added `parse_scheme_socket_call` and replaced the direct `metadata[0] as usize` conversions in both `UserInner::call_fdwrite` and `UserInner::call_fdread`.
+- Replaced the request-ID narrowing in both FD-transfer directions with the checked helper. The FDWRITE rejection path explicitly closes the incoming batch if conversion fails.
+- Checked metadata narrowing when `UserScheme::kfdwrite` and `UserScheme::kfdread` forward FD operations to the userspace handler. The write path closes the owned incoming descriptor batch if forwarding metadata is not representable.
+- Replaced the `u64 as u8` narrowing for `StdFsCallKind` with `u8::try_from`, preventing high bits from aliasing a valid kind on 32-bit systems.
+
+Added three unit tests in `src/scheme/user.rs`:
+
+- `armv7_metadata_values_do_not_truncate_into_valid_fd_verbs`
+- `armv7_metadata_request_ids_are_range_checked`
+- `native_metadata_conversion_accepts_the_native_word_maximum`
+
+The ARMv7 boundary is simulated explicitly in the first two tests, so their assertions do not depend on the test host being 32-bit.
+
+### Implemented: explicit handler address-space selection
+
+- Added `UserInner::handler_addr_space` to resolve the address space from the scheme's registered handler context.
+- `respond` now uses that address space for releasing `callee_responsible` spans instead of assuming that `AddrSpace::current()` always identifies the correct handler address space.
+- `into_drop` now uses the same helper, keeping response cleanup and teardown aligned.
+- If the registered handler context/address space is unavailable, the response cleanup reports `ESRCH`; the pending-response descriptor cleanup remains explicit.
+
+### Commits created after the 11:32 BRT checkpoint
+
+| Change | Commit |
+| --- | --- |
+| Checked FD metadata and request-ID narrowing; regression tests | `efa3ac6bc7a50d6f05751d8c87ae42c0423163ee` |
+| Tighten metadata width assertions | `c41deb0c18a6f3a1209f2e82253a78c09e75be8c` |
+| Correct test import path | `339683a2962d8acf03dff16c6df06d8a3ac06d4f` |
+| Resolve response and teardown unmaps through registered handler address space | `ca8f765ab8fe14bc4cc2d5141d9e69c32dc261ba` |
+
+### Validation status
+
+- The updated `src/scheme/user.rs` was fetched again from the live branch after the commits.
+- A source scan found no remaining direct `metadata as usize` / `metadata as u8` narrowing in this file; the only remaining `SchemeSocketCall::try_from_raw` is behind the checked conversion helper.
+- The three new tests are **written but not executed**.
+- `cargo`, `rustc`, `rustfmt`, and `rustup` remain unavailable in the execution environment. No formatting, compilation, host test, ARMv7 test, ELF validation, or QEMU result is claimed.
+- GitHub Actions queries for the implementation HEAD returned no workflow runs or status checks. No PR was created.
+
+### Remaining implementation and validation work
+
+1. Obtain a Rust-enabled checkout and run formatting, host compilation, and host tests first. Fix actual compiler findings before broadening the patch set.
+2. Add observable close/detach counters and regression cases for all rejection paths. The current tests cover metadata-width conversion only; they do not yet prove scheme close/detach behavior.
+3. Add UserInner tests for caller death, teardown with a missing handler context/address space, and `munmap` error behavior. Verify descriptor closure, span ownership, address-space weak-reference expiry, and frame reclamation.
+4. Continue reviewing whether any failed `munmap` can leave a live handler address space retaining grants. Do not equate a logged error with successful reclamation.
+5. Resume repeated Proc creation/configuration failpoint runs and then the ARMv7/QEMU validation campaign.
+
+The source changes above are implemented and committed. Their compile and runtime status remains unverified.
