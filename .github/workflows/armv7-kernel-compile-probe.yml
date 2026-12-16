@@ -90,12 +90,24 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y nasm
 
+      - name: Run focused FD ownership regressions
+        if: always()
+        id: fd_ownership_tests
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          cargo test --bin kernel --no-default-features shared_descriptor_close_detaches_without_closing_until_last_arc -- --nocapture 2>&1 | tee fd-close-observer.log
+          cargo test --bin kernel --no-default-features munmap_preflight -- --nocapture 2>&1 | tee -a fd-close-observer.log
+          cargo test --bin kernel --no-default-features fd_metadata_tests -- --nocapture 2>&1 | tee -a fd-close-observer.log
+          cargo test --bin kernel --no-default-features fd_ownership_tests -- --nocapture 2>&1 | tee -a fd-close-observer.log
+          cargo test --bin kernel --no-default-features pipe::tests -- --nocapture 2>&1 | tee -a fd-close-observer.log
+
       - name: Run kernel host tests for page-flag invariants
         if: always()
         id: kernel_host_tests
         run: |
           set -o pipefail
-          cargo test --bin kernel --no-default-features -- --test-threads=1 2>&1 | tee kernel-host-tests.log
+          cargo test --bin kernel --no-default-features -- --test-threads=1 --nocapture 2>&1 | tee kernel-host-tests.log
 
       - name: Check the complete AArch32 kernel
         if: always()
@@ -192,6 +204,7 @@ jobs:
           RMM_BUILD_OUTCOME: ${{ steps.rmm_target_build.outcome }}
           RMM_TEST_OUTCOME: ${{ steps.rmm_tests.outcome }}
           KERNEL_HOST_TEST_OUTCOME: ${{ steps.kernel_host_tests.outcome }}
+          FD_OWNERSHIP_TEST_OUTCOME: ${{ steps.fd_ownership_tests.outcome }}
           QEMU_INSTALL_OUTCOME: ${{ steps.qemu_install.outcome }}
           QEMU_BOOT_OUTCOME: ${{ steps.qemu_boot.outcome }}
         run: |
@@ -204,6 +217,9 @@ jobs:
             echo
             echo "## RMM host unit tests"
             echo "RMM test result: $RMM_TEST_OUTCOME"
+            echo
+            echo "## Focused FD ownership regressions"
+            echo "FD ownership regression result: $FD_OWNERSHIP_TEST_OUTCOME"
             echo
             echo "## Kernel host unit tests"
             echo "Kernel host test result: $KERNEL_HOST_TEST_OUTCOME"
@@ -246,6 +262,7 @@ jobs:
             armv7-syscall-check.log
             rmm-tests.log
             kernel-host-tests.log
+            fd-close-observer.log
             rmm-armv7-check.log
             rmm-armv7-build.log
             rustfmt.log
@@ -260,6 +277,7 @@ jobs:
           RMM_BUILD_OUTCOME: ${{ steps.rmm_target_build.outcome }}
           RMM_TEST_OUTCOME: ${{ steps.rmm_tests.outcome }}
           KERNEL_HOST_TEST_OUTCOME: ${{ steps.kernel_host_tests.outcome }}
+          FD_OWNERSHIP_TEST_OUTCOME: ${{ steps.fd_ownership_tests.outcome }}
           KERNEL_CHECK_OUTCOME: ${{ steps.kernel_check.outcome }}
           KERNEL_BUILD_OUTCOME: ${{ steps.kernel_build.outcome }}
           ELF_OUTCOME: ${{ steps.elf_inspect.outcome }}
@@ -272,6 +290,7 @@ jobs:
             "$RMM_TARGET_OUTCOME" \
             "$RMM_BUILD_OUTCOME" \
             "$RMM_TEST_OUTCOME" \
+            "$FD_OWNERSHIP_TEST_OUTCOME" \
             "$KERNEL_HOST_TEST_OUTCOME" \
             "$KERNEL_CHECK_OUTCOME" \
             "$KERNEL_BUILD_OUTCOME" \
