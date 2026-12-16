@@ -1047,7 +1047,7 @@ impl KernelScheme for ProcScheme {
         // Resolve the handle while holding HANDLES, but close rejected descriptors
         // only after the read guard is gone: close() may re-enter ProcScheme.
         let context = {
-            let handles = HANDLES.read(token.token());
+            let mut handles = HANDLES.read(token.token());
             let (handles, _token) = handles.token_split();
 
             handles.get(&id).and_then(|handle| {
