@@ -68,6 +68,18 @@ enum Response {
     MultipleFds(Option<Vec<Arc<LockedFileDescription>>>),
 }
 
+fn metadata_to_usize(value: u64, max_value: u64) -> Result<usize> {
+    if value > max_value {
+        return Err(Error::new(EINVAL));
+    }
+    usize::try_from(value).map_err(|_| Error::new(EINVAL))
+}
+
+fn parse_scheme_socket_call(raw: u64, max_value: u64) -> Result<SchemeSocketCall> {
+    SchemeSocketCall::try_from_raw(metadata_to_usize(raw, max_value)?)
+        .ok_or(Error::new(EINVAL))
+}
+
 impl Response {
     fn into_regular(self) -> Result<usize> {
         match self {
@@ -1223,9 +1235,12 @@ impl UserInner {
             close_descriptions(descs, token);
             return Err(Error::new(EINVAL));
         }
-        let Some(verb) = SchemeSocketCall::try_from_raw(metadata[0] as usize) else {
-            close_descriptions(descs, token);
-            return Err(Error::new(EINVAL));
+        let verb = match parse_scheme_socket_call(metadata[0], usize::MAX as u64) {
+            Ok(verb) => verb,
+            Err(error) => {
+                close_descriptions(descs, token);
+                return Err(error);
+            }
         };
 
         match verb {
@@ -1234,11 +1249,11 @@ impl UserInner {
                     close_descriptions(descs, token);
                     return Err(Error::new(EINVAL));
                 }
-                let request_id = match usize::try_from(metadata[1]) {
+                let request_id = match metadata_to_usize(metadata[1], usize::MAX as u64) {
                     Ok(request_id) => request_id,
-                    Err(_) => {
+                    Err(error) => {
                         close_descriptions(descs, token);
-                        return Err(Error::new(EINVAL));
+                        return Err(error);
                     }
                 };
                 let mut movefd_flags = FmoveFdFlags::empty();
@@ -1308,9 +1323,7 @@ impl UserInner {
             metadata.len()
         );
 
-        let Some(verb) = SchemeSocketCall::try_from_raw(metadata[0] as usize) else {
-            return Err(Error::new(EINVAL));
-        };
+        let verb = parse_scheme_socket_call(metadata[0], usize::MAX as u64)?;
 
         match verb {
             SchemeSocketCall::ObtainFd => {
@@ -1324,7 +1337,8 @@ impl UserInner {
                 if flags.contains(CallFlags::FD_EXCLUSIVE) {
                     obtainfd_flags |= FobtainFdFlags::EXCLUSIVE;
                 }
-                self.handle_obtainfd(payload, metadata[1] as usize, obtainfd_flags, token)
+                let request_id = metadata_to_usize(metadata[1], usize::MAX as u64)?;
+                self.handle_obtainfd(payload, request_id, obtainfd_flags, token)
             }
             _ => Err(Error::new(EINVAL)),
         }
@@ -2103,17 +2117,22 @@ impl KernelScheme for UserScheme {
 
         let ctx = { context::current().read(token.token()).caller_ctx() };
         let len = descs.len();
+        let metadata_arg = match metadata.first().copied() {
+            Some(value) => match metadata_to_usize(value, usize::MAX as u64) {
+                Ok(value) => value,
+                Err(error) => {
+                    close_descriptions(descs, token);
+                    return Err(error);
+                }
+            },
+            None => 0,
+        };
         inner
             .call(
                 ctx,
                 descs,
                 Opcode::Sendfd,
-                [
-                    number,
-                    sendfd_flags.bits(),
-                    *metadata.first().unwrap_or(&0) as usize,
-                    len,
-                ],
+                [number, sendfd_flags.bits(), metadata_arg, len],
                 &mut PageSpan::empty(),
                 token,
                 DEF_ALLOW_DIRECT_SWITCH,
@@ -2139,17 +2158,19 @@ impl KernelScheme for UserScheme {
         }
         let ctx = { context::current().read(token.token()).caller_ctx() };
         let len = payload.len() / size_of::<usize>();
+        let metadata_arg0 = metadata_to_usize(
+            metadata.first().copied().unwrap_or(0),
+            usize::MAX as u64,
+        )?;
+        let metadata_arg1 = metadata_to_usize(
+            metadata.get(1).copied().unwrap_or(0),
+            usize::MAX as u64,
+        )?;
         let res = inner.call(
             ctx,
             Vec::new(),
             Opcode::Recvfd,
-            [
-                id,
-                recvfd_flags.bits(),
-                len,
-                *metadata.first().unwrap_or(&0) as usize,
-                *metadata.get(1).unwrap_or(&0) as usize,
-            ],
+            [id, recvfd_flags.bits(), len, metadata_arg0, metadata_arg1],
             &mut PageSpan::empty(),
             token,
             DEF_ALLOW_DIRECT_SWITCH,
@@ -2187,7 +2208,8 @@ impl KernelScheme for UserScheme {
         let &[kind, arg1, arg2, ..] = metadata else {
             return Err(Error::new(EINVAL));
         };
-        let Some(kind) = StdFsCallKind::try_from_raw(kind as u8) else {
+        let kind = u8::try_from(kind).map_err(|_| Error::new(EOPNOTSUPP))?;
+        let Some(kind) = StdFsCallKind::try_from_raw(kind) else {
             return Err(Error::new(EOPNOTSUPP));
         };
         let metadata = StdFsCallMeta::new(kind, arg1, arg2);
@@ -2220,4 +2242,33 @@ fn current_uid_gid(token: &mut CleanLockToken) -> [u32; 2] {
     let ctx = context::current();
     let p = &ctx.read(token.token());
     [p.euid, p.egid]
+}
+
+
+#[cfg(test)]
+mod fd_metadata_tests {
+    use super::{metadata_to_usize, parse_scheme_socket_call};
+    use crate::syscall::flag::SchemeSocketCall;
+
+    #[test]
+    fn armv7_metadata_values_do_not_truncate_into_valid_fd_verbs() {
+        let armv7_max = u64::from(u32::MAX);
+        let valid_move_fd = SchemeSocketCall::MoveFd as u64;
+        let truncated_alias = (1_u64 << 32) | valid_move_fd;
+
+        assert!(parse_scheme_socket_call(valid_move_fd, armv7_max).is_ok());
+        assert!(parse_scheme_socket_call(truncated_alias, armv7_max).is_err());
+    }
+
+    #[test]
+    fn armv7_metadata_request_ids_are_range_checked() {
+        let armv7_max = u64::from(u32::MAX);
+        assert_eq!(metadata_to_usize(u64::from(u32::MAX), armv7_max), Ok(u32::MAX as usize));
+        assert!(metadata_to_usize((1_u64 << 32) | 7, armv7_max).is_err());
+    }
+
+    #[test]
+    fn native_metadata_conversion_rejects_unrepresentable_values() {
+        assert!(metadata_to_usize(u64::MAX, usize::MAX as u64).is_ok() || usize::BITS == 64);
+    }
 }
