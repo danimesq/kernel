@@ -1377,12 +1377,19 @@ impl UserInner {
                     close_descriptions(fds, token);
 
                     if !callee_responsible.is_empty() {
-                        if let Some(addr_space) = handler_addr_space.as_ref() {
-                            if let Ok(unmapped) =
-                                addr_space.munmap(callee_responsible, true, token)
-                            {
-                                handle_notify_files(unmapped, token);
+                        match handler_addr_space.as_ref() {
+                            Some(addr_space) => {
+                                match addr_space.munmap(callee_responsible, true, token) {
+                                    Ok(unmapped) => handle_notify_files(unmapped, token),
+                                    Err(error) => debug!(
+                                        "UserScheme teardown could not unmap callee-owned memory: {:?}",
+                                        error
+                                    ),
+                                }
                             }
+                            None => debug!(
+                                "UserScheme teardown could not access the handler address space"
+                            ),
                         }
                     }
                 }
