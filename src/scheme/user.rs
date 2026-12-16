@@ -1376,13 +1376,12 @@ impl UserInner {
     }
 
     pub fn into_drop(self, token: &mut CleanLockToken) {
-        self.todo.condition.into_drop(token);
-
         // Any in-flight call holds an Arc<UserInner>, so reaching into_drop
         // means no caller can still own or complete one of these states.
-        // Recover the handler's address space explicitly: the last scheme
-        // handle may be closed by a process other than the handler itself.
+        // Recover the handler's address space before consuming the wait queue:
+        // the last scheme handle may be closed by another process.
         let handler_addr_space = self.handler_addr_space(token);
+        self.todo.condition.into_drop(token);
 
         let mut states = self.states.into_inner();
         while let Some(index) = states.iter().next().map(|(index, _)| index) {
