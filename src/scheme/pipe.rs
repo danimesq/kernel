@@ -7,7 +7,7 @@ use hashbrown::{hash_map::DefaultHashBuilder, HashMap};
 
 use crate::{
     context::{
-        context::bulk_insert_fds,
+        context::{bulk_insert_fds, close_descriptions},
         file::{InternalFlags, LockedFileDescription},
     },
     event,
@@ -487,7 +487,7 @@ impl KernelScheme for PipeScheme {
 
         loop {
             let vec = pipe.fd_queue.lock(token.token());
-            let (mut vec, mut token) = vec.into_split();
+            let (mut vec, mut lock_token) = vec.into_split();
 
             let fds_available = vec.len();
             let max_fds_read = payload.len() / size_of::<usize>();
@@ -500,12 +500,21 @@ impl KernelScheme for PipeScheme {
                     GlobalSchemes::Pipe.scheme_id(),
                     key | WRITE_NOT_READ_BIT,
                     EVENT_WRITE,
-                    token.token(),
+                    lock_token.token(),
                 );
-                pipe.write_condition.notify_locked(token.token());
+                pipe.write_condition.notify_locked(lock_token.token());
+                drop(lock_token);
 
                 if flags.contains(CallFlags::FD_UPPER) {
-                    bulk_insert_fds(fds_to_transfer, payload, &mut token)?;
+                    let mut clean_downgrade = token.downgrade();
+                    bulk_insert_fds(
+                        fds_to_transfer,
+                        payload,
+                        &mut clean_downgrade.token(),
+                        token,
+                    )?;
+                } else {
+                    close_descriptions(fds_to_transfer, token);
                 }
 
                 return Ok(fds_to_read);
@@ -513,7 +522,7 @@ impl KernelScheme for PipeScheme {
 
             if !pipe.writer_is_alive.load(Ordering::SeqCst) {
                 return Ok(0);
-            } else if !pipe.read_condition.wait(vec, "PipeRead::read", &mut token) {
+            } else if !pipe.read_condition.wait(vec, "PipeRead::read", &mut lock_token) {
                 return Err(Error::new(EINTR));
             }
         }
