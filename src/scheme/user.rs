@@ -2312,7 +2312,7 @@ mod fd_metadata_tests {
     }
 
     #[test]
-    fn dead_handler_teardown_closes_waiting_descriptors_without_handler_addrspace() {
+    fn dead_handler_teardown_closes_waiting_and_responded_descriptors_without_handler_addrspace() {
         let mut token = unsafe { CleanLockToken::new() };
         let description = time_description(&mut token);
         let _observer = close_observer::watch(&description);
@@ -2332,18 +2332,23 @@ mod fd_metadata_tests {
                 ),
                 canceling: false,
             });
+            states.insert(State::Responded(Response::Fd(Arc::clone(&description))));
+            states.insert(State::Responded(Response::MultipleFds(Some(alloc::vec![
+                Arc::clone(&description),
+                Arc::clone(&description),
+            ]))));
         }
 
         // The handler context is already unavailable. PageSpan is only a
         // virtual range descriptor, not the owner of its grants; teardown must
         // still close transferred descriptors without inventing an unmap.
         inner.into_drop(&mut token);
-        assert_eq!(close_observer::snapshot(), (1, 1, 1, 2, 0, 0));
+        assert_eq!(close_observer::snapshot(), (4, 4, 4, 2, 0, 0));
 
         FileDescriptor { description }
             .close(&mut token)
             .expect("close final descriptor owner");
-        assert_eq!(close_observer::snapshot(), (2, 2, 2, 1, 1, 1));
+        assert_eq!(close_observer::snapshot(), (5, 5, 5, 1, 1, 1));
     }
 
     #[test]
