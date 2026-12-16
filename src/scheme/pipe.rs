@@ -559,7 +559,6 @@ pub struct Pipe {
     fd_queue: Mutex<L1, VecDeque<Arc<LockedFileDescription>>>,
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::{fd_batch_fits, pipe, PipeScheme};
@@ -643,7 +642,9 @@ mod tests {
             .is_err());
         assert_eq!(close_observer::snapshot(), (1, 1, 1, 1, 1, 1));
 
-        PipeScheme.close(writer, &mut token).expect("close final writer");
+        PipeScheme
+            .close(writer, &mut token)
+            .expect("close final writer");
     }
 
     #[test]
