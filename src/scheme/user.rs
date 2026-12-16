@@ -1271,9 +1271,7 @@ impl UserInner {
             _ => return Err(Error::new(ENOENT)),
         };
 
-        let mut token = token.downgrade();
-        let num_fds = bulk_insert_fds(descriptions, payload, &mut token.token())?;
-
+        let num_fds = bulk_insert_fds(descriptions, payload, token)?;
         Ok(num_fds)
     }
 
@@ -2048,9 +2046,8 @@ impl KernelScheme for UserScheme {
             Response::MultipleFds(fds) => fds,
         };
 
-        let mut token = token.downgrade();
         let num_fds = if let Some(descriptions) = descriptions_opt {
-            bulk_insert_fds(descriptions, payload, &mut token)?
+            bulk_insert_fds(descriptions, payload, token)?
         } else {
             0
         };

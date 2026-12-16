@@ -357,7 +357,7 @@ impl Context {
         files_to_insert: Vec<FileDescriptor>,
         handles: &[FileHandle],
         lock_token: &mut LockToken<L4>,
-    ) -> Result<()> {
+    ) -> core::result::Result<(), (Error, Vec<FileDescriptor>)> {
         self.files
             .write(lock_token.token())
             .bulk_insert_files(files_to_insert, handles)
@@ -871,21 +871,36 @@ impl FdTbl {
         &mut self,
         files_to_insert: Vec<FileDescriptor>,
         handles: &[FileHandle],
-    ) -> Result<()> {
+    ) -> core::result::Result<(), (Error, Vec<FileDescriptor>)> {
         if handles.len() != files_to_insert.len() {
-            return Err(Error::new(EINVAL));
+            return Err((Error::new(EINVAL), files_to_insert));
         }
         let count = files_to_insert.len();
         if count == 0 {
             return Ok(());
         }
-        if self.active_count + count > super::CONTEXT_MAX_FILES {
-            return Err(Error::new(EMFILE));
+        if self.active_count > super::CONTEXT_MAX_FILES
+            || count > super::CONTEXT_MAX_FILES - self.active_count
+        {
+            return Err((Error::new(EMFILE), files_to_insert));
         }
-        self.validate_free_slots(handles)?;
+        if let Err(error) = self.validate_free_slots(handles) {
+            return Err((error, files_to_insert));
+        }
 
+        // Validation proves every destination exists and is empty before any
+        // descriptor is moved, so the batch cannot fail halfway through.
         for (file, &handle) in files_to_insert.into_iter().zip(handles) {
-            self.insert_file(handle, file).ok_or(Error::new(EMFILE))?;
+            let index = handle.get();
+            {
+                let (fdtbl, real_index) = self.select_fdtbl_mut(index);
+                let slot = fdtbl
+                    .get_slot_mut(real_index)
+                    .expect("validated fd slot must remain allocated");
+                debug_assert!(slot.is_none());
+                *slot = Some(file);
+            }
+            self.active_count += 1;
         }
         Ok(())
     }
@@ -1009,29 +1024,59 @@ impl FdTbl {
 pub fn bulk_insert_fds(
     descriptions: Vec<Arc<LockedFileDescription>>,
     payload: UserSliceRw,
-    token: &mut LockToken<L1>,
+    token: &mut CleanLockToken,
 ) -> Result<usize> {
-    let cnt = descriptions.len();
-    if payload.len() != cnt * size_of::<usize>() {
+    let count = descriptions.len();
+    if count.checked_mul(size_of::<usize>()) != Some(payload.len()) {
+        close_descriptions(descriptions, token);
         return Err(Error::new(EINVAL));
     }
-    if descriptions.is_empty() {
+    if count == 0 {
         return Ok(0);
     }
+
+    let handles: Vec<FileHandle> = match payload
+        .usizes()
+        .map(|res| res.map(FileHandle::from))
+        .collect::<Result<_, _>>()
+    {
+        Ok(handles) => handles,
+        Err(error) => {
+            close_descriptions(descriptions, token);
+            return Err(error);
+        }
+    };
+
     let files = descriptions
         .into_iter()
         .map(|description| FileDescriptor { description })
         .collect::<Vec<_>>();
-    let handles: Vec<FileHandle> = payload
-        .usizes()
-        .map(|res| res.map(FileHandle::from))
-        .collect::<Result<_, _>>()?;
 
-    let current_lock = context::current();
-    let mut current = current_lock.read(token.token());
-    let (current, mut token) = current.token_split();
-    current.bulk_insert_files(files, &handles, &mut token)?;
-    Ok(handles.len())
+    let insertion = {
+        let current_lock = context::current();
+        let mut current = current_lock.read(token.token());
+        let (current, mut lock_token) = current.token_split();
+        current.bulk_insert_files(files, &handles, &mut lock_token)
+    };
+
+    match insertion {
+        Ok(()) => Ok(handles.len()),
+        Err((error, files)) => {
+            for file in files {
+                let _ = file.close(token);
+            }
+            Err(error)
+        }
+    }
+}
+
+fn close_descriptions(
+    descriptions: Vec<Arc<LockedFileDescription>>,
+    token: &mut CleanLockToken,
+) {
+    for description in descriptions {
+        let _ = (FileDescriptor { description }).close(token);
+    }
 }
 
 #[cfg(target_pointer_width = "64")]

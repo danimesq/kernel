@@ -1839,18 +1839,29 @@ impl ContextHandle {
                             file.close(token)?;
                         }
 
-                        let mut context = context.read(token.token());
-                        let (context, mut token) = context.token_split();
-                        let file = match op {
-                            FileTableVerb::Move => context.remove_file(old, &mut token),
-                            _ => context.get_file(old, &mut token),
-                        }
-                        .ok_or(Error::new(EBADF))?;
-                        context
-                            .insert_file(new, file, &mut token)
-                            .ok_or(Error::new(EMFILE))?;
+                        let insertion = {
+                            let mut context_guard = context.read(token.token());
+                            let (context, mut lock_token) = context_guard.token_split();
+                            let file = match op {
+                                FileTableVerb::Move => context.remove_file(old, &mut lock_token),
+                                _ => context.get_file(old, &mut lock_token),
+                            }
+                            .ok_or(Error::new(EBADF))?;
+                            context.insert_file_checked(new, file, &mut lock_token)
+                        };
 
-                        Ok(0)
+                        match insertion {
+                            Ok((_, old_file)) => {
+                                if let Some(old_file) = old_file {
+                                    let _ = old_file.close(token);
+                                }
+                                Ok(0)
+                            }
+                            Err(file) => {
+                                let _ = file.close(token);
+                                Err(Error::new(EMFILE))
+                            }
+                        }
                     }
                     FileTableVerb::Resize => {
                         let files = filetable.upgrade().ok_or(Error::new(EOWNERDEAD))?;
@@ -1907,19 +1918,29 @@ impl ContextHandle {
                         if fd1 == fd2 {
                             return Ok(0);
                         }
-                        let mut context = context.read(token.token());
-                        let (context, mut token) = context.token_split();
-                        let file1_opt = context.remove_file(fd1, &mut token);
-                        let file2_opt = context.remove_file(fd2, &mut token);
-                        let (Some(file1), Some(file2)) = (file1_opt, file2_opt) else {
-                            return Err(Error::new(EBADF));
+                        let leftover = {
+                            let mut context_guard = context.read(token.token());
+                            let (context, mut lock_token) = context_guard.token_split();
+                            let file1_opt = context.remove_file(fd1, &mut lock_token);
+                            let file2_opt = context.remove_file(fd2, &mut lock_token);
+                            match (file1_opt, file2_opt) {
+                                (Some(file1), Some(file2)) => {
+                                    context
+                                        .insert_file(fd1, file2, &mut lock_token)
+                                        .expect("removed fd slot must remain allocated");
+                                    context
+                                        .insert_file(fd2, file1, &mut lock_token)
+                                        .expect("removed fd slot must remain allocated");
+                                    None
+                                }
+                                (Some(file), None) | (None, Some(file)) => Some(file),
+                                (None, None) => return Err(Error::new(EBADF)),
+                            }
                         };
-                        context
-                            .insert_file(fd1, file2, &mut token)
-                            .expect("already removed, must succeed");
-                        context
-                            .insert_file(fd2, file1, &mut token)
-                            .expect("already removed, must succeed");
+                        if let Some(file) = leftover {
+                            let _ = file.close(token);
+                            return Err(Error::new(EBADF));
+                        }
                         Ok(0)
                     }
 
