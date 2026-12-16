@@ -601,8 +601,6 @@ mod tests {
         assert_eq!(close_observer::snapshot(), (1, 1, 1, 1, 1, 1));
     }
 
-    use super::fd_batch_fits as _fd_batch_fits_anchor;
-
     #[test]
     fn fd_batch_capacity_is_checked_for_the_entire_batch() {
         let max = crate::context::CONTEXT_MAX_FILES;
