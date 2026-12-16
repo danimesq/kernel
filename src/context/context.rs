@@ -395,6 +395,19 @@ impl Context {
         self.files.write(lock_token.token()).insert_file(i, file)
     }
 
+    /// Insert only into an empty, already allocated slot and return ownership
+    /// of the descriptor on failure so scheme-local handles can be closed.
+    pub fn insert_file_checked(
+        &self,
+        i: FileHandle,
+        file: FileDescriptor,
+        lock_token: &mut LockToken<L4>,
+    ) -> core::result::Result<FileHandle, FileDescriptor> {
+        self.files
+            .write(lock_token.token())
+            .insert_file_checked(i, file)
+    }
+
     /// Remove a file
     // TODO: adjust files vector to smaller size if possible
     pub fn remove_file(
@@ -820,6 +833,37 @@ impl FdTbl {
         }
 
         Some(i)
+    }
+
+    fn insert_file_checked(
+        &mut self,
+        i: FileHandle,
+        file: FileDescriptor,
+    ) -> core::result::Result<FileHandle, FileDescriptor> {
+        let index = i.get();
+        let is_occupied = self.is_occupied(index);
+
+        if Self::strip_tags(index) >= super::CONTEXT_MAX_FILES
+            || (!is_occupied && self.active_count >= super::CONTEXT_MAX_FILES)
+            || is_occupied
+        {
+            return Err(file);
+        }
+
+        let slot = {
+            let (fdtbl, real_index) = self.select_fdtbl_mut(index);
+            fdtbl.get_slot_mut(real_index)
+        };
+        let Some(slot) = slot else {
+            return Err(file);
+        };
+        if slot.is_some() {
+            return Err(file);
+        }
+
+        *slot = Some(file);
+        self.active_count += 1;
+        Ok(i)
     }
 
     fn bulk_insert_files(

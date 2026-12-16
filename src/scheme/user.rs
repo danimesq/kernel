@@ -837,15 +837,20 @@ impl UserInner {
                     }
                 };
 
-                // FIXME: Description can leak if there is no additional file table space.
-                let current_lock = context::current();
-                let mut current = current_lock.read(token.token());
-                let (context, mut token) = current.token_split();
-                context.insert_file(
-                    FileHandle::from(dst_fd_or_ptr),
-                    FileDescriptor { description },
-                    &mut token,
-                );
+                let insertion = {
+                    let current_lock = context::current();
+                    let mut current = current_lock.read(token.token());
+                    let (context, mut lock_token) = current.token_split();
+                    context.insert_file_checked(
+                        FileHandle::from(dst_fd_or_ptr),
+                        FileDescriptor { description },
+                        &mut lock_token,
+                    )
+                };
+                if let Err(file) = insertion {
+                    let _ = file.close(token);
+                    return Err(Error::new(EMFILE));
+                }
             }
             ParsedCqe::ProvideMmap {
                 tag,

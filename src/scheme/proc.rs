@@ -42,6 +42,8 @@ use hashbrown::{
     HashMap,
 };
 use syscall::{data::GlobalSchemes, CpuSet, Error, NumaMemoryPolicy};
+#[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+use core::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 
 fn read_from(dst: UserSliceWo, src: &[u8], offset: u64) -> Result<usize> {
     let avail_src = usize::try_from(offset)
@@ -170,6 +172,11 @@ pub struct ProcScheme;
 static NEXT_ID: AtomicUsize = AtomicUsize::new(1);
 static HANDLES: RwLock<L1, HashMap<usize, Handle>> =
     RwLock::new(HashMap::with_hasher(DefaultHashBuilder::new()));
+
+#[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+static FAIL_NEXT_CONTEXT_PUBLISH: AtomicBool = AtomicBool::new(false);
+#[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+static FAIL_NEXT_ADDRSPACE_CONFIG: AtomicBool = AtomicBool::new(false);
 
 #[cfg(feature = "debugger")]
 #[allow(dead_code)]
@@ -315,8 +322,52 @@ impl ProcScheme {
                     "new-context" => {
                         let id = NonZeroUsize::new(NEXT_ID.fetch_add(1, Ordering::Relaxed))
                             .ok_or(Error::new(EMFILE))?;
-                        let context = context::spawn(true, Some(id), ret, token)?;
-                        HANDLES.write(token.token()).insert(
+                        #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+                        let handles_before = HANDLES.read(token.token()).len();
+                        #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+                        let contexts_before = context::contexts(token.downgrade()).len();
+
+                        let context = match context::spawn(true, Some(id), ret, token) {
+                            Ok(context) => context,
+                            Err(error) => {
+                                #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+                                {
+                                    let stage = context::take_spawn_failpoint_hit();
+                                    if stage != 0 {
+                                        let handles_after = HANDLES.read(token.token()).len();
+                                        let contexts_after = context::contexts(token.downgrade()).len();
+                                        println!(
+                                            "ARMV7: PROC CREATE FAILPOINT HANDLE TABLE CLEAN stage={} handles_before={} handles_after={} contexts_before={} contexts_after={}",
+                                            stage, handles_before, handles_after, contexts_before, contexts_after
+                                        );
+                                    }
+                                }
+                                return Err(error);
+                            }
+                        };
+
+                        #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+                        if FAIL_NEXT_CONTEXT_PUBLISH.swap(false, AtomicOrdering::AcqRel) {
+                            let debug_id = context.read(token.token()).debug_id;
+                            let removed = context::remove_unstarted_context(&context, token);
+                            drop(context);
+                            let contexts_after = context::contexts(token.downgrade()).len();
+                            let handles_after = HANDLES.read(token.token()).len();
+                            println!(
+                                "ARMV7: PROC CONTEXT HANDLE PUBLISH FAILPOINT CLEAN id={} registry_removed={} handles_before={} handles_after={} contexts_before={} contexts_after={}",
+                                debug_id, removed, handles_before, handles_after, contexts_before, contexts_after
+                            );
+                            return Err(Error::new(ENOMEM));
+                        }
+
+                        let mut handles = HANDLES.write(token.token());
+                        if handles.try_reserve(1).is_err() {
+                            drop(handles);
+                            let _ = context::remove_unstarted_context(&context, token);
+                            drop(context);
+                            return Err(Error::new(ENOMEM));
+                        }
+                        handles.insert(
                             id.get(),
                             Handle {
                                 context,
@@ -324,6 +375,31 @@ impl ProcScheme {
                             },
                         );
                         return Ok((id.get(), InternalFlags::empty()));
+                    }
+                    #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+                    "test-fail-context-after-init" => {
+                        context::arm_spawn_failpoint(1);
+                        Arc::clone(&*context::current())
+                    }
+                    #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+                    "test-fail-context-after-address-space" => {
+                        context::arm_spawn_failpoint(2);
+                        Arc::clone(&*context::current())
+                    }
+                    #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+                    "test-fail-context-after-registry" => {
+                        context::arm_spawn_failpoint(3);
+                        Arc::clone(&*context::current())
+                    }
+                    #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+                    "test-fail-context-handle-publish" => {
+                        FAIL_NEXT_CONTEXT_PUBLISH.store(true, AtomicOrdering::Release);
+                        Arc::clone(&*context::current())
+                    }
+                    #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+                    "test-fail-address-space-config" => {
+                        FAIL_NEXT_ADDRSPACE_CONFIG.store(true, AtomicOrdering::Release);
+                        Arc::clone(&*context::current())
                     }
                     "cur-context" => Arc::clone(&*context::current()),
                     _ => return Err(Error::new(ENOENT)),
@@ -435,10 +511,13 @@ impl KernelScheme for ProcScheme {
     }
 
     fn close(&self, id: usize, token: &mut CleanLockToken) -> Result<()> {
-        let handle = HANDLES
-            .write(token.token())
-            .remove(&id)
-            .ok_or(Error::new(EBADF))?;
+        let mut handles = HANDLES.write(token.token());
+        #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+        let handles_before = handles.len();
+        let handle = handles.remove(&id).ok_or(Error::new(EBADF))?;
+        #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+        let handles_after = handles.len();
+        drop(handles);
 
         match handle {
             Handle {
@@ -488,6 +567,36 @@ impl KernelScheme for ProcScheme {
                 context,
             } => {
                 context.write(token.token()).files = new_ft;
+            }
+            Handle {
+                context,
+                kind: ContextHandle::OpenViaDup,
+            } => {
+                let has_other_handles = HANDLES
+                    .read(token.token())
+                    .values()
+                    .any(|other| Arc::ptr_eq(&other.context, &context));
+
+                if !has_other_handles {
+                    #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+                    let debug_id = context.read(token.token()).debug_id;
+                    #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+                    let contexts_before = context::contexts(token.downgrade()).len();
+
+                    if context::remove_unstarted_context(&context, token) {
+                        #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+                        {
+                            let contexts_after = context::contexts(token.downgrade()).len();
+                            println!(
+                                "ARMV7: UNSCHEDULED CONTEXT REMOVED id={} contexts_before={} contexts_after={} handles_before={} handles_after={}",
+                                debug_id, contexts_before, contexts_after, handles_before, handles_after
+                            );
+                        }
+                        drop(context);
+                        #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+                        println!("ARMV7: UNSCHEDULED CONTEXT HANDLE RELEASED");
+                    }
+                }
             }
             _ => (),
         }
@@ -1205,18 +1314,53 @@ impl ContextHandle {
                 verify_scheme(hopefully_this_scheme)?;
 
                 let mut handles = HANDLES.write(token.token());
-                let &Handle {
-                    kind: ContextHandle::AddrSpace { ref addrspace },
-                    ..
-                } = handles.get(&number).ok_or(Error::new(EBADF))?
-                else {
-                    return Err(Error::new(EBADF));
+                let debug_id = context.read(token.token()).debug_id;
+                let (new_addrspace, source_refs_before) = match handles.get(&number) {
+                    Some(Handle {
+                        kind: ContextHandle::AddrSpace { addrspace },
+                        ..
+                    }) => {
+                        let refs_before = Arc::strong_count(addrspace);
+                        (Arc::clone(addrspace), refs_before)
+                    }
+                    _ => {
+                        #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+                        println!(
+                            "ARMV7: PROC ADDRSPACE CONFIG INVALID SOURCE REJECTED id={} unchanged=true",
+                            debug_id
+                        );
+                        return Err(Error::new(EBADF));
+                    }
                 };
+
+                if !matches!(
+                    handles.get(&id).map(|handle| &handle.kind),
+                    Some(ContextHandle::CurrentAddrSpace)
+                ) {
+                    return Err(Error::new(EBADF));
+                }
+
+                #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+                if FAIL_NEXT_ADDRSPACE_CONFIG.swap(false, AtomicOrdering::AcqRel) {
+                    drop(new_addrspace);
+                    let source_refs_after = match handles.get(&number) {
+                        Some(Handle {
+                            kind: ContextHandle::AddrSpace { addrspace },
+                            ..
+                        }) => Arc::strong_count(addrspace),
+                        _ => 0,
+                    };
+                    println!(
+                        "ARMV7: PROC ADDRSPACE CONFIG FAILPOINT CLEAN id={} source_refs_before={} source_refs_after={} handle_unchanged=true",
+                        debug_id, source_refs_before, source_refs_after
+                    );
+                    return Err(Error::new(ENOMEM));
+                }
 
                 *handles.get_mut(&id).ok_or(Error::new(EBADF))? = Handle {
                     context,
                     kind: Self::AwaitingAddrSpaceChange {
-                        new: Arc::clone(addrspace),
+                        new: new_addrspace,
                         new_sp: sp,
                         new_ip: ip,
                         arg1,

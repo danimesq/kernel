@@ -114,17 +114,23 @@ pub fn openat_into(
         }
     };
 
-    with_current_ctx(token, |context, token| {
-        context
-            .insert_file(
-                new_fd,
-                FileDescriptor {
-                    description: new_description,
-                },
-                token,
-            )
-            .ok_or(Error::new(EEXIST))
-    })
+    let inserted = with_current_ctx(token, |context, token| {
+        Ok(context.insert_file_checked(
+            new_fd,
+            FileDescriptor {
+                description: new_description,
+            },
+            token,
+        ))
+    })?;
+
+    match inserted {
+        Ok(fd) => Ok(fd),
+        Err(file) => {
+            let _ = file.close(token);
+            Err(Error::new(EEXIST))
+        }
+    }
 }
 
 /// Close syscall
@@ -181,11 +187,19 @@ pub fn dup_into(
         Ok((context.caller_ctx(), file))
     })?;
     let new_file = duplicate_file(file, buf, caller_ctx, token)?;
-    with_current_ctx(token, |context, token| {
-        context
-            .insert_file(new_fd, new_file, token)
-            .ok_or(Error::new(EEXIST))
-    })
+    let inserted = with_current_ctx(token, |context, token| {
+        Ok(context.insert_file_checked(new_fd, new_file, token))
+    })?;
+
+    match inserted {
+        Ok(fd) => Ok(fd),
+        Err(file) => {
+            // kdup may have allocated a scheme-local handle. Close it before
+            // returning EEXIST so the scheme's handle table cannot leak.
+            let _ = file.close(token);
+            Err(Error::new(EEXIST))
+        }
+    }
 }
 
 pub fn call(
