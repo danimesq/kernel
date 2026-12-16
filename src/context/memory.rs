@@ -97,7 +97,6 @@ fn clean_invalidate_dma_linear_alias(base: Frame, page_count: usize) {
     }
 }
 
-
 pub fn page_flags(flags: MapFlags) -> PageFlags<RmmA> {
     PageFlags::new()
         .user(true)
@@ -3417,7 +3416,6 @@ mod page_flags_width_tests {
         assert!(AddrSpace::validate_munmap_span(&grants, PageSpan::new(base, 1), true).is_ok());
         assert_eq!(grants.inner.len(), 1);
     }
-
 
     fn allocated_grant_info(flags: PageFlags<RmmA>) -> GrantInfo {
         GrantInfo {
