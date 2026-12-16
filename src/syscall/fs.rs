@@ -399,7 +399,7 @@ fn call_fdwrite(
                 }?
                 .into_iter()
                 .map(|f| f.description)
-                .collect(),
+                .collect::<Vec<_>>(),
             ))
         })?
     };
