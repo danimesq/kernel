@@ -1043,6 +1043,9 @@ impl UserInner {
                             match unmap_result {
                                 Ok(res) => handle_notify_files(res, token),
                                 Err(error) => {
+                                    if let Some(response) = orphaned_response.take() {
+                                        response.close_owned_descriptors(token);
+                                    }
                                     close_descriptions(to_close, token);
                                     return Err(error);
                                 }
