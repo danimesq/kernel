@@ -1379,7 +1379,9 @@ impl UserInner {
         // Any in-flight call holds an Arc<UserInner>, so reaching into_drop
         // means no caller can still own or complete one of these states.
         // Recover the handler's address space before consuming the wait queue:
-        // the last scheme handle may be closed by another process.
+        // the last scheme handle may be closed by another process. Keep this
+        // Arc alive for the entire teardown so its grant registry remains the
+        // owner even if an unmap is rejected.
         let handler_addr_space = self.handler_addr_space(token);
         self.todo.condition.into_drop(token);
 
@@ -1394,6 +1396,11 @@ impl UserInner {
                     close_descriptions(fds, token);
 
                     if !callee_responsible.is_empty() {
+                        // PageSpan is only a Copy range descriptor; grants are
+                        // owned by AddrSpaceWrapper. munmap_inner preflights
+                        // the entire range before mutation, so an Err leaves
+                        // the grants registered. The final address-space owner
+                        // reclaims them if the handler context has disappeared.
                         match handler_addr_space.as_ref() {
                             Some(addr_space) => {
                                 match addr_space.munmap(callee_responsible, true, token) {
