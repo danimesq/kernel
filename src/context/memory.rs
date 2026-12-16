@@ -773,7 +773,7 @@ impl AddrSpace {
         // Preflight the complete range before extracting its first grant.
         // This prevents a later rejection from dropping notifications for
         // grants that were already unmapped earlier in the same request.
-        validate_munmap_span(this_grants, requested_span, unpin)?;
+        Self::validate_munmap_span(this_grants, requested_span, unpin)?;
 
         let mut notify_files = UnmapVec::new();
 
@@ -3390,7 +3390,7 @@ mod page_flags_width_tests {
         let requested = PageSpan::new(first, 2);
         assert_eq!(grants.inner.len(), 2);
         assert_eq!(
-            validate_munmap_span(&grants, requested, false).unwrap_err(),
+            AddrSpace::validate_munmap_span(&grants, requested, false).unwrap_err(),
             Error::new(EBUSY)
         );
         // The preflight only inspects grant metadata. Both original grants
@@ -3417,7 +3417,7 @@ mod page_flags_width_tests {
             },
         ));
 
-        assert!(validate_munmap_span(&grants, PageSpan::new(base, 1), true).is_ok());
+        assert!(AddrSpace::validate_munmap_span(&grants, PageSpan::new(base, 1), true).is_ok());
         assert_eq!(grants.inner.len(), 1);
     }
 
