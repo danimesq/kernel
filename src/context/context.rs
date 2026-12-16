@@ -812,6 +812,10 @@ impl FdTbl {
             if self.is_occupied(index) {
                 return Err(Error::new(EEXIST));
             }
+            let (fdtbl, real_index) = self.select_fdtbl(index);
+            if fdtbl.get_slot(real_index).is_none() {
+                return Err(Error::new(EMFILE));
+            }
         }
 
         Ok(())
