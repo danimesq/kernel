@@ -1220,9 +1220,12 @@ impl UserInner {
                 if flags.contains(CallFlags::FD_CLONE) {
                     movefd_flags |= FmoveFdFlags::CLONE;
                 }
-                self.handle_movefd(descs, metadata[1] as usize, movefd_flags, token)
+                self.handle_movefd(descs, request_id, movefd_flags, token)
             }
-            _ => Err(Error::new(EINVAL)),
+            _ => {
+                close_descriptions(descs, token);
+                Err(Error::new(EINVAL))
+            },
         }
     }
 
