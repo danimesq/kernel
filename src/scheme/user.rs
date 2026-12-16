@@ -205,6 +205,16 @@ impl UserInner {
         }
     }
 
+    fn handler_addr_space(&self, token: &mut CleanLockToken) -> Option<Arc<AddrSpaceWrapper>> {
+        self.context.upgrade().and_then(|context| {
+            context
+                .read(token.token())
+                .addr_space()
+                .ok()
+                .map(Arc::clone)
+        })
+    }
+
     fn next_id(&self, token: &mut CleanLockToken) -> Result<u32> {
         let mut states = self.states.lock(token.token());
         let idx = states.insert(State::Placeholder);
@@ -1046,11 +1056,11 @@ impl UserInner {
 
                         if !callee_responsible.is_empty() {
                             let unpin = true;
-                            let unmap_result = match AddrSpace::current() {
-                                Ok(addr_space) => {
+                            let unmap_result = match self.handler_addr_space(token) {
+                                Some(addr_space) => {
                                     addr_space.munmap(callee_responsible, unpin, token)
                                 }
-                                Err(error) => Err(error),
+                                None => Err(Error::new(ESRCH)),
                             };
                             match unmap_result {
                                 Ok(res) => handle_notify_files(res, token),
@@ -1372,13 +1382,7 @@ impl UserInner {
         // means no caller can still own or complete one of these states.
         // Recover the handler's address space explicitly: the last scheme
         // handle may be closed by a process other than the handler itself.
-        let handler_addr_space = self.context.upgrade().and_then(|context| {
-            context
-                .read(token.token())
-                .addr_space()
-                .ok()
-                .map(Arc::clone)
-        });
+        let handler_addr_space = self.handler_addr_space(token);
 
         let mut states = self.states.into_inner();
         while let Some(index) = states.iter().next().map(|(index, _)| index) {
