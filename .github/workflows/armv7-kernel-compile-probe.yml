@@ -205,7 +205,6 @@ jobs:
           CHECK_OUTCOME: ${{ steps.kernel_check.outcome }}
           BUILD_OUTCOME: ${{ steps.kernel_build.outcome }}
           ELF_OUTCOME: ${{ steps.elf_inspect.outcome }}
-          RUSTFMT_OUTCOME: ${{ steps.rustfmt.outcome }}
           SYSCALL_OUTCOME: ${{ steps.syscall_check.outcome }}
           RMM_TARGET_OUTCOME: ${{ steps.rmm_target_check.outcome }}
           RMM_BUILD_OUTCOME: ${{ steps.rmm_target_build.outcome }}
@@ -282,6 +281,7 @@ jobs:
       - name: Enforce AArch32 build gates
         if: always()
         env:
+          RUSTFMT_OUTCOME: ${{ steps.rustfmt.outcome }}
           SYSCALL_OUTCOME: ${{ steps.syscall_check.outcome }}
           RMM_TARGET_OUTCOME: ${{ steps.rmm_target_check.outcome }}
           RMM_BUILD_OUTCOME: ${{ steps.rmm_target_build.outcome }}
