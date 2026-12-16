@@ -1017,18 +1017,27 @@ impl KernelScheme for ProcScheme {
         metadata: &[u64],
         token: &mut CleanLockToken,
     ) -> Result<usize> {
+        // Resolve the handle while holding HANDLES, but close rejected descriptors
+        // only after the read guard is gone: close() may re-enter ProcScheme.
         let context = {
-            let mut handles = HANDLES.read(token.token());
+            let handles = HANDLES.read(token.token());
             let (handles, _token) = handles.token_split();
-            let handle = handles.get(&id).unwrap();
 
-            let Handle { context, kind } = handle;
-
-            if let ContextHandle::Filetable { .. } | ContextHandle::NewFiletable { .. } = &kind {
-                context.clone()
-            } else {
-                return Err(Error::new(EBADF));
-            }
+            handles.get(&id).and_then(|handle| {
+                let Handle { context, kind } = handle;
+                if matches!(
+                    kind,
+                    ContextHandle::Filetable { .. } | ContextHandle::NewFiletable { .. }
+                ) {
+                    Some(context.clone())
+                } else {
+                    None
+                }
+            })
+        };
+        let Some(context) = context else {
+            context::context::close_descriptions(descs, token);
+            return Err(Error::new(EBADF));
         };
 
         let target_fd = match metadata.first() {
