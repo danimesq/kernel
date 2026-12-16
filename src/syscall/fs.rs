@@ -697,6 +697,7 @@ mod fd_ownership_tests {
     use syscall::{data::GlobalSchemes, error::EIO};
 
     fn time_description(token: &mut CleanLockToken) -> Arc<LockedFileDescription> {
+        close_observer::install_mock_percpu();
         let scheme = KernelSchemes::Global(GlobalSchemes::Time);
         let number = scheme.scheme_root(token).expect("Time scheme root");
         Arc::new(RwLock::<L6, _>::new(FileDescription {
