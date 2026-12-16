@@ -567,6 +567,7 @@ mod tests {
     #[test]
     fn final_pipe_endpoint_closes_queued_descriptors() {
         close_observer::install_mock_percpu();
+        close_observer::install_mock_percpu();
         let mut token = unsafe { CleanLockToken::new() };
         let time = KernelSchemes::Global(GlobalSchemes::Time);
         let number = time.scheme_root(&mut token).expect("Time root");
@@ -607,6 +608,7 @@ mod tests {
 
     #[test]
     fn fdwrite_to_closed_reader_closes_rejected_descriptors() {
+        close_observer::install_mock_percpu();
         let mut token = unsafe { CleanLockToken::new() };
         let time = KernelSchemes::Global(GlobalSchemes::Time);
         let number = time.scheme_root(&mut token).expect("Time root");
@@ -639,6 +641,7 @@ mod tests {
 
     #[test]
     fn oversized_fdwrite_batch_closes_every_submitted_descriptor() {
+        close_observer::install_mock_percpu();
         let mut token = unsafe { CleanLockToken::new() };
         let time = KernelSchemes::Global(GlobalSchemes::Time);
         let number = time.scheme_root(&mut token).expect("Time scheme root");
@@ -679,6 +682,7 @@ mod tests {
 
     #[test]
     fn interrupted_fdwrite_wait_closes_the_unqueued_batch() {
+        close_observer::install_mock_percpu();
         let mut token = unsafe { CleanLockToken::new() };
         let time = KernelSchemes::Global(GlobalSchemes::Time);
         let number = time.scheme_root(&mut token).expect("Time scheme root");
