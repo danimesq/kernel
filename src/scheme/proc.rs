@@ -22,7 +22,7 @@ use crate::{
     },
 };
 
-use super::{CallerCtx, KernelSchemes, OpenResult};
+use super::{CallerCtx, KernelSchemes, OpenResult, StrOrBytes};
 use ::syscall::{ProcSchemeAttrs, SigProcControl, Sigcontrol};
 use alloc::{
     boxed::Box,
@@ -501,6 +501,33 @@ impl KernelScheme for ProcScheme {
             },
         );
         Ok(id)
+    }
+
+    fn kopenat(
+        &self,
+        old_id: usize,
+        path: StrOrBytes,
+        flags: usize,
+        _fcntl_flags: u32,
+        _ctx: CallerCtx,
+        token: &mut CleanLockToken,
+    ) -> Result<OpenResult> {
+        // Proc paths are opened relative to an Authority capability or to an
+        // existing OpenViaDup context handle. Drop HANDLES before open_inner:
+        // creating a context inserts a new handle into the same table.
+        let info = {
+            let handles = HANDLES.read(token.token());
+            handles.get(&old_id).cloned().ok_or(Error::new(EBADF))?
+        };
+        let path = path.as_str().map_err(|_| Error::new(EINVAL))?;
+        let ty = match info.kind {
+            ContextHandle::Authority => OpenTy::Auth,
+            ContextHandle::OpenViaDup => OpenTy::Ctxt(info.context),
+            _ => return Err(Error::new(EBADF)),
+        };
+
+        self.open_inner(ty, Some(path), flags, token)
+            .map(|(number, internal_flags)| OpenResult::SchemeLocal(number, internal_flags))
     }
 
     fn fevent(
