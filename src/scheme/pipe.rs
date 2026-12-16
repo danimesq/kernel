@@ -160,7 +160,7 @@ impl KernelScheme for PipeScheme {
         };
 
         if can_remove {
-            PIPES.write(token.token()).remove(&key);
+            drop(PIPES.write(token.token()).remove(&key));
 
             // Once both endpoints are closed, no new FDWRITE may enqueue
             // descriptors: writers observe reader_is_alive=false under the
@@ -590,6 +590,38 @@ mod tests {
 
         PipeScheme.close(writer, &mut token).expect("close final writer");
         assert_eq!(close_observer::snapshot(), (1, 1, 1, 1, 1, 1));
+    }
+
+    #[test]
+    fn fdwrite_to_closed_reader_closes_rejected_descriptors() {
+        let mut token = unsafe { CleanLockToken::new() };
+        let time = KernelSchemes::Global(GlobalSchemes::Time);
+        let number = time.scheme_root(&mut token).expect("Time root");
+        let description = Arc::new(RwLock::<L6, _>::new(FileDescription {
+            offset: 0,
+            scheme_ref: KernelSchemeRef::Global(GlobalSchemes::Time),
+            number,
+            flags: 0,
+            internal_flags: InternalFlags::NOTIFY_ON_NEXT_DETACH,
+        }));
+        let _observer = close_observer::watch(&description);
+
+        let (reader, writer) = pipe(&mut token).expect("create pipe");
+        PipeScheme.close(reader, &mut token).expect("close reader");
+        assert!(
+            PipeScheme
+                .kfdwrite(
+                    writer,
+                    alloc::vec![description],
+                    CallFlags::empty(),
+                    &[],
+                    &mut token,
+                )
+                .is_err()
+        );
+        assert_eq!(close_observer::snapshot(), (1, 1, 1, 1, 1, 1));
+
+        PipeScheme.close(writer, &mut token).expect("close final writer");
     }
 
     #[test]
