@@ -1053,9 +1053,8 @@ pub fn bulk_insert_fds(
         .collect::<Vec<_>>();
 
     let insertion = {
-        let mut lock_token = token.downgrade();
         let current_lock = context::current();
-        let mut current = current_lock.read(lock_token.token());
+        let mut current = current_lock.read(token.token());
         let (current, mut context_lock_token) = current.token_split();
         current.bulk_insert_files(files, &handles, &mut context_lock_token)
     };
