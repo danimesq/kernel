@@ -1024,12 +1024,11 @@ impl FdTbl {
 pub fn bulk_insert_fds(
     descriptions: Vec<Arc<LockedFileDescription>>,
     payload: UserSliceRw,
-    token: &mut LockToken<L1>,
-    clean_token: &mut CleanLockToken,
+    token: &mut CleanLockToken,
 ) -> Result<usize> {
     let count = descriptions.len();
     if count.checked_mul(size_of::<usize>()) != Some(payload.len()) {
-        close_descriptions(descriptions, clean_token);
+        close_descriptions(descriptions, token);
         return Err(Error::new(EINVAL));
     }
     if count == 0 {
@@ -1043,7 +1042,7 @@ pub fn bulk_insert_fds(
     {
         Ok(handles) => handles,
         Err(error) => {
-            close_descriptions(descriptions, clean_token);
+            close_descriptions(descriptions, token);
             return Err(error);
         }
     };
@@ -1054,17 +1053,18 @@ pub fn bulk_insert_fds(
         .collect::<Vec<_>>();
 
     let insertion = {
+        let mut lock_token = token.downgrade();
         let current_lock = context::current();
-        let mut current = current_lock.read(token.token());
-        let (current, mut lock_token) = current.token_split();
-        current.bulk_insert_files(files, &handles, &mut lock_token)
+        let mut current = current_lock.read(lock_token.token());
+        let (current, mut context_lock_token) = current.token_split();
+        current.bulk_insert_files(files, &handles, &mut context_lock_token)
     };
 
     match insertion {
         Ok(()) => Ok(handles.len()),
         Err((error, files)) => {
             for file in files {
-                let _ = file.close(clean_token);
+                let _ = file.close(token);
             }
             Err(error)
         }

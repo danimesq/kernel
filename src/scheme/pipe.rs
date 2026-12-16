@@ -506,13 +506,7 @@ impl KernelScheme for PipeScheme {
                 drop(lock_token);
 
                 if flags.contains(CallFlags::FD_UPPER) {
-                    let mut clean_downgrade = token.downgrade();
-                    bulk_insert_fds(
-                        fds_to_transfer,
-                        payload,
-                        &mut clean_downgrade.token(),
-                        token,
-                    )?;
+                    bulk_insert_fds(fds_to_transfer, payload, token)?;
                 } else {
                     close_descriptions(fds_to_transfer, token);
                 }
