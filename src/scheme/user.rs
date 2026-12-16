@@ -2263,12 +2263,16 @@ mod fd_metadata_tests {
     #[test]
     fn armv7_metadata_request_ids_are_range_checked() {
         let armv7_max = u64::from(u32::MAX);
-        assert_eq!(metadata_to_usize(u64::from(u32::MAX), armv7_max), Ok(u32::MAX as usize));
+        assert_eq!(
+            metadata_to_usize(u64::from(u32::MAX), armv7_max).unwrap(),
+            u32::MAX as usize
+        );
         assert!(metadata_to_usize((1_u64 << 32) | 7, armv7_max).is_err());
     }
 
     #[test]
-    fn native_metadata_conversion_rejects_unrepresentable_values() {
-        assert!(metadata_to_usize(u64::MAX, usize::MAX as u64).is_ok() || usize::BITS == 64);
+    fn native_metadata_conversion_accepts_the_native_word_maximum() {
+        let native_max = usize::MAX as u64;
+        assert_eq!(metadata_to_usize(native_max, native_max).unwrap(), usize::MAX);
     }
 }
