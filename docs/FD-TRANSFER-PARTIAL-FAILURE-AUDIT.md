@@ -188,6 +188,7 @@ The status and findings above preserve the exact state at the original checkpoin
    - A successful MoveFd transfers the incoming batch into State::Waiting and closes any previous batch displaced by that replacement.
    - Respond paths now explicitly close request descriptors rather than relying on dropping Arc values. They also close a returned Response::Fd when the tag/state is invalid or the original caller has disappeared.
    - The orphaned response cleanup is performed after releasing the state lock, including when unmapping callee-owned memory fails.
+   - UserInner teardown now drains residual Waiting and Responded states, explicitly closes their descriptors, and attempts to unmap callee-responsible spans from the handler context's address space. It does not assume that the process closing the final scheme handle is the handler. Unmap failures or an unavailable handler address space are logged.
 
 4. **Pipe FD queue**
    - Wrong endpoints, missing pipes, oversized batches, dead readers, and interrupted waits now close descriptors that were not accepted.
@@ -217,6 +218,9 @@ All commits below are on audit/fd-transfer-error-cleanup-20261216:
 | Pipe FD batch-capacity unit test | 734a1a8b3c036da5e9e89d8ad037a45e4add729d |
 | UserScheme stale-response FD cleanup | c5e29f5971cc933ed0b3dee376be2dc6a9eba3f3 |
 | UserScheme orphaned-response cleanup on unmap error | 7fb751c4605e6aa4fb155d6ddec329d802f95ad8 |
+| UserScheme unused import cleanup | 325d75ba5224f8a123bc9716f309f4d314a71d13 |
+| UserInner state/FD teardown and handler address-space unmap | 2c7dd56455874ff2e1a69b09e956647587b4d9e3 |
+| UserInner teardown unmap diagnostics | 7347237ba4e2431a7be2a39e7cd75245a770cc58 |
 
 The original documentation-only checkpoint commits remain intact. No rebase or merge against main was performed.
 
@@ -233,7 +237,7 @@ The original documentation-only checkpoint commits remain intact. No rebase or m
 1. Run rustfmt and compile the kernel with the host configuration; fix any syntax, type, lifetime, or lint issues found.
 2. Execute the kernel host tests, including the new pipe capacity test.
 3. Add regression tests with scheme close/detach counters for the Proc, UserScheme, Pipe, FD_EXCLUSIVE, and CONSUME error paths. The current pipe test covers only the pure capacity predicate and does not prove descriptor cleanup.
-4. Re-audit UserInner state teardown and caller-death races, especially any State::Responded value that may outlive a caller after response publication.
+4. Add focused tests for UserInner teardown and caller-death races. Teardown now drains residual Waiting/Responded states and attempts to unmap callee-owned spans through the handler's address space; verify the weak-context-unavailable and munmap-failure cases, and prove that descriptor close/detach notifications and page reclamation occur as intended.
 5. Re-run the existing Proc creation/address-space configuration failpoints and record HANDLES counts, context registry counts, address-space Arc counts, and allocator counters before and after repeated failures.
 6. Run ARMv7 syscall/RMM/kernel checks, ELF validation, and the paired QEMU acceptance path. Keep single-core QEMU evidence separate from SMP and physical-H3 claims.
 7. Inspect the final complete diff and record the exact tested commit SHA and workflow evidence. Do not open a PR or claim validation until that evidence exists.
