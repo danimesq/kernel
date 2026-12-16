@@ -384,8 +384,8 @@ impl Context {
             .map(|files| files.into_iter().cloned().collect())
     }
 
-    /// Insert a file with a specific handle number. This is used by dup2
-    /// Return the file descriptor number or None if the slot was not empty, or i was invalid
+    /// Insert a file at a specific handle, replacing any descriptor already there.
+    /// Returns None only when the handle is invalid or its slot is not allocated.
     pub fn insert_file(
         &self,
         i: FileHandle,
@@ -395,8 +395,8 @@ impl Context {
         self.files.write(lock_token.token()).insert_file(i, file)
     }
 
-    /// Insert only into an empty, already allocated slot and return ownership
-    /// of the descriptor on failure so scheme-local handles can be closed.
+    /// Insert into an already allocated slot and return any displaced descriptor.
+    /// On failure, return ownership of the new descriptor so its scheme handle can close.
     pub fn insert_file_checked(
         &self,
         i: FileHandle,
