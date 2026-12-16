@@ -467,3 +467,45 @@ The bootloader#3 workflow pin was updated to the paired kernel commit in bootloa
 ### Integration state
 
 At this checkpoint, kernel main has advanced through merged PR #8 at `458cc4358907a9e77687479d35fdb58ff0c859c1`. The audit branch at `6d9be6540b4ed91d75f4caee517d7eb936383a69` compared with that main is 132 commits ahead and 12 behind. No rebase, merge, or history rewrite has been performed.
+
+
+## Follow-up: OPENAT rollback QEMU proof and FD close observer expansion (2026-12-16 17:05 BRT)
+
+### OPENAT rollback: validated
+
+Bootloader Actions run `49892105881` (run #443), job `Production handoff reaches first ARMv7 userspace syscall`, completed successfully. Its log confirms checkout of bootloader commit `29fa44cd10447a8891a1969d4e96492d830e1372` and the exact paired kernel SHA `3053702388f279f90fe8197729c8d19ba78762c1`.
+
+The serial log contains exactly one `ARMV7: USERSPACE PROC CREATE OPENAT ROLLBACK PASSED` marker. For unscheduled context id 8 it records:
+
+- context registry: 3 → 2;
+- handle table: 2 → 1;
+- free frames: 19,738 → 19,757;
+- used frames: 843 → 824;
+- `ADDRESS SPACE FINAL OWNER RELEASED; GRANTS CLEANED`;
+- `ADDRESS SPACE PAGE TABLE RETURNED TO ALLOCATOR`;
+- `CONTEXT ADDRESS SPACE REF RELEASED id=8 remaining_strong_refs=0 FINAL`;
+- `CONTEXT FIELDS RELEASED id=8`;
+- `UNSCHEDULED CONTEXT HANDLE RELEASED`.
+
+This validates the OPENAT rollback in the single-core QEMU Cortex-A7 job. It is not SMP or physical hardware evidence. The same job also emitted the earlier DUP_INTO rollback success marker.
+
+### FD observer expansion
+
+Extended the existing test-only, pointer-scoped close observer in `src/context/file.rs` to distinguish:
+
+- descriptor close attempts;
+- Arc strong references observed at descriptor-close entry;
+- detach attempts;
+- successful detach completion;
+- final Arc close-path entry;
+- successful completion of `scheme.close`.
+
+The completion counters are also scoped to the observed description pointer, so unrelated descriptor activity in parallel tests cannot pollute the observed result. `FileDescription::try_close` receives the test-only description identity solely for this observation.
+
+The shared Time-scheme regression now expects the first close to observe two strong Arc references, one detach attempt/completion and no final scheme close; the final close observes one strong reference, a second detach completion, entry into final close and one successful scheme close.
+
+Commit: `17876be383f0931a8fb1a229d2867f53daea013c` (includes the preceding observer expansion commit `33305e1b638dd52d8cf30080bc582e5c7d5f9539)).
+
+### Validation boundary
+
+The observer changes are committed but not yet formatted, compiled, or executed. The kernel repository currently has no workflow run associated with this audit-branch commit. The QEMU result above validates the separate paired ProcScheme implementation, not this new test observer. Continue to distinguish those two evidence tracks.
