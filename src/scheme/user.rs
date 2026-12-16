@@ -2296,13 +2296,19 @@ mod fd_metadata_tests {
     fn orphaned_multiple_fd_response_closes_every_owned_description() {
         let mut token = unsafe { CleanLockToken::new() };
         let first = time_description(&mut token);
-        let second = time_description(&mut token);
         let _observer = close_observer::watch(&first);
 
-        Response::MultipleFds(Some(alloc::vec![first, second]))
-            .close_owned_descriptors(&mut token);
+        Response::MultipleFds(Some(alloc::vec![
+            Arc::clone(&first),
+            Arc::clone(&first),
+        ]))
+        .close_owned_descriptors(&mut token);
 
-        assert_eq!(close_observer::snapshot(), (1, 1, 1, 1, 1, 1));
+        assert_eq!(close_observer::snapshot(), (2, 2, 2, 2, 0, 0));
+        FileDescriptor { description: first }
+            .close(&mut token)
+            .expect("close final descriptor owner");
+        assert_eq!(close_observer::snapshot(), (3, 3, 3, 1, 1, 1));
     }
 
     #[test]
