@@ -2284,6 +2284,7 @@ mod fd_metadata_tests {
 
     #[test]
     fn orphaned_single_fd_response_closes_its_owned_description() {
+        close_observer::install_mock_percpu();
         let mut token = unsafe { CleanLockToken::new() };
         let description = time_description(&mut token);
         let _observer = close_observer::watch(&description);
@@ -2294,6 +2295,7 @@ mod fd_metadata_tests {
 
     #[test]
     fn orphaned_multiple_fd_response_closes_every_owned_description() {
+        close_observer::install_mock_percpu();
         let mut token = unsafe { CleanLockToken::new() };
         let first = time_description(&mut token);
         let _observer = close_observer::watch(&first);
@@ -2313,6 +2315,7 @@ mod fd_metadata_tests {
 
     #[test]
     fn dead_handler_teardown_closes_waiting_and_responded_descriptors_without_handler_addrspace() {
+        close_observer::install_mock_percpu();
         let mut token = unsafe { CleanLockToken::new() };
         let description = time_description(&mut token);
         let _observer = close_observer::watch(&description);
