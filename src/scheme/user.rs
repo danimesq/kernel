@@ -947,7 +947,7 @@ impl UserInner {
         Ok(())
     }
     fn respond(&self, tag: u32, mut response: Response, token: &mut CleanLockToken) -> Result<()> {
-        let to_close: Vec<FileDescription>;
+        let to_close: Vec<Arc<LockedFileDescription>>;
 
         {
             let mut states_lock = self.states.lock(token.token());
@@ -988,23 +988,26 @@ impl UserInner {
                             *res = Err(Error::new(EIO));
                         }
 
+                        let waiting_context = context.upgrade();
                         if let Response::MultipleFds(ref mut response_fds) = response {
-                            *response_fds = Some(fds);
-                            to_close = Vec::new();
+                            if waiting_context.is_some() {
+                                *response_fds = Some(fds);
+                                to_close = Vec::new();
+                            } else {
+                                // The caller disappeared, so the response cannot
+                                // take ownership of these descriptors.
+                                to_close = fds;
+                            }
                         } else {
-                            to_close = fds
-                                .into_iter()
-                                .filter_map(|f| Arc::try_unwrap(f).ok())
-                                .map(RwLock::into_inner)
-                                .collect();
+                            to_close = fds;
                         }
 
-                        match context.upgrade() {
+                        match waiting_context {
                             Some(context) => {
                                 *o = State::Responded(response);
                                 unblock_context(&context, &mut lock_token.token().downgrade());
                             }
-                            _ => {
+                            None => {
                                 states.remove(tag as usize);
                             }
                         }
@@ -1013,9 +1016,19 @@ impl UserInner {
 
                         if !callee_responsible.is_empty() {
                             let unpin = true;
-                            let res =
-                                AddrSpace::current()?.munmap(callee_responsible, unpin, token)?;
-                            handle_notify_files(res, token);
+                            let unmap_result = match AddrSpace::current() {
+                                Ok(addr_space) => {
+                                    addr_space.munmap(callee_responsible, unpin, token)
+                                }
+                                Err(error) => Err(error),
+                            };
+                            match unmap_result {
+                                Ok(res) => handle_notify_files(res, token),
+                                Err(error) => {
+                                    close_descriptions(to_close, token);
+                                    return Err(error);
+                                }
+                            }
                         }
                     }
                 },
@@ -1024,9 +1037,7 @@ impl UserInner {
             }
         }
 
-        for fd in to_close {
-            let _ = fd.try_close(token);
-        }
+        close_descriptions(to_close, token);
         Ok(())
     }
 
