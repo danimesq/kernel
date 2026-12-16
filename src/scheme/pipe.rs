@@ -14,7 +14,7 @@ use crate::{
     sync::{CleanLockToken, Mutex, RwLock, WaitCondition, L1},
     syscall::{
         data::Stat,
-        error::{Error, Result, EAGAIN, EBADF, EINTR, EINVAL, ENOENT, EPIPE},
+        error::{Error, Result, EAGAIN, EBADF, EINTR, EINVAL, EMFILE, ENOENT, EPIPE},
         flag::{EventFlags, EVENT_ERR, EVENT_HUP, EVENT_READ, EVENT_WRITE, MODE_FIFO, O_NONBLOCK},
         usercopy::{UserSliceRo, UserSliceRw, UserSliceWo},
     },
@@ -40,6 +40,14 @@ const MAX_QUEUE_SIZE: usize = 65536;
 // In almost all places where Rust (and LLVM) uses pointers, they are limited to nonnegative isize,
 // so this is fine.
 const WRITE_NOT_READ_BIT: usize = 1;
+
+// Pipe FD writes are all-or-nothing: SYS_FDWRITE reports the full submitted
+// count on success, so accepting only a prefix would silently lose the tail.
+fn fd_batch_fits(queue_len: usize, batch_len: usize) -> bool {
+    queue_len
+        .checked_add(batch_len)
+        .is_some_and(|new_len| new_len <= crate::context::CONTEXT_MAX_FILES)
+}
 
 fn from_raw_id(id: usize) -> (bool, usize) {
     (id & WRITE_NOT_READ_BIT != 0, id & !WRITE_NOT_READ_BIT)
@@ -409,54 +417,57 @@ impl KernelScheme for PipeScheme {
         let (is_write_not_read, key) = from_raw_id(id);
 
         if !is_write_not_read {
+            close_descriptions(descs, token);
             return Err(Error::new(EBADF));
         }
         let pipe = match Self::get_pipe(key, token) {
-            Ok(p) => p,
-            Err(e) => {
-                return Err(e);
+            Ok(pipe) => pipe,
+            Err(error) => {
+                close_descriptions(descs, token);
+                return Err(error);
             }
         };
 
+        if descs.len() > crate::context::CONTEXT_MAX_FILES {
+            close_descriptions(descs, token);
+            return Err(Error::new(EMFILE));
+        }
+
         loop {
-            let vec = pipe.fd_queue.lock(token.token());
-            let (mut vec, mut token) = vec.into_split();
+            let queue = pipe.fd_queue.lock(token.token());
+            let (mut queue, mut lock_token) = queue.into_split();
 
             if !pipe.reader_is_alive.load(Ordering::Relaxed) {
+                drop(queue);
+                drop(lock_token);
+                close_descriptions(descs, token);
                 return Err(Error::new(EPIPE));
             }
             if descs.is_empty() {
                 return Ok(0);
             }
 
-            let before_len = vec.len();
+            if fd_batch_fits(queue.len(), descs.len()) {
+                let fds_written = descs.len();
+                queue.extend(descs.drain(..));
 
-            for desc in descs.drain(..) {
-                if vec.len() < crate::context::CONTEXT_MAX_FILES {
-                    vec.push_back(desc);
-                } else {
-                    break;
-                }
-            }
-
-            let fds_written = vec.len() - before_len;
-
-            if fds_written > 0 {
                 event::trigger_locked(
                     GlobalSchemes::Pipe.scheme_id(),
                     key,
                     EVENT_READ,
-                    token.token(),
+                    lock_token.token(),
                 );
-                pipe.read_condition.notify_locked(token.token());
+                pipe.read_condition.notify_locked(lock_token.token());
 
                 return Ok(fds_written);
             }
 
             if !pipe
                 .write_condition
-                .wait(vec, "PipeWrite::write", &mut token)
+                .wait(queue, "PipeWrite::write", &mut lock_token)
             {
+                drop(lock_token);
+                close_descriptions(descs, token);
                 return Err(Error::new(EINTR));
             }
         }
