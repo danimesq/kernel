@@ -1237,17 +1237,31 @@ impl UserInner {
         token: &mut CleanLockToken,
     ) -> Result<usize> {
         let num_fds = descs.len();
-        match self
-            .states
-            .lock(token.token())
-            .get_mut(request_id)
-            .ok_or(Error::new(EINVAL))?
-        {
-            &mut State::Waiting { ref mut fds, .. } => *fds = descs,
-            _ => return Err(Error::new(ENOENT)),
+        let mut descs = descs;
+        let result = {
+            let mut states = self.states.lock(token.token());
+            match states.get_mut(request_id) {
+                Some(State::Waiting { fds, .. }) => {
+                    // MoveFd replaces the pending request's descriptor set.
+                    // Close the displaced set after releasing the state lock.
+                    Ok(mem::replace(fds, mem::take(&mut descs)))
+                }
+                Some(_) => Err(Error::new(ENOENT)),
+                None => Err(Error::new(EINVAL)),
+            }
         };
 
-        Ok(num_fds)
+        // On rejection descs still contains the incoming batch; on success it
+        // is empty because ownership moved into State::Waiting.
+        close_descriptions(descs, token);
+
+        match result {
+            Ok(replaced) => {
+                close_descriptions(replaced, token);
+                Ok(num_fds)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     pub fn call_fdread(
