@@ -3426,7 +3426,9 @@ mod page_flags_width_tests {
         GrantInfo {
             page_count: 1,
             flags,
-            mapped: true,
+            // This helper only compares metadata. It does not own a live
+            // mapping, so the synthetic GrantInfo must not claim to be mapped.
+            mapped: false,
             provider: Provider::Allocated {
                 cow_file_ref: None,
                 phys_contiguous: false,
