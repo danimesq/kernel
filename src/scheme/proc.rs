@@ -1035,28 +1035,29 @@ impl KernelScheme for ProcScheme {
             Some(target_fd) => match usize::try_from(*target_fd) {
                 Ok(target_fd) => target_fd,
                 Err(_) => {
-                    for file in descs {
-                        let _ = file.close(token);
+                    for description in descs {
+                        let _ = (context::file::FileDescriptor { description }).close(token);
                     }
                     return Err(Error::new(EBADFD));
                 }
             },
             None => {
-                for file in descs {
-                    let _ = file.close(token);
+                for description in descs {
+                    let _ = (context::file::FileDescriptor { description }).close(token);
                 }
                 return Err(Error::new(EINVAL));
             }
         };
 
         let mut descriptions = descs.into_iter();
-        let Some(file) = descriptions.next() else {
+        let Some(description) = descriptions.next() else {
             return Err(Error::new(EINVAL));
         };
+        let file = context::file::FileDescriptor { description };
         // This operation consumes one descriptor. Close any unexpected extras
         // instead of silently dropping their scheme-local handles.
-        for extra in descriptions {
-            let _ = extra.close(token);
+        for description in descriptions {
+            let _ = (context::file::FileDescriptor { description }).close(token);
         }
 
         if let Some(old_file) = {
