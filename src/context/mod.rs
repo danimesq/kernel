@@ -376,11 +376,15 @@ pub fn spawn(
     #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
     if consume_spawn_failpoint(1) {
         let debug_id = context.debug_id;
+        let free_before = crate::memory::free_frames();
+        let used_before = crate::memory::used_frames();
         drop(context);
+        let free_after = crate::memory::free_frames();
+        let used_after = crate::memory::used_frames();
         let contexts_after = contexts(token.downgrade()).len();
         println!(
-            "ARMV7: CONTEXT SPAWN FAILPOINT CLEAN stage=1 id={} contexts_before={} contexts_after={}",
-            debug_id, contexts_before, contexts_after
+            "ARMV7: CONTEXT SPAWN FAILPOINT CLEAN stage=1 id={} contexts_before={} contexts_after={} free_before={} free_after={} used_before={} used_after={}",
+            debug_id, contexts_before, contexts_after, free_before, free_after, used_before, used_after
         );
         return Err(Error::new(ENOMEM));
     }
@@ -391,11 +395,15 @@ pub fn spawn(
     #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
     if consume_spawn_failpoint(2) {
         let debug_id = context.debug_id;
+        let free_before = crate::memory::free_frames();
+        let used_before = crate::memory::used_frames();
         drop(context);
+        let free_after = crate::memory::free_frames();
+        let used_after = crate::memory::used_frames();
         let contexts_after = contexts(token.downgrade()).len();
         println!(
-            "ARMV7: CONTEXT SPAWN FAILPOINT CLEAN stage=2 id={} contexts_before={} contexts_after={}",
-            debug_id, contexts_before, contexts_after
+            "ARMV7: CONTEXT SPAWN FAILPOINT CLEAN stage=2 id={} contexts_before={} contexts_after={} free_before={} free_after={} used_before={} used_after={}",
+            debug_id, contexts_before, contexts_after, free_before, free_after, used_before, used_after
         );
         return Err(Error::new(ENOMEM));
     }
@@ -412,13 +420,17 @@ pub fn spawn(
     #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
     if consume_spawn_failpoint(3) {
         let debug_id = context_lock.read(token.token()).debug_id;
+        let free_before = crate::memory::free_frames();
+        let used_before = crate::memory::used_frames();
         let removed = remove_unstarted_context(&context_lock, token);
         drop(context_ref);
         drop(context_lock);
+        let free_after = crate::memory::free_frames();
+        let used_after = crate::memory::used_frames();
         let contexts_after = contexts(token.downgrade()).len();
         println!(
-            "ARMV7: CONTEXT SPAWN FAILPOINT CLEAN stage=3 id={} registry_removed={} contexts_before={} contexts_after={}",
-            debug_id, removed, contexts_before, contexts_after
+            "ARMV7: CONTEXT SPAWN FAILPOINT CLEAN stage=3 id={} registry_removed={} contexts_before={} contexts_after={} free_before={} free_after={} used_before={} used_after={}",
+            debug_id, removed, contexts_before, contexts_after, free_before, free_after, used_before, used_after
         );
         return Err(Error::new(ENOMEM));
     }

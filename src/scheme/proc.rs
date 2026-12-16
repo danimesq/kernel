@@ -349,13 +349,18 @@ impl ProcScheme {
                         #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
                         if FAIL_NEXT_CONTEXT_PUBLISH.swap(false, AtomicOrdering::AcqRel) {
                             let debug_id = context.read(token.token()).debug_id;
+                            let free_before = crate::memory::free_frames();
+                            let used_before = crate::memory::used_frames();
                             let removed = context::remove_unstarted_context(&context, token);
                             drop(context);
+                            let free_after = crate::memory::free_frames();
+                            let used_after = crate::memory::used_frames();
                             let contexts_after = context::contexts(token.downgrade()).len();
                             let handles_after = HANDLES.read(token.token()).len();
                             println!(
-                                "ARMV7: PROC CONTEXT HANDLE PUBLISH FAILPOINT CLEAN id={} registry_removed={} handles_before={} handles_after={} contexts_before={} contexts_after={}",
-                                debug_id, removed, handles_before, handles_after, contexts_before, contexts_after
+                                "ARMV7: PROC CONTEXT HANDLE PUBLISH FAILPOINT CLEAN id={} registry_removed={} handles_before={} handles_after={} contexts_before={} contexts_after={} free_before={} free_after={} used_before={} used_after={}",
+                                debug_id, removed, handles_before, handles_after, contexts_before, contexts_after,
+                                free_before, free_after, used_before, used_after
                             );
                             return Err(Error::new(ENOMEM));
                         }
@@ -582,11 +587,16 @@ impl KernelScheme for ProcScheme {
                     let debug_id = context.read(token.token()).debug_id;
                     #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
                     let contexts_before = context::contexts(token.downgrade()).len();
+                    #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+                    let free_before = crate::memory::free_frames();
+                    #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+                    let used_before = crate::memory::used_frames();
 
                     if context::remove_unstarted_context(&context, token) {
                         #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+                        let contexts_after = context::contexts(token.downgrade()).len();
+                        #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
                         {
-                            let contexts_after = context::contexts(token.downgrade()).len();
                             println!(
                                 "ARMV7: UNSCHEDULED CONTEXT REMOVED id={} contexts_before={} contexts_after={} handles_before={} handles_after={}",
                                 debug_id, contexts_before, contexts_after, handles_before, handles_after
@@ -594,7 +604,15 @@ impl KernelScheme for ProcScheme {
                         }
                         drop(context);
                         #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
-                        println!("ARMV7: UNSCHEDULED CONTEXT HANDLE RELEASED");
+                        {
+                            let free_after = crate::memory::free_frames();
+                            let used_after = crate::memory::used_frames();
+                            println!(
+                                "ARMV7: UNSCHEDULED CONTEXT RECLAIMED id={} free_before={} free_after={} used_before={} used_after={}",
+                                debug_id, free_before, free_after, used_before, used_after
+                            );
+                            println!("ARMV7: UNSCHEDULED CONTEXT HANDLE RELEASED");
+                        }
                     }
                 }
             }
