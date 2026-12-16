@@ -1,5 +1,5 @@
 use alloc::{collections::VecDeque, sync::Arc, vec::Vec};
-use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use core::{mem, sync::atomic::{AtomicBool, AtomicUsize, Ordering}};
 
 use syscall::{data::GlobalSchemes, CallFlags};
 
@@ -174,6 +174,16 @@ impl KernelScheme for PipeScheme {
         }
 
         if let Some(pipe) = Arc::into_inner(pipe) {
+            // A pipe may own descriptors queued by SYS_FDWRITE. Dropping the
+            // VecDeque would only drop Arc references and skip scheme detach/
+            // close notifications. Explicitly close every queued descriptor
+            // when the final endpoint destroys the pipe.
+            let queued_descriptors = {
+                let mut queue = pipe.fd_queue.lock(token.token());
+                mem::take(&mut *queue)
+            };
+            close_descriptions(queued_descriptors, token);
+
             {
                 pipe.read_condition.into_drop(token);
             }
@@ -547,7 +557,51 @@ pub struct Pipe {
 
 #[cfg(test)]
 mod tests {
-    use super::fd_batch_fits;
+    use super::{fd_batch_fits, pipe, PipeScheme};
+    use crate::{
+        context::file::{close_observer, FileDescription, InternalFlags, KernelSchemeRef},
+        scheme::{KernelScheme, KernelSchemes},
+        sync::{CleanLockToken, RwLock, L6},
+    };
+    use alloc::sync::Arc;
+    use syscall::{data::GlobalSchemes, CallFlags};
+
+    #[test]
+    fn final_pipe_endpoint_closes_queued_descriptors() {
+        let mut token = unsafe { CleanLockToken::new() };
+        let time = KernelSchemes::Global(GlobalSchemes::Time);
+        let number = time.scheme_root(&mut token).expect("Time root");
+
+        let description = Arc::new(RwLock::<L6, _>::new(FileDescription {
+            offset: 0,
+            scheme_ref: KernelSchemeRef::Global(GlobalSchemes::Time),
+            number,
+            flags: 0,
+            internal_flags: InternalFlags::NOTIFY_ON_NEXT_DETACH,
+        }));
+        let _observer = close_observer::watch(&description);
+        let queued_description = Arc::clone(&description);
+        drop(description);
+
+        let (reader, writer) = pipe(&mut token).expect("create pipe");
+        PipeScheme
+            .kfdwrite(
+                writer,
+                alloc::vec![queued_description],
+                CallFlags::empty(),
+                &[],
+                &mut token,
+            )
+            .expect("queue descriptor");
+
+        PipeScheme.close(reader, &mut token).expect("close reader");
+        assert_eq!(close_observer::snapshot(), (0, 0, 0, 0, 0, 0));
+
+        PipeScheme.close(writer, &mut token).expect("close final writer");
+        assert_eq!(close_observer::snapshot(), (1, 1, 1, 1, 1, 1));
+    }
+
+    use super::fd_batch_fits as _fd_batch_fits_anchor;
 
     #[test]
     fn fd_batch_capacity_is_checked_for_the_entire_batch() {
