@@ -164,3 +164,80 @@ At the time this checkpoint was prepared, the current M3 branch's latest commit 
 ## Continuation prompt
 
 For a fresh conversation, continue from branch `audit/fd-transfer-error-cleanup-20261216` in `danimesq/kernel`. Start by reading this document and inspecting the branch HEAD. The source tree must remain unchanged until the current ownership and error-path findings are revalidated. Continue the FD-transfer orphan-handle audit and the existing Proc creation/configuration failpoint work. Preserve the fixes already present in the M3 branch, add focused regression coverage, run the relevant host/feature/ARMv7/QEMU tests, and commit each verified change. Do not redo the ARMv7 port or claim any unverified test result.
+
+
+## Execution update after the 2026-12-16 05:50 BRT checkpoint
+
+The status and findings above preserve the exact state at the original checkpoint. The following source changes were subsequently committed to this same audit branch. They supersede the earlier statements that no source changes had been made; those statements remain historically accurate for the checkpoint itself.
+
+### Implemented source changes
+
+1. **Default and missing UserScheme targets**
+   - The default KernelScheme FD-write rejection now explicitly closes the incoming descriptor batch before returning EOPNOTSUPP.
+   - UserScheme now closes the batch before returning EBADF when its user-scheme instance no longer exists.
+
+2. **Proc FD transfer**
+   - Replaced the unchecked HANDLES lookup and unwrap with a checked lookup.
+   - Missing handles and handles of the wrong kind now return EBADF and close the incoming descriptions.
+   - Cleanup occurs after releasing the HANDLES read guard because scheme close can re-enter ProcScheme.
+
+3. **UserScheme request lifecycle**
+   - Failed request-ID conversion removes the Placeholder inserted into the state slab.
+   - Failure to allocate a request ID closes the descriptor batch before returning.
+   - Malformed MoveFd metadata, unknown verbs, invalid request IDs, missing request states, and non-Waiting states now close rejected incoming descriptions.
+   - A successful MoveFd transfers the incoming batch into State::Waiting and closes any previous batch displaced by that replacement.
+   - Respond paths now explicitly close request descriptors rather than relying on dropping Arc values. They also close a returned Response::Fd when the tag/state is invalid or the original caller has disappeared.
+   - The orphaned response cleanup is performed after releasing the state lock, including when unmapping callee-owned memory fails.
+
+4. **Pipe FD queue**
+   - Wrong endpoints, missing pipes, oversized batches, dead readers, and interrupted waits now close descriptors that were not accepted.
+   - FD queue insertion is now all-or-nothing. The writer waits until the entire batch fits instead of draining a prefix and silently dropping the tail. Oversized batches return EMFILE.
+   - Added a focused unit test for exact-fit, over-capacity, and integer-overflow cases in the pure capacity predicate. This test has been added but has not yet been executed.
+
+5. **Generic call and FD transfer syscalls**
+   - call_normal now validates every FD and verifies that all descriptors refer to the same scheme before changing the caller's file table. With CONSUME, it removes the validated batch atomically and explicitly closes the consumed descriptors after dispatch, whether the scheme call succeeds or fails.
+   - call_fdwrite now explicitly closes a moved/cloned batch rejected by the FD_EXCLUSIVE check before returning EBUSY. The syscall ABI defines ordinary sendfd as moving descriptors out of the sender's table; CLONE is the mode that preserves them. The chosen behavior is therefore consume-on-failed-exclusive, with explicit close/detach handling rather than silently dropping references or trying to restore moved descriptors.
+
+### Commits created during this continuation
+
+All commits below are on audit/fd-transfer-error-cleanup-20261216:
+
+| Area | Commit |
+| --- | --- |
+| KernelScheme defaults and missing UserScheme target | 84295cee580f7d2da935369707d871f82ca489c6 |
+| Proc checked handle lookup and rejection cleanup | 14f742d30fff4694befb26ff3b64fa4a7bafeb48 |
+| UserScheme request-ID setup cleanup | f43c834a69712b898b72b5d597303386101d1ad1 |
+| UserScheme response and descriptor cleanup | f55e7d5dd2cf5270f4108e7cf1c3bd3f6418060f |
+| UserScheme malformed MoveFd metadata cleanup | ad7f88931bcd3f3e4d05f4fad5b33f07990400ae |
+| UserScheme unsupported FD-write verb cleanup | 110de92905d32935941f265ab8986dc63e38d9a0 |
+| UserScheme rejected/replaced MoveFd batch cleanup | 77a139262a9a00bcedc0fd56ba9c6f9635385ba7 |
+| Pipe all-or-nothing FD queue insertion | 85901e226ca83d8217a36424aeb2d36f47c58f85 |
+| Atomic CONSUME validation and cleanup | 14f2179eb12a7ea0da2cece82ac1430a524195d0 |
+| FD_EXCLUSIVE rejection cleanup | ae36bceea00d6866002ac56cbdf92c320d4fce3b |
+| Pipe FD batch-capacity unit test | 734a1a8b3c036da5e9e89d8ad037a45e4add729d |
+| UserScheme stale-response FD cleanup | c5e29f5971cc933ed0b3dee376be2dc6a9eba3f3 |
+| UserScheme orphaned-response cleanup on unmap error | 7fb751c4605e6aa4fb155d6ddec329d802f95ad8 |
+
+The original documentation-only checkpoint commits remain intact. No rebase or merge against main was performed.
+
+### Validation boundary
+
+- The changed files were re-fetched from the audit branch after updates for source-level review.
+- No Rust formatter, compiler, host test, ARMv7 build, QEMU run, or runtime failpoint scenario has been executed in this continuation.
+- The new pipe predicate test is present but is not test evidence until executed.
+- No pull request was opened. The existing ARMv7 workflow is configured for pull_request and workflow_dispatch; the available GitHub actions in this session do not expose a workflow-dispatch operation.
+- Therefore, none of these source changes should yet be described as compiling or passing tests.
+
+### Remaining work before calling this audit complete
+
+1. Run rustfmt and compile the kernel with the host configuration; fix any syntax, type, lifetime, or lint issues found.
+2. Execute the kernel host tests, including the new pipe capacity test.
+3. Add regression tests with scheme close/detach counters for the Proc, UserScheme, Pipe, FD_EXCLUSIVE, and CONSUME error paths. The current pipe test covers only the pure capacity predicate and does not prove descriptor cleanup.
+4. Re-audit UserInner state teardown and caller-death races, especially any State::Responded value that may outlive a caller after response publication.
+5. Re-run the existing Proc creation/address-space configuration failpoints and record HANDLES counts, context registry counts, address-space Arc counts, and allocator counters before and after repeated failures.
+6. Run ARMv7 syscall/RMM/kernel checks, ELF validation, and the paired QEMU acceptance path. Keep single-core QEMU evidence separate from SMP and physical-H3 claims.
+7. Inspect the final complete diff and record the exact tested commit SHA and workflow evidence. Do not open a PR or claim validation until that evidence exists.
+
+### Updated continuation prompt
+
+Continue on danimesq/kernel branch audit/fd-transfer-error-cleanup-20261216. Read this document first, inspect the current branch HEAD and the full diff, then run formatting and compilation before adding more changes. Preserve the commits already on this branch. Fix any compiler findings, add descriptor close-count regression coverage for the remaining error paths, inspect UserInner state teardown/caller-death races, then resume the Proc creation/configuration failpoint campaign. Do not claim tests or runtime acceptance that have not actually been executed.
