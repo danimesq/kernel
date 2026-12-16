@@ -30,6 +30,8 @@ use alloc::{
     sync::{Arc, Weak},
     vec::Vec,
 };
+#[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+use core::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use core::{
     mem::size_of,
     num::NonZeroUsize,
@@ -42,8 +44,6 @@ use hashbrown::{
     HashMap,
 };
 use syscall::{data::GlobalSchemes, CpuSet, Error, NumaMemoryPolicy};
-#[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
-use core::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 
 fn read_from(dst: UserSliceWo, src: &[u8], offset: u64) -> Result<usize> {
     let avail_src = usize::try_from(offset)
@@ -335,7 +335,8 @@ impl ProcScheme {
                                     let stage = context::take_spawn_failpoint_hit();
                                     if stage != 0 {
                                         let handles_after = HANDLES.read(token.token()).len();
-                                        let contexts_after = context::contexts(token.downgrade()).len();
+                                        let contexts_after =
+                                            context::contexts(token.downgrade()).len();
                                         println!(
                                             "ARMV7: PROC CREATE FAILPOINT HANDLE TABLE CLEAN stage={} handles_before={} handles_after={} contexts_before={} contexts_after={}",
                                             stage, handles_before, handles_after, contexts_before, contexts_after

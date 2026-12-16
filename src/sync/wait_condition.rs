@@ -54,12 +54,7 @@ impl WaitCondition {
 
     /// Wait until notified. Unlocks guard when blocking is ready. Returns false if resumed by a signal or the notify_signal function.
     /// SAFETY: Caller MUST ensure the given token is coming from the guard. There is no compiler check to do it.
-    pub fn wait<T>(
-        &self,
-        guard: T,
-        reason: &'static str,
-        token: &mut LockToken<'_, L1>,
-    ) -> bool {
+    pub fn wait<T>(&self, guard: T, reason: &'static str, token: &mut LockToken<'_, L1>) -> bool {
         let mut token = token.downgrade();
         self.wait_inner(guard, reason, &mut token)
     }

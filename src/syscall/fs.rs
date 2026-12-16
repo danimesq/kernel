@@ -300,49 +300,48 @@ fn call_normal(
     }
 
     let consume = flags.contains(CallFlags::CONSUME);
-    let (scheme, nums, target_file, consumed_files) =
-        with_current_ctx(token, |context, token| {
-            let mut nums = arrayvec::ArrayVec::<_, 2>::new();
-            let mut scheme = None;
-            let mut target_file = None;
-            let mut handles_to_remove = Vec::new();
+    let (scheme, nums, target_file, consumed_files) = with_current_ctx(token, |context, token| {
+        let mut nums = arrayvec::ArrayVec::<_, 2>::new();
+        let mut scheme = None;
+        let mut target_file = None;
+        let mut handles_to_remove = Vec::new();
 
-            // Validate every descriptor and scheme association before changing
-            // the file table. This prevents a bad later FD from consuming an
-            // earlier one.
-            for &raw_fd in fds {
-                let fd = FileHandle::from(raw_fd);
-                let file = context.get_file(fd, token).ok_or(Error::new(EBADF))?;
-                let desc = file.description.read(token.token());
-                let current_scheme = desc.scheme_ref.upgrade()?;
+        // Validate every descriptor and scheme association before changing
+        // the file table. This prevents a bad later FD from consuming an
+        // earlier one.
+        for &raw_fd in fds {
+            let fd = FileHandle::from(raw_fd);
+            let file = context.get_file(fd, token).ok_or(Error::new(EBADF))?;
+            let desc = file.description.read(token.token());
+            let current_scheme = desc.scheme_ref.upgrade()?;
 
-                if let Some(existing_scheme) = &scheme {
-                    if !desc.scheme_ref.same_ref_as(existing_scheme) {
-                        return Err(Error::new(EXDEV));
-                    }
-                } else {
-                    scheme = Some(current_scheme);
+            if let Some(existing_scheme) = &scheme {
+                if !desc.scheme_ref.same_ref_as(existing_scheme) {
+                    return Err(Error::new(EXDEV));
                 }
-
-                nums.push(desc.number);
-                if target_file.is_none() {
-                    target_file = Some(Arc::clone(&file.description));
-                }
-                if consume {
-                    handles_to_remove.push(fd);
-                }
+            } else {
+                scheme = Some(current_scheme);
             }
 
-            let scheme = scheme.ok_or(Error::new(EBADF))?;
-            let consumed_files = if consume {
-                context.bulk_remove_files(&handles_to_remove, token)?
-            } else {
-                Vec::new()
-            };
-            let target_file = target_file.ok_or(Error::new(EBADF))?;
+            nums.push(desc.number);
+            if target_file.is_none() {
+                target_file = Some(Arc::clone(&file.description));
+            }
+            if consume {
+                handles_to_remove.push(fd);
+            }
+        }
 
-            Ok((scheme, nums, target_file, consumed_files))
-        })?;
+        let scheme = scheme.ok_or(Error::new(EBADF))?;
+        let consumed_files = if consume {
+            context.bulk_remove_files(&handles_to_remove, token)?
+        } else {
+            Vec::new()
+        };
+        let target_file = target_file.ok_or(Error::new(EBADF))?;
+
+        Ok((scheme, nums, target_file, consumed_files))
+    })?;
 
     let result = if flags.contains(CallFlags::STD_FS) {
         scheme.translate_std_fs_call(

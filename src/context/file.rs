@@ -206,8 +206,7 @@ pub(crate) mod close_observer {
             if owner.is_none() {
                 *owner = Some(Box::new(PercpuBlock::init(LogicalCpuId::new(0))));
             }
-            let ptr = owner.as_ref().expect("mock percpu installed").as_ref()
-                as *const PercpuBlock;
+            let ptr = owner.as_ref().expect("mock percpu installed").as_ref() as *const PercpuBlock;
             PercpuBlock::set_mock_current(ptr);
         });
     }

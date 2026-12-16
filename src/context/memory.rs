@@ -83,7 +83,8 @@ fn clean_invalidate_dma_linear_alias(base: Frame, page_count: usize) {
             for offset in (0..PAGE_SIZE).step_by(line_size) {
                 let address = page_alias
                     .checked_add(offset)
-                    .expect("DMA cache-maintenance address overflow") as u32;
+                    .expect("DMA cache-maintenance address overflow")
+                    as u32;
                 // DCCIMVAC: clean and invalidate by MVA to the point of coherency.
                 core::arch::asm!(
                     "mcr p15, 0, {address}, c7, c14, 1",
@@ -92,11 +93,7 @@ fn clean_invalidate_dma_linear_alias(base: Frame, page_count: usize) {
                 );
             }
         }
-        core::arch::asm!(
-            "dsb sy",
-            "isb",
-            options(nostack, preserves_flags)
-        );
+        core::arch::asm!("dsb sy", "isb", options(nostack, preserves_flags));
     }
 }
 

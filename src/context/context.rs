@@ -308,7 +308,10 @@ impl Context {
             preempt_locks: 0,
 
             #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
-            drop_observer: ContextDropObserver { debug_id, addr_space: None },
+            drop_observer: ContextDropObserver {
+                debug_id,
+                addr_space: None,
+            },
         };
         cpu_stats::add_context();
         Ok(this)

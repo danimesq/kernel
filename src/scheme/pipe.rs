@@ -1,5 +1,8 @@
 use alloc::{collections::VecDeque, sync::Arc, vec::Vec};
-use core::{mem, sync::atomic::{AtomicBool, AtomicUsize, Ordering}};
+use core::{
+    mem,
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+};
 
 use syscall::{data::GlobalSchemes, CallFlags};
 
@@ -471,9 +474,10 @@ impl KernelScheme for PipeScheme {
                 return Ok(fds_written);
             }
 
-            let interrupted = !pipe
-                .write_condition
-                .wait(queue, "PipeWrite::write", &mut lock_token);
+            let interrupted =
+                !pipe
+                    .write_condition
+                    .wait(queue, "PipeWrite::write", &mut lock_token);
             if interrupted {
                 drop(lock_token);
                 return close_interrupted_fdwrite_batch(descs, token);
@@ -535,7 +539,10 @@ impl KernelScheme for PipeScheme {
 
             if !pipe.writer_is_alive.load(Ordering::SeqCst) {
                 return Ok(0);
-            } else if !pipe.read_condition.wait(vec, "PipeRead::read", &mut lock_token) {
+            } else if !pipe
+                .read_condition
+                .wait(vec, "PipeRead::read", &mut lock_token)
+            {
                 return Err(Error::new(EINTR));
             }
         }
@@ -601,7 +608,9 @@ mod tests {
         PipeScheme.close(reader, &mut token).expect("close reader");
         assert_eq!(close_observer::snapshot(), (0, 0, 0, 0, 0, 0));
 
-        PipeScheme.close(writer, &mut token).expect("close final writer");
+        PipeScheme
+            .close(writer, &mut token)
+            .expect("close final writer");
         assert_eq!(close_observer::snapshot(), (1, 1, 1, 1, 1, 1));
         drop(held_pipe);
     }
@@ -623,17 +632,15 @@ mod tests {
 
         let (reader, writer) = pipe(&mut token).expect("create pipe");
         PipeScheme.close(reader, &mut token).expect("close reader");
-        assert!(
-            PipeScheme
-                .kfdwrite(
-                    writer,
-                    alloc::vec![description],
-                    CallFlags::empty(),
-                    &[],
-                    &mut token,
-                )
-                .is_err()
-        );
+        assert!(PipeScheme
+            .kfdwrite(
+                writer,
+                alloc::vec![description],
+                CallFlags::empty(),
+                &[],
+                &mut token,
+            )
+            .is_err());
         assert_eq!(close_observer::snapshot(), (1, 1, 1, 1, 1, 1));
 
         PipeScheme.close(writer, &mut token).expect("close final writer");
@@ -653,20 +660,19 @@ mod tests {
             internal_flags: InternalFlags::NOTIFY_ON_NEXT_DETACH,
         }));
         let _observer = close_observer::watch(&description);
-        let submitted = alloc::vec![Arc::clone(&description); crate::context::CONTEXT_MAX_FILES + 1];
+        let submitted =
+            alloc::vec![Arc::clone(&description); crate::context::CONTEXT_MAX_FILES + 1];
 
         let (reader, writer) = pipe(&mut token).expect("create pipe");
         assert_eq!(
-            PipeScheme.kfdwrite(writer, submitted, CallFlags::empty(), &[], &mut token)
+            PipeScheme
+                .kfdwrite(writer, submitted, CallFlags::empty(), &[], &mut token)
                 .unwrap_err()
                 .errno,
             syscall::error::EMFILE
         );
         let count = crate::context::CONTEXT_MAX_FILES + 1;
-        assert_eq!(
-            close_observer::snapshot(),
-            (count, count, count, 2, 0, 0)
-        );
+        assert_eq!(close_observer::snapshot(), (count, count, count, 2, 0, 0));
 
         crate::context::file::FileDescriptor { description }
             .close(&mut token)
@@ -695,11 +701,8 @@ mod tests {
         }));
         let _observer = close_observer::watch(&description);
 
-        let error = super::close_interrupted_fdwrite_batch(
-            alloc::vec![description],
-            &mut token,
-        )
-        .unwrap_err();
+        let error = super::close_interrupted_fdwrite_batch(alloc::vec![description], &mut token)
+            .unwrap_err();
         assert_eq!(error.errno, syscall::error::EINTR);
         assert_eq!(close_observer::snapshot(), (1, 1, 1, 1, 1, 1));
     }

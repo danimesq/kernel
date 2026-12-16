@@ -76,8 +76,7 @@ fn metadata_to_usize(value: u64, max_value: u64) -> Result<usize> {
 }
 
 fn parse_scheme_socket_call(raw: u64, max_value: u64) -> Result<SchemeSocketCall> {
-    SchemeSocketCall::try_from_raw(metadata_to_usize(raw, max_value)?)
-        .ok_or(Error::new(EINVAL))
+    SchemeSocketCall::try_from_raw(metadata_to_usize(raw, max_value)?).ok_or(Error::new(EINVAL))
 }
 
 impl Response {
@@ -1278,7 +1277,7 @@ impl UserInner {
             _ => {
                 close_descriptions(descs, token);
                 Err(Error::new(EINVAL))
-            },
+            }
         }
     }
 
@@ -2168,14 +2167,10 @@ impl KernelScheme for UserScheme {
         }
         let ctx = { context::current().read(token.token()).caller_ctx() };
         let len = payload.len() / size_of::<usize>();
-        let metadata_arg0 = metadata_to_usize(
-            metadata.first().copied().unwrap_or(0),
-            usize::MAX as u64,
-        )?;
-        let metadata_arg1 = metadata_to_usize(
-            metadata.get(1).copied().unwrap_or(0),
-            usize::MAX as u64,
-        )?;
+        let metadata_arg0 =
+            metadata_to_usize(metadata.first().copied().unwrap_or(0), usize::MAX as u64)?;
+        let metadata_arg1 =
+            metadata_to_usize(metadata.get(1).copied().unwrap_or(0), usize::MAX as u64)?;
         let res = inner.call(
             ctx,
             Vec::new(),
@@ -2261,7 +2256,9 @@ mod fd_metadata_tests {
     };
     use crate::{
         context::{
-            file::{close_observer, FileDescription, FileDescriptor, InternalFlags, KernelSchemeRef},
+            file::{
+                close_observer, FileDescription, FileDescriptor, InternalFlags, KernelSchemeRef,
+            },
             memory::PageSpan,
         },
         scheme::{KernelSchemes, SchemeExt},
@@ -2270,7 +2267,9 @@ mod fd_metadata_tests {
     use alloc::sync::Arc;
     use syscall::data::GlobalSchemes;
 
-    fn time_description(token: &mut CleanLockToken) -> Arc<crate::context::file::LockedFileDescription> {
+    fn time_description(
+        token: &mut CleanLockToken,
+    ) -> Arc<crate::context::file::LockedFileDescription> {
         let scheme = KernelSchemes::Global(GlobalSchemes::Time);
         let number = scheme.scheme_root(token).expect("Time scheme root");
         Arc::new(RwLock::<L6, _>::new(FileDescription {
@@ -2300,11 +2299,8 @@ mod fd_metadata_tests {
         let first = time_description(&mut token);
         let _observer = close_observer::watch(&first);
 
-        Response::MultipleFds(Some(alloc::vec![
-            Arc::clone(&first),
-            Arc::clone(&first),
-        ]))
-        .close_owned_descriptors(&mut token);
+        Response::MultipleFds(Some(alloc::vec![Arc::clone(&first), Arc::clone(&first),]))
+            .close_owned_descriptors(&mut token);
 
         assert_eq!(close_observer::snapshot(), (2, 2, 2, 2, 0, 0));
         FileDescriptor { description: first }
@@ -2328,9 +2324,9 @@ mod fd_metadata_tests {
                 context: alloc::sync::Weak::new(),
                 fds: alloc::vec![Arc::clone(&description)],
                 callee_responsible: PageSpan::new(
-                    crate::memory::Page::containing_address(
-                        crate::memory::VirtualAddress::new(crate::memory::PAGE_SIZE),
-                    ),
+                    crate::memory::Page::containing_address(crate::memory::VirtualAddress::new(
+                        crate::memory::PAGE_SIZE,
+                    )),
                     1,
                 ),
                 canceling: false,
