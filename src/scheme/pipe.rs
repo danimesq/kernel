@@ -582,6 +582,10 @@ mod tests {
         drop(description);
 
         let (reader, writer) = pipe(&mut token).expect("create pipe");
+        // Keep an in-flight operation's Arc alive across final endpoint close.
+        // The queued descriptors must be drained even when Arc::into_inner
+        // cannot take ownership of the Pipe yet.
+        let held_pipe = PipeScheme::get_pipe(reader, &mut token).expect("hold pipe Arc");
         PipeScheme
             .kfdwrite(
                 writer,
@@ -597,6 +601,7 @@ mod tests {
 
         PipeScheme.close(writer, &mut token).expect("close final writer");
         assert_eq!(close_observer::snapshot(), (1, 1, 1, 1, 1, 1));
+        drop(held_pipe);
     }
 
     #[test]
