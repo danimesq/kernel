@@ -690,7 +690,7 @@ mod fd_ownership_tests {
             close_observer, FileDescription, FileDescriptor, InternalFlags, KernelSchemeRef,
             LockedFileDescription,
         },
-        scheme::{KernelScheme, KernelSchemes},
+        scheme::KernelSchemes,
         sync::{CleanLockToken, RwLock, L6},
     };
     use alloc::sync::Arc;
