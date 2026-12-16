@@ -171,7 +171,7 @@ impl KernelScheme for PipeScheme {
                 let mut queue = pipe.fd_queue.lock(token.token());
                 mem::take(&mut *queue)
             };
-            close_descriptions(queued_descriptors, token);
+            close_descriptions(queued_descriptors.into(), token);
         }
 
         if let Some(pipe) = Arc::into_inner(pipe) {
@@ -463,10 +463,10 @@ impl KernelScheme for PipeScheme {
                 return Ok(fds_written);
             }
 
-            if !pipe
+            let interrupted = !pipe
                 .write_condition
-                .wait(queue, "PipeWrite::write", &mut lock_token)
-            {
+                .wait(queue, "PipeWrite::write", &mut lock_token);
+            if interrupted {
                 drop(lock_token);
                 close_descriptions(descs, token);
                 return Err(Error::new(EINTR));
