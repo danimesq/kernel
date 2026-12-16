@@ -18,7 +18,7 @@ use crate::{
     context::{
         self,
         context::{bulk_insert_fds, close_descriptions, HardBlockedReason},
-        file::{FileDescription, FileDescriptor, InternalFlags, LockedFileDescription},
+        file::{FileDescriptor, InternalFlags, LockedFileDescription},
         memory::{
             handle_notify_files, AddrSpace, AddrSpaceWrapper, BorrowedFmapSource, Grant,
             GrantFileRef, MmapMode, PageSpan, UnmapVec, DANGLING,
@@ -28,7 +28,7 @@ use crate::{
     event,
     memory::{Frame, Page, VirtualAddress, PAGE_SIZE},
     scheme::SchemeId,
-    sync::{CleanLockToken, LockToken, Mutex, RwLock, WaitQueue, L1},
+    sync::{CleanLockToken, LockToken, Mutex, WaitQueue, L1},
     syscall::{
         data::{Map, StdFsCallMeta},
         error::*,
