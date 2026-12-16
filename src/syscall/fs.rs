@@ -268,50 +268,55 @@ fn call_normal(
         return Err(Error::new(EINVAL));
     }
 
-    let mut nums = arrayvec::ArrayVec::<_, 2>::new();
-
     let consume = flags.contains(CallFlags::CONSUME);
-    let mut fds = fds.iter();
-
-    let fd = FileHandle::from(fds.next().copied().unwrap());
-    let (target_file, scheme) = with_current_ctx(token, |context, token| {
-        let file = if consume {
-            context.remove_file(fd, token)
-        } else {
-            context.get_file(fd, token)
-        }
-        .ok_or(Error::new(EBADF))?;
-
-        let desc = file.description.read(token.token());
-        let scheme = desc.scheme_ref.upgrade()?;
-        nums.push(desc.number);
-        drop(desc);
-        Ok((file, scheme))
-    })?;
-
-    for &fd in fds {
-        let fd = FileHandle::from(fd);
+    let (scheme, nums, target_file, consumed_files) =
         with_current_ctx(token, |context, token| {
-            let file = if consume {
-                context.remove_file(fd, token)
+            let mut nums = arrayvec::ArrayVec::<_, 2>::new();
+            let mut scheme = None;
+            let mut target_file = None;
+            let mut handles_to_remove = Vec::new();
+
+            // Validate every descriptor and scheme association before changing
+            // the file table. This prevents a bad later FD from consuming an
+            // earlier one.
+            for &raw_fd in fds {
+                let fd = FileHandle::from(raw_fd);
+                let file = context.get_file(fd, token).ok_or(Error::new(EBADF))?;
+                let desc = file.description.read(token.token());
+                let current_scheme = desc.scheme_ref.upgrade()?;
+
+                if let Some(existing_scheme) = &scheme {
+                    if !desc.scheme_ref.same_ref_as(existing_scheme) {
+                        return Err(Error::new(EXDEV));
+                    }
+                } else {
+                    scheme = Some(current_scheme);
+                }
+
+                nums.push(desc.number);
+                if target_file.is_none() {
+                    target_file = Some(Arc::clone(&file.description));
+                }
+                if consume {
+                    handles_to_remove.push(fd);
+                }
+            }
+
+            let scheme = scheme.ok_or(Error::new(EBADF))?;
+            let consumed_files = if consume {
+                context.bulk_remove_files(&handles_to_remove, token)?
             } else {
-                context.get_file(fd, token)
-            }
-            .ok_or(Error::new(EBADF))?;
+                Vec::new()
+            };
+            let target_file = target_file.ok_or(Error::new(EBADF))?;
 
-            let desc = file.description.read(token.token());
-            if !desc.scheme_ref.same_ref_as(&scheme) {
-                return Err(Error::new(EXDEV));
-            }
-            nums.push(desc.number);
-            Ok(())
+            Ok((scheme, nums, target_file, consumed_files))
         })?;
-    }
 
-    if flags.contains(CallFlags::STD_FS) {
+    let result = if flags.contains(CallFlags::STD_FS) {
         scheme.translate_std_fs_call(
             &nums,
-            target_file.description,
+            Arc::clone(&target_file),
             payload,
             flags,
             metadata,
@@ -319,7 +324,17 @@ fn call_normal(
         )
     } else {
         scheme.kcall(&nums, payload, flags, metadata, token)
+    };
+
+    // CONSUME transfers the caller's descriptors out of its table before
+    // dispatch. Keep them alive for the duration of the call, then close them
+    // explicitly, even when the scheme returns an error.
+    drop(target_file);
+    for file in consumed_files {
+        let _ = file.close(token);
     }
+
+    result
 }
 
 fn call_fdwrite(
