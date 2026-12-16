@@ -734,6 +734,29 @@ impl AddrSpace {
         Ok(dst_base)
     }
 
+    /// Validate every overlapping grant before mutating the address space.
+    ///
+    /// Without this preflight, munmap could remove and unmap an earlier grant,
+    /// then fail on a later pinned/non-extractable grant. The caller would lose
+    /// the accumulated UnmapVec notifications on that error, leaving scheme
+    /// detach/unmap callbacks unobserved. Keeping validation separate makes
+    /// rejection transactional: no grant or mapping has changed yet.
+    fn validate_munmap_span(
+        this_grants: &UserGrants,
+        requested_span: PageSpan,
+        unpin: bool,
+    ) -> Result<()> {
+        for (_, info) in this_grants.conflicts(requested_span) {
+            if info.is_pinned() && !unpin {
+                return Err(Error::new(EBUSY));
+            }
+            if !info.can_extract(unpin) {
+                return Err(Error::new(EINVAL));
+            }
+        }
+        Ok(())
+    }
+
     fn munmap_inner(
         this_grants: &mut UserGrants,
         this_mapper: &mut PageMapper,
@@ -741,6 +764,11 @@ impl AddrSpace {
         mut requested_span: PageSpan,
         unpin: bool,
     ) -> Result<UnmapVec> {
+        // Preflight the complete range before extracting its first grant.
+        // This prevents a later rejection from dropping notifications for
+        // grants that were already unmapped earlier in the same request.
+        validate_munmap_span(this_grants, requested_span, unpin)?;
+
         let mut notify_files = UnmapVec::new();
 
         let next = |grants: &mut UserGrants, span: PageSpan| {
@@ -3317,6 +3345,76 @@ impl TlbShootdownActions {
 #[cfg(test)]
 mod page_flags_width_tests {
     use super::*;
+
+    fn test_grant(base: Page, info: GrantInfo) -> Grant {
+        Grant { base, info }
+    }
+
+    #[test]
+    fn munmap_preflight_rejects_later_pinned_grant_before_mutating_any_grant() {
+        let mut grants = UserGrants::new();
+        let first = Page::containing_address(VirtualAddress::new(PAGE_SIZE));
+        let second = first.next_by(1);
+        let flags = PageFlags::<RmmA>::new();
+
+        grants.insert(test_grant(
+            first,
+            GrantInfo {
+                page_count: 1,
+                flags,
+                mapped: false,
+                provider: Provider::Allocated {
+                    cow_file_ref: None,
+                    phys_contiguous: false,
+                },
+            },
+        ));
+        grants.insert(test_grant(
+            second,
+            GrantInfo {
+                page_count: 1,
+                flags,
+                mapped: false,
+                provider: Provider::AllocatedShared {
+                    is_pinned_userscheme_borrow: true,
+                },
+            },
+        ));
+
+        let requested = PageSpan::new(first, 2);
+        assert_eq!(grants.inner.len(), 2);
+        assert_eq!(
+            validate_munmap_span(&grants, requested, false).unwrap_err(),
+            Error::new(EBUSY)
+        );
+        // The preflight only inspects grant metadata. Both original grants
+        // remain registered and available to their owning address space.
+        assert_eq!(grants.inner.len(), 2);
+        assert!(grants.contains(first).is_some());
+        assert!(grants.contains(second).is_some());
+    }
+
+    #[test]
+    fn munmap_preflight_accepts_pinned_grants_when_unpin_is_requested() {
+        let mut grants = UserGrants::new();
+        let base = Page::containing_address(VirtualAddress::new(PAGE_SIZE));
+        let flags = PageFlags::<RmmA>::new();
+        grants.insert(test_grant(
+            base,
+            GrantInfo {
+                page_count: 1,
+                flags,
+                mapped: false,
+                provider: Provider::AllocatedShared {
+                    is_pinned_userscheme_borrow: true,
+                },
+            },
+        ));
+
+        assert!(validate_munmap_span(&grants, PageSpan::new(base, 1), true).is_ok());
+        assert_eq!(grants.inner.len(), 1);
+    }
+
 
     fn allocated_grant_info(flags: PageFlags<RmmA>) -> GrantInfo {
         GrantInfo {
