@@ -2299,7 +2299,7 @@ mod fd_metadata_tests {
     }
 
     #[test]
-    fn dead_handler_teardown_closes_waiting_descriptors_and_keeps_span_owned_by_address_space() {
+    fn dead_handler_teardown_closes_waiting_descriptors_without_handler_addrspace() {
         let mut token = unsafe { CleanLockToken::new() };
         let description = time_description(&mut token);
         let _observer = close_observer::watch(&description);
@@ -2321,9 +2321,9 @@ mod fd_metadata_tests {
             });
         }
 
-        // The handler context is already unavailable. Its address space, not
-        // the PageSpan value, owns the grants; dropping this UserInner must
-        // still close the transferred descriptors without inventing an unmap.
+        // The handler context is already unavailable. PageSpan is only a
+        // virtual range descriptor, not the owner of its grants; teardown must
+        // still close transferred descriptors without inventing an unmap.
         inner.into_drop(&mut token);
         assert_eq!(close_observer::snapshot(), (1, 1, 1, 2, 0, 0));
 
