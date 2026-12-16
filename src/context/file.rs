@@ -126,20 +126,143 @@ impl FileDescription {
 
 impl FileDescriptor {
     pub fn close(self, token: &mut CleanLockToken) -> Result<()> {
+        #[cfg(test)]
+        let description_ptr = Arc::as_ptr(&self.description) as usize;
+        #[cfg(test)]
+        close_observer::record_descriptor_close(description_ptr);
+
         {
             let (scheme, number, internal_flags) = {
                 let desc = self.description.read(token.token());
                 (desc.scheme_ref.upgrade()?, desc.number, desc.internal_flags)
             };
             if internal_flags.contains(InternalFlags::NOTIFY_ON_NEXT_DETACH) {
+                #[cfg(test)]
+                close_observer::record_detach(description_ptr);
                 scheme.detach(number, token)?;
             }
         }
 
         if let Ok(file) = Arc::try_unwrap(self.description).map(RwLock::into_inner) {
+            #[cfg(test)]
+            close_observer::record_final_close(description_ptr);
             file.try_close(token)?;
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod close_observer {
+    use super::LockedFileDescription;
+    use alloc::sync::Arc;
+    use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    // Test-only, pointer-scoped counters. Unrelated kernel tests and descriptor
+    // closes cannot affect the observations for the descriptor under test.
+    static OBSERVER_LOCKED: AtomicBool = AtomicBool::new(false);
+    static OBSERVED_DESCRIPTION: AtomicUsize = AtomicUsize::new(0);
+    static DESCRIPTOR_CLOSES: AtomicUsize = AtomicUsize::new(0);
+    static DETACHES: AtomicUsize = AtomicUsize::new(0);
+    static FINAL_CLOSES: AtomicUsize = AtomicUsize::new(0);
+
+    pub(super) struct ObserverGuard;
+
+    pub(super) fn watch(description: &Arc<LockedFileDescription>) -> ObserverGuard {
+        while OBSERVER_LOCKED
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            core::hint::spin_loop();
+        }
+
+        DESCRIPTOR_CLOSES.store(0, Ordering::Relaxed);
+        DETACHES.store(0, Ordering::Relaxed);
+        FINAL_CLOSES.store(0, Ordering::Relaxed);
+        OBSERVED_DESCRIPTION.store(Arc::as_ptr(description) as usize, Ordering::Release);
+
+        ObserverGuard
+    }
+
+    fn is_observed(description_ptr: usize) -> bool {
+        OBSERVED_DESCRIPTION.load(Ordering::Acquire) == description_ptr
+    }
+
+    pub(super) fn record_descriptor_close(description_ptr: usize) {
+        if is_observed(description_ptr) {
+            DESCRIPTOR_CLOSES.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    pub(super) fn record_detach(description_ptr: usize) {
+        if is_observed(description_ptr) {
+            DETACHES.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    pub(super) fn record_final_close(description_ptr: usize) {
+        if is_observed(description_ptr) {
+            FINAL_CLOSES.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    pub(super) fn snapshot() -> (usize, usize, usize) {
+        (
+            DESCRIPTOR_CLOSES.load(Ordering::Relaxed),
+            DETACHES.load(Ordering::Relaxed),
+            FINAL_CLOSES.load(Ordering::Relaxed),
+        )
+    }
+
+    impl Drop for ObserverGuard {
+        fn drop(&mut self) {
+            OBSERVED_DESCRIPTION.store(0, Ordering::Release);
+            OBSERVER_LOCKED.store(false, Ordering::Release);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{close_observer, FileDescription, FileDescriptor, InternalFlags, KernelSchemeRef};
+    use crate::{
+        scheme::KernelSchemes,
+        sync::{CleanLockToken, RwLock, L6},
+    };
+    use alloc::sync::Arc;
+    use syscall::GlobalSchemes;
+
+    #[test]
+    fn shared_descriptor_close_detaches_without_closing_until_last_arc() {
+        let mut token = unsafe { CleanLockToken::new() };
+        let scheme = KernelSchemes::Global(GlobalSchemes::Time);
+        let number = scheme
+            .scheme_root(&mut token)
+            .expect("Time scheme root should be created");
+
+        let description = Arc::new(RwLock::<L6, _>::new(FileDescription {
+            offset: 0,
+            scheme_ref: KernelSchemeRef::Global(GlobalSchemes::Time),
+            number,
+            flags: 0,
+            internal_flags: InternalFlags::NOTIFY_ON_NEXT_DETACH,
+        }));
+        let _observer = close_observer::watch(&description);
+
+        FileDescriptor {
+            description: Arc::clone(&description),
+        }
+        .close(&mut token)
+        .expect("closing a shared descriptor reference should succeed");
+
+        assert_eq!(Arc::strong_count(&description), 1);
+        assert_eq!(close_observer::snapshot(), (1, 1, 0));
+
+        FileDescriptor { description }
+            .close(&mut token)
+            .expect("closing the final descriptor reference should succeed");
+
+        assert_eq!(close_observer::snapshot(), (2, 2, 1));
     }
 }
