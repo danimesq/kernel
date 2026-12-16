@@ -1,0 +1,34 @@
+name: ARMv7 toolchain audit
+
+on:
+  pull_request:
+    paths:
+      - "rust-toolchain.toml"
+      - "docs/ARMV7-*.md"
+      - "tools/armv7-toolchain-audit.sh"
+      - ".github/workflows/armv7-toolchain-audit.yml"
+  push:
+    branches:
+      - master
+    paths:
+      - "rust-toolchain.toml"
+      - "docs/ARMV7-*.md"
+      - "tools/armv7-toolchain-audit.sh"
+      - ".github/workflows/armv7-toolchain-audit.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  armv7-toolchain:
+    name: Pinned nightly / armv7a-none-eabi
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Verify pinned Rust target and build-std
+        run: bash tools/armv7-toolchain-audit.sh

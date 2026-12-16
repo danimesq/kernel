@@ -125,7 +125,12 @@ pub fn openat_into(
     })?;
 
     match inserted {
-        Ok(fd) => Ok(fd),
+        Ok((fd, old_file)) => {
+            if let Some(old_file) = old_file {
+                let _ = old_file.close(token);
+            }
+            Ok(fd)
+        }
         Err(file) => {
             let _ = file.close(token);
             Err(Error::new(EEXIST))
@@ -192,7 +197,14 @@ pub fn dup_into(
     })?;
 
     match inserted {
-        Ok(fd) => Ok(fd),
+        Ok((fd, old_file)) => {
+            // Preserve dup2 replacement semantics, but release the displaced
+            // scheme-local handle after the file-table lock has been dropped.
+            if let Some(old_file) = old_file {
+                let _ = old_file.close(token);
+            }
+            Ok(fd)
+        }
         Err(file) => {
             // kdup may have allocated a scheme-local handle. Close it before
             // returning EEXIST so the scheme's handle table cannot leak.

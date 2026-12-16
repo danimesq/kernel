@@ -847,9 +847,16 @@ impl UserInner {
                         &mut lock_token,
                     )
                 };
-                if let Err(file) = insertion {
-                    let _ = file.close(token);
-                    return Err(Error::new(EMFILE));
+                match insertion {
+                    Ok((_, old_file)) => {
+                        if let Some(old_file) = old_file {
+                            let _ = old_file.close(token);
+                        }
+                    }
+                    Err(file) => {
+                        let _ = file.close(token);
+                        return Err(Error::new(EMFILE));
+                    }
                 }
             }
             ParsedCqe::ProvideMmap {

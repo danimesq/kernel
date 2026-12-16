@@ -1,0 +1,259 @@
+name: ARMv7 kernel build and ELF validation
+
+on:
+  pull_request:
+    paths:
+      - "Makefile"
+      - "build.rs"
+      - "rmm/src/**"
+      - "src/arch/**"
+      - "src/**"
+      - "src/context/**"
+      - "syscall/**"
+      - "docs/ARMV7-*.md"
+      - "src/bin/**"
+      - "linkers/**"
+      - "scripts/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/armv7-kernel-compile-probe.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  armv7-kernel-check:
+    name: AArch32 kernel build and ELF validation
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Check the AArch32 syscall ABI crate
+        id: syscall_check
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          cargo check --manifest-path syscall/Cargo.toml --target armv7a-none-eabi -Z build-std=core 2>&1 | tee armv7-syscall-check.log
+
+      - name: Check the RMM backend for AArch32
+        id: rmm_target_check
+        run: |
+          set -o pipefail
+          cargo check --manifest-path rmm/Cargo.toml --target armv7a-none-eabi -Z build-std=core 2>&1 | tee rmm-armv7-check.log
+
+      - name: Build the RMM backend for AArch32
+        id: rmm_target_build
+        run: |
+          set -o pipefail
+          cargo build --manifest-path rmm/Cargo.toml --lib --target armv7a-none-eabi -Z build-std=core 2>&1 | tee rmm-armv7-build.log
+
+      - name: Run RMM unit tests on the host
+        if: always()
+        id: rmm_tests
+        run: |
+          set -o pipefail
+          cargo test --manifest-path rmm/Cargo.toml --lib 2>&1 | tee rmm-tests.log
+
+      - name: Install NASM for kernel host tests
+        if: always()
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y nasm
+
+      - name: Run kernel host tests for page-flag invariants
+        if: always()
+        id: kernel_host_tests
+        run: |
+          set -o pipefail
+          cargo test --bin kernel --no-default-features -- --test-threads=1 2>&1 | tee kernel-host-tests.log
+
+      - name: Check the complete AArch32 kernel
+        if: always()
+        id: kernel_check
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          make ARCH=armv7 check 2>&1 | tee armv7-kernel-check.log
+
+      - name: Link the AArch32 kernel ELF
+        if: always()
+        id: kernel_build
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          mkdir -p build/armv7
+          cargo rustc \
+            --bin kernel \
+            --manifest-path Cargo.toml \
+            --target armv7a-none-eabi \
+            --release \
+            -Z build-std=core,alloc -Zbuild-std-features=compiler-builtins-mem \
+            --features= \
+            -- \
+            -C link-arg=-T -C link-arg=linkers/armv7.ld \
+            -C link-arg=-z -C link-arg=max-page-size=0x1000 \
+            --emit link=build/armv7/kernel.elf 2>&1 | tee armv7-kernel-build.log
+
+      - name: Validate ARM ELF metadata
+        if: always() && steps.kernel_build.outcome == 'success'
+        id: elf_inspect
+        run: |
+          set -euo pipefail
+          elf=build/armv7/kernel.elf
+          test -s "$elf"
+
+          {
+            echo "## ELF header"
+            readelf -h "$elf"
+            echo
+            echo "## Program headers"
+            readelf -l "$elf"
+            echo
+            echo "## Kernel entry symbol"
+            readelf -sW "$elf" | grep -E '[[:space:]]kstart$'
+          } | tee armv7-kernel-elf.txt
+
+          readelf -h "$elf" | grep -Eq 'Class:[[:space:]]+ELF32'
+          readelf -h "$elf" | grep -Eq 'Data:.*little endian'
+          readelf -h "$elf" | grep -Eq 'Machine:[[:space:]]+ARM'
+          readelf -l "$elf" | grep -q 'LOAD'
+
+          entry=$(readelf -h "$elf" | awk '/Entry point address:/ { print $4 }')
+          kstart=$(readelf -sW "$elf" | awk '$8 == "kstart" { print "0x" $2; exit }')
+          test -n "$entry"
+          test -n "$kstart"
+          test "$entry" = "$kstart"
+
+          # ARMv7 userspace ends at 0x80000000. Kernel entry must remain in
+          # the high half, and this M3 layout uses the dedicated F0000000 image slot.
+          entry_value=$((entry))
+          (( entry_value >= 0x80000000 && entry_value < 0x100000000 ))
+          kernel_offset=$(readelf -sW "$elf" | awk '$8 == "KERNEL_OFFSET" { print "0x" $2; exit }')
+          test -n "$kernel_offset"
+          kernel_offset_value=$((kernel_offset))
+          (( kernel_offset_value == 0xF0000000 ))
+
+          echo "Validated ELF32 little-endian ARM image; kstart=$entry is in the kernel half and KERNEL_OFFSET=$kernel_offset." | tee -a armv7-kernel-elf.txt
+
+      - name: Install QEMU ARM system emulator
+        if: always()
+        id: qemu_install
+        continue-on-error: true
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-arm
+
+      - name: Run ARMv7 smoke boot on QEMU Cortex-A7
+        if: always() && steps.qemu_install.outcome == 'success'
+        id: qemu_boot
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          bash scripts/test-armv7-qemu.sh
+
+      - name: Explain the result
+        if: always()
+        env:
+          CHECK_OUTCOME: ${{ steps.kernel_check.outcome }}
+          BUILD_OUTCOME: ${{ steps.kernel_build.outcome }}
+          ELF_OUTCOME: ${{ steps.elf_inspect.outcome }}
+          SYSCALL_OUTCOME: ${{ steps.syscall_check.outcome }}
+          RMM_TARGET_OUTCOME: ${{ steps.rmm_target_check.outcome }}
+          RMM_BUILD_OUTCOME: ${{ steps.rmm_target_build.outcome }}
+          RMM_TEST_OUTCOME: ${{ steps.rmm_tests.outcome }}
+          KERNEL_HOST_TEST_OUTCOME: ${{ steps.kernel_host_tests.outcome }}
+          QEMU_INSTALL_OUTCOME: ${{ steps.qemu_install.outcome }}
+          QEMU_BOOT_OUTCOME: ${{ steps.qemu_boot.outcome }}
+        run: |
+          {
+            echo "## RMM AArch32 target check"
+            echo "RMM target compile result: $RMM_TARGET_OUTCOME"
+            echo
+            echo "## RMM AArch32 code generation"
+            echo "RMM target build result: $RMM_BUILD_OUTCOME"
+            echo
+            echo "## RMM host unit tests"
+            echo "RMM test result: $RMM_TEST_OUTCOME"
+            echo
+            echo "## Kernel host unit tests"
+            echo "Kernel host test result: $KERNEL_HOST_TEST_OUTCOME"
+            echo
+            echo "## ARMv7 syscall ABI compile"
+            echo "Syscall crate result: $SYSCALL_OUTCOME"
+            echo
+            echo "## ARMv7 kernel compile"
+            echo "Kernel type-check result: $CHECK_OUTCOME"
+            echo
+            echo "## ARMv7 kernel ELF link"
+            echo "Kernel ELF link result: $BUILD_OUTCOME"
+            echo
+            echo "## ARMv7 ELF metadata"
+            echo "ELF metadata validation result: $ELF_OUTCOME"
+            echo
+            echo "## QEMU Cortex-A7 boot smoke"
+            echo "QEMU installation result: $QEMU_INSTALL_OUTCOME"
+            echo "QEMU smoke result: $QEMU_BOOT_OUTCOME"
+            if [[ "$CHECK_OUTCOME" == "success" && "$BUILD_OUTCOME" == "success" && "$ELF_OUTCOME" == "success" && "$QEMU_BOOT_OUTCOME" == "success" ]]; then
+              echo "The AArch32 kernel ELF passed metadata checks and the separate Cortex-A7 smoke image reached its serial success marker."
+            else
+              echo "One or more AArch32 compile, link, ELF, or QEMU smoke stages did not complete. Inspect the attached evidence."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload ARMv7 build evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: armv7-kernel-build-evidence
+          path: |
+            build/armv7/kernel.elf
+            build/armv7/qemu-smoke.elf
+            build/armv7/qemu-smoke-build.log
+            build/armv7/qemu-smoke.log
+            armv7-kernel-check.log
+            armv7-kernel-build.log
+            armv7-kernel-elf.txt
+            armv7-syscall-check.log
+            rmm-tests.log
+            kernel-host-tests.log
+            rmm-armv7-check.log
+            rmm-armv7-build.log
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Enforce AArch32 build gates
+        if: always()
+        env:
+          SYSCALL_OUTCOME: ${{ steps.syscall_check.outcome }}
+          RMM_TARGET_OUTCOME: ${{ steps.rmm_target_check.outcome }}
+          RMM_BUILD_OUTCOME: ${{ steps.rmm_target_build.outcome }}
+          RMM_TEST_OUTCOME: ${{ steps.rmm_tests.outcome }}
+          KERNEL_HOST_TEST_OUTCOME: ${{ steps.kernel_host_tests.outcome }}
+          KERNEL_CHECK_OUTCOME: ${{ steps.kernel_check.outcome }}
+          KERNEL_BUILD_OUTCOME: ${{ steps.kernel_build.outcome }}
+          ELF_OUTCOME: ${{ steps.elf_inspect.outcome }}
+          QEMU_INSTALL_OUTCOME: ${{ steps.qemu_install.outcome }}
+          QEMU_BOOT_OUTCOME: ${{ steps.qemu_boot.outcome }}
+        run: |
+          set -euo pipefail
+          for result in \
+            "$SYSCALL_OUTCOME" \
+            "$RMM_TARGET_OUTCOME" \
+            "$RMM_BUILD_OUTCOME" \
+            "$RMM_TEST_OUTCOME" \
+            "$KERNEL_HOST_TEST_OUTCOME" \
+            "$KERNEL_CHECK_OUTCOME" \
+            "$KERNEL_BUILD_OUTCOME" \
+            "$ELF_OUTCOME" \
+            "$QEMU_INSTALL_OUTCOME" \
+            "$QEMU_BOOT_OUTCOME"; do
+            if [[ "$result" != "success" ]]; then
+              echo "::error::An AArch32 build gate did not pass (outcome: $result)."
+              exit 1
+            fi
+          done
+          echo "All AArch32 compile, link, and ELF metadata gates passed."
