@@ -12,6 +12,9 @@ This directory contains the engineering plan for bringing Redox OS to 32-bit ARM
 | [Toolchain and ABI decisions](ARMV7-TOOLCHAIN-AND-ABI.md) | Rust targets, ARM compiler backend, 32-bit target naming, soft-float versus hard-float, VFP state, and ELF validation |
 | [FDT dependency policy](FDT-DEPENDENCY.md) | Why the `fdt` crate is pinned to an exact Git revision, the ARMv7 inherited `interrupt-parent` compatibility path, and criteria for a safe future update |
 | [FDT interrupt parsing security review](FDT-INTERRUPT-PARSING-SECURITY-REVIEW.md) | Defensive review of the interrupt-parent workaround, panic-mode parsing risk, malformed-DTB test gaps, and hardening requirements |
+| [DMA cache-coherency contract](ARMV7-DMA-COHERENCY.md) | ARMv7 cacheable-alias maintenance, non-cacheable DMA ownership rules, and single-core/SMP validation boundary |
+| [RedoxFS 0.9+ kernel integration plan](REDOXFS-0.9-KERNEL-INTEGRATION-PLAN.md) | Kernel/syscall/storage/scheme compatibility required by RedoxFS 0.9+, without embedding the filesystem library in the kernel |
+| [Security hardening mindset](SECURITY-HARDENING-MINDSET.md) | Kernel threat model, security invariants, architecture-specific attack surfaces, review checklist, and evidence discipline |
 | [Full Redox OS roadmap](ARMV7-REDOX-OS-PORT-ROADMAP.md) | End-to-end OS port across kernel, Relibc, bootloader, build system, cookbook, initfs, packages, drivers, and console/desktop milestones |
 | [H3 / Orange Pi PC hardware inventory](ARMV7-H3-ORANGEPI-PC-HARDWARE-INVENTORY.md) | Pinned U-Boot H3 bindings, QEMU memory map, UART/CCU/PIO/GIC/timers/MMC/EMAC/USB/TWI resources, Redox implementation status, and staged bring-up gates |
 | [FD transfer and partial-failure audit](FD-TRANSFER-PARTIAL-FAILURE-AUDIT.md) | Continuation checkpoint for Proc lifecycle failpoints, transferred-FD cleanup, scheme rejection paths, and regression-test requirements |

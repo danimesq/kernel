@@ -1,6 +1,15 @@
 # Kernel
 
-Redox OS Microkernel
+Redox OS Microkernel.
+
+This repository owns kernel-space mechanisms and interfaces, including architecture support, memory management, interrupt handling, scheduling, and system calls.
+
+**Userspace device drivers are maintained in [redox-os/base](https://github.com/redox-os/base), under its `drivers/` directory.** That directory is part of the `base` repository, not a standalone repository. The former standalone `redox-os/drivers` repository is archived and is not the current development location.
+
+When deciding where a hardware-related change belongs:
+- Kernel-space mechanisms, kernel APIs, architecture bring-up, and kernel-side support belong here.
+- Userspace driver daemons and shared userspace driver libraries belong in [base/drivers/](https://github.com/redox-os/base/tree/main/drivers).
+- Build recipes, packages, and OS integration belong in [redox-os/redox](https://github.com/redox-os/redox).
 
 [![docs](https://img.shields.io/badge/docs-master-blue.svg)](https://docs.rs/redox_syscall/latest/syscall/)
 [![SLOCs counter](https://tokei.rs/b1/github/redox-os/kernel?category=code)](https://github.com/XAMPPRocky/tokei)
@@ -79,3 +88,8 @@ This project is funded through [NGI Zero Core](https://nlnet.nl/core), a fund es
 
 [<img src="https://nlnet.nl/logo/banner.png" alt="NLnet foundation logo" width="20%" />](https://nlnet.nl)
 [<img src="https://nlnet.nl/image/logos/NGI0_tag.svg" alt="NGI Zero Logo" width="20%" />](https://nlnet.nl/core)
+
+
+## Security hardening
+
+See the [security hardening mindset](./docs/SECURITY-HARDENING-MINDSET.md) for repository-specific threat modeling, secure engineering rules, review checklists, and evidence requirements. This is an engineering policy, not a security certification.

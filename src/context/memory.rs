@@ -36,6 +36,71 @@ use super::context::HardBlockedReason;
 
 pub const MMAP_MIN_DEFAULT: usize = PAGE_SIZE;
 
+/// Remove dirty cache lines left by the kernel's cacheable linear-map alias
+/// before physically-contiguous pages are exposed through a non-cacheable
+/// userspace DMA mapping.
+///
+/// The ARMv7 kernel maps ordinary RAM through a cacheable direct map. The page
+/// allocator zeroes newly allocated frames through that alias, so a later
+/// non-cacheable userspace mapping alone would not prevent those dirty lines
+/// from being written back over device-produced data.
+#[cfg(target_arch = "arm")]
+fn clean_invalidate_dma_linear_alias(base: Frame, page_count: usize) {
+    assert_ne!(page_count, 0);
+
+    let alias = crate::memory::RmmA::phys_to_virt(base.base()).data();
+
+    // CTR.DminLine is the log2 number of words in the smallest D-cache line.
+    let ctr: u32;
+    unsafe {
+        core::arch::asm!(
+            "mrc p15, 0, {ctr}, c0, c0, 1",
+            ctr = out(reg) ctr,
+            options(nostack, preserves_flags)
+        );
+    }
+
+    let line_size = 4usize << ((ctr >> 16) & 0x0f);
+    assert!(
+        line_size.is_power_of_two()
+            && line_size <= PAGE_SIZE
+            && PAGE_SIZE.is_multiple_of(line_size),
+        "unsupported ARMv7 D-cache line size"
+    );
+
+    // The direct-map alias is page-aligned, and every supported cache line
+    // divides PAGE_SIZE, so all lines in this contiguous range can be
+    // maintained safely. One pair of system barriers covers the full range.
+    unsafe {
+        core::arch::asm!("dsb sy", options(nostack, preserves_flags));
+        for page in 0..page_count {
+            let page_offset = page
+                .checked_mul(PAGE_SIZE)
+                .expect("DMA cache-maintenance range overflow");
+            let page_alias = alias
+                .checked_add(page_offset)
+                .expect("DMA cache-maintenance address overflow");
+            for offset in (0..PAGE_SIZE).step_by(line_size) {
+                let address = page_alias
+                    .checked_add(offset)
+                    .expect("DMA cache-maintenance address overflow") as u32;
+                // DCCIMVAC: clean and invalidate by MVA to the point of coherency.
+                core::arch::asm!(
+                    "mcr p15, 0, {address}, c7, c14, 1",
+                    address = in(reg) address,
+                    options(nostack, preserves_flags)
+                );
+            }
+        }
+        core::arch::asm!(
+            "dsb sy",
+            "isb",
+            options(nostack, preserves_flags)
+        );
+    }
+}
+
+
 pub fn page_flags(flags: MapFlags) -> PageFlags<RmmA> {
     PageFlags::new()
         .user(true)
@@ -1432,6 +1497,12 @@ impl Grant {
                 .allocate(FrameCount::new(span.count))
                 .ok_or(Enomem)?,
         );
+
+        // The allocator zeroes through the kernel's cacheable linear map.
+        // Clear those aliases before userspace receives this memory as
+        // Normal non-cacheable DMA RAM.
+        #[cfg(target_arch = "arm")]
+        clean_invalidate_dma_linear_alias(base, span.count);
 
         for (i, page) in span.pages().enumerate() {
             let frame = base.next_by(i);
