@@ -1192,17 +1192,27 @@ impl UserInner {
         token: &mut CleanLockToken,
     ) -> Result<usize> {
         if metadata.is_empty() {
+            close_descriptions(descs, token);
             return Err(Error::new(EINVAL));
         }
         let Some(verb) = SchemeSocketCall::try_from_raw(metadata[0] as usize) else {
+            close_descriptions(descs, token);
             return Err(Error::new(EINVAL));
         };
 
         match verb {
             SchemeSocketCall::MoveFd => {
                 if metadata.len() != 2 {
+                    close_descriptions(descs, token);
                     return Err(Error::new(EINVAL));
                 }
+                let request_id = match usize::try_from(metadata[1]) {
+                    Ok(request_id) => request_id,
+                    Err(_) => {
+                        close_descriptions(descs, token);
+                        return Err(Error::new(EINVAL));
+                    }
+                };
                 let mut movefd_flags = FmoveFdFlags::empty();
                 if flags.contains(CallFlags::FD_EXCLUSIVE) {
                     movefd_flags |= FmoveFdFlags::EXCLUSIVE;
