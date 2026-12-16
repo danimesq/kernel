@@ -1,6 +1,24 @@
 name: ARMv7 kernel build and ELF validation
 
 on:
+  push:
+    branches:
+      - "audit/fd-transfer-error-cleanup-20261216"
+    paths:
+      - "Makefile"
+      - "build.rs"
+      - "rmm/src/**"
+      - "src/arch/**"
+      - "src/**"
+      - "src/context/**"
+      - "syscall/**"
+      - "docs/ARMV7-*.md"
+      - "src/bin/**"
+      - "linkers/**"
+      - "scripts/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/armv7-kernel-compile-probe.yml"
   pull_request:
     paths:
       - "Makefile"
@@ -31,6 +49,12 @@ jobs:
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
+
+      - name: Check formatting
+        id: rustfmt
+        run: |
+          rustup component add rustfmt
+          cargo fmt --all -- --check
 
       - name: Check the AArch32 syscall ABI crate
         id: syscall_check
