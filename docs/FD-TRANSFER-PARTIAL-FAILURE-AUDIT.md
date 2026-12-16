@@ -420,3 +420,50 @@ Freshly query each PR's state, head SHA, mergeability, checks and review state i
 6. Rerun host, ARMv7, ELF and QEMU checks; keep single-core QEMU evidence separate from SMP and physical hardware results.
 
 The source commit above is the last completed code change in this checkpoint. No additional implementation has been made after it.
+
+
+## Follow-up: ProcScheme OPENAT rollback diagnosis and implementation (2026-12-16 17:00 BRT)
+
+### Root cause
+
+The bootloader#3 QEMU run `49696769700` stopped at the OPENAT rollback assertion. Inspection of the exact assembly call and kernel dispatch established that the test's argument placement is consistent with `SYS_OPENAT_INTO2`: the path length is passed in the packed length argument, the open flags are zero, and destination FD 64 is passed as `new_fd`.
+
+The actual missing implementation was in `ProcScheme`:
+
+- `openat_into` dispatches to `KernelScheme::kopenat`.
+- The trait's default `kopenat` returns `EOPNOTSUPP`.
+- `ProcScheme` implemented `kdup` for `Authority` and `OpenViaDup`, but did not override `kopenat`.
+- Consequently, the OPENAT test failed before creating a context or reaching the invalid destination-FD publication/rollback path. The expected `EEXIST` could not be returned.
+
+This corrects the earlier suspicion that the test might have put FD 64 in the wrong ARM register. The syscall dispatch maps the userspace registers to the expected `openat_into` arguments.
+
+### Implemented
+
+Added `ProcScheme::kopenat`:
+
+- Looks up and clones the existing Proc handle, then releases the HANDLES read guard before calling `open_inner`.
+- Accepts only `Authority` and `OpenViaDup` handles, matching the existing `kdup` path model.
+- Validates UTF-8 paths and rejects invalid bytes with `EINVAL`.
+- Routes Authority paths through `OpenTy::Auth` and OpenViaDup paths through `OpenTy::Ctxt`.
+- Returns the resulting scheme-local handle through `OpenResult`.
+
+The guard is deliberately released before `open_inner`, because `new-context` inserts a new entry into HANDLES and must not re-enter the table while its read guard is held.
+
+Commits:
+
+- Audit branch implementation: `b1b0d0b3a44458868d58e7730386ca9bf5bd654c`.
+- Paired QEMU kernel branch `fix/proc-kopenat-openat-rollback-paired-20261216`, based on the previously pinned kernel commit `004702786af6e34e7d6336e2b22c1c23262fd881`: `3053702388f279f90fe8197729c8d19ba78762c1`.
+
+The bootloader#3 workflow pin was updated to the paired kernel commit in bootloader commit `29fa44cd10447a8891a1969d4e96492d830e1372`. The existing QEMU script already checks the OPENAT success marker and asserts context/handle decrements plus allocator reclamation for the expected unscheduled-context IDs.
+
+### Validation status
+
+- Source-level root cause confirmed from the syscall dispatch, `openat_into`, the default trait method, and the ProcScheme implementation.
+- The bootloader workflow pin now selects the isolated paired kernel branch rather than the broader audit branch.
+- No workflow run has yet been associated with the new bootloader commit.
+- No `cargo fmt`, Rust compilation, host tests, ARMv7 build, or QEMU execution has yet been observed for the new method.
+- Therefore the OPENAT rollback is **implemented but not yet validated**. Do not mark the regression as passing until the paired workflow emits the marker and the log proves handle-table, context-registry, address-space and allocator recovery.
+
+### Integration state
+
+At this checkpoint, kernel main has advanced through merged PR #8 at `458cc4358907a9e77687479d35fdb58ff0c859c1`. The audit branch at `6d9be6540b4ed91d75f4caee517d7eb936383a69` compared with that main is 132 commits ahead and 12 behind. No rebase, merge, or history rewrite has been performed.
