@@ -160,30 +160,21 @@ impl KernelScheme for PipeScheme {
         };
 
         if can_remove {
-            let handle = PIPES.write(token.token()).remove(&key);
-            if let Some(Handle::Pipe(pipe)) = handle
-                && let Some(pipe) = Arc::into_inner(pipe)
-            {
-                {
-                    pipe.read_condition.into_drop(token);
-                }
-                {
-                    pipe.write_condition.into_drop(token);
-                }
-            }
-        }
+            PIPES.write(token.token()).remove(&key);
 
-        if let Some(pipe) = Arc::into_inner(pipe) {
-            // A pipe may own descriptors queued by SYS_FDWRITE. Dropping the
-            // VecDeque would only drop Arc references and skip scheme detach/
-            // close notifications. Explicitly close every queued descriptor
-            // when the final endpoint destroys the pipe.
+            // Once both endpoints are closed, no new FDWRITE may enqueue
+            // descriptors: writers observe reader_is_alive=false under the
+            // same queue lock. Drain now, even if an in-flight operation still
+            // holds an Arc<Pipe>; waiting for Arc::into_inner would leak the
+            // queued descriptors when that last external Arc disappears.
             let queued_descriptors = {
                 let mut queue = pipe.fd_queue.lock(token.token());
                 mem::take(&mut *queue)
             };
             close_descriptions(queued_descriptors, token);
+        }
 
+        if let Some(pipe) = Arc::into_inner(pipe) {
             {
                 pipe.read_condition.into_drop(token);
             }
