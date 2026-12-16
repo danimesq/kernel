@@ -1031,30 +1031,61 @@ impl KernelScheme for ProcScheme {
             }
         };
 
-        let target_fd = metadata.first().ok_or(Error::new(EINVAL))?;
+        let target_fd = match metadata.first() {
+            Some(target_fd) => match usize::try_from(*target_fd) {
+                Ok(target_fd) => target_fd,
+                Err(_) => {
+                    for file in descs {
+                        let _ = file.close(token);
+                    }
+                    return Err(Error::new(EBADFD));
+                }
+            },
+            None => {
+                for file in descs {
+                    let _ = file.close(token);
+                }
+                return Err(Error::new(EINVAL));
+            }
+        };
 
-        if let Some(file) = {
-            let mut context = context.read(token.token());
-            let (context, mut token) = context.token_split();
-            context.remove_file(FileHandle(*target_fd as usize), &mut token.token())
+        if descs.len() != 1 {
+            for file in descs {
+                let _ = file.close(token);
+            }
+            return Err(Error::new(EINVAL));
+        }
+        let file = descs.into_iter().next().expect("one descriptor validated");
+
+        if let Some(old_file) = {
+            let mut context_guard = context.read(token.token());
+            let (context, mut lock_token) = context_guard.token_split();
+            context.remove_file(FileHandle(target_fd), &mut lock_token.token())
         } {
-            file.close(token)?;
+            if let Err(error) = old_file.close(token) {
+                let _ = file.close(token);
+                return Err(error);
+            }
         }
 
-        let file = descs.first().unwrap();
-        let mut context = context.write(token.token());
-        let (context, mut token) = context.token_split();
-        context
-            .insert_file(
-                FileHandle(usize::try_from(*target_fd).map_err(|_| Error::new(EBADFD))?),
-                context::file::FileDescriptor {
-                    description: file.clone(),
-                },
-                &mut token,
-            )
-            .ok_or(Error::new(EMFILE))?;
+        let insertion = {
+            let mut context_guard = context.write(token.token());
+            let (context, mut lock_token) = context_guard.token_split();
+            context.insert_file_checked(FileHandle(target_fd), file, &mut lock_token)
+        };
 
-        Ok(0)
+        match insertion {
+            Ok((_, old_file)) => {
+                if let Some(old_file) = old_file {
+                    let _ = old_file.close(token);
+                }
+                Ok(0)
+            }
+            Err(file) => {
+                let _ = file.close(token);
+                Err(Error::new(EMFILE))
+            }
+        }
     }
 }
 fn extract_scheme_number(fd: usize, token: &mut CleanLockToken) -> Result<(KernelSchemes, usize)> {
