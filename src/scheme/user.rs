@@ -2250,11 +2250,14 @@ fn current_uid_gid(token: &mut CleanLockToken) -> [u32; 2] {
 #[cfg(test)]
 mod fd_metadata_tests {
     use super::{
-        metadata_to_usize, parse_scheme_socket_call, Response, SchemeSocketCall,
+        metadata_to_usize, parse_scheme_socket_call, Response, SchemeSocketCall, State, UserInner,
     };
     use crate::{
-        context::file::{close_observer, FileDescription, InternalFlags, KernelSchemeRef},
-        scheme::KernelSchemes,
+        context::{
+            file::{close_observer, FileDescription, FileDescriptor, InternalFlags, KernelSchemeRef},
+            memory::PageSpan,
+        },
+        scheme::{KernelScheme, KernelSchemes},
         sync::{CleanLockToken, RwLock, L6},
     };
     use alloc::sync::Arc;
@@ -2293,6 +2296,41 @@ mod fd_metadata_tests {
             .close_owned_descriptors(&mut token);
 
         assert_eq!(close_observer::snapshot(), (1, 1, 1, 1, 1, 1));
+    }
+
+    #[test]
+    fn dead_handler_teardown_closes_waiting_descriptors_and_keeps_span_owned_by_address_space() {
+        let mut token = unsafe { CleanLockToken::new() };
+        let description = time_description(&mut token);
+        let _observer = close_observer::watch(&description);
+        let scheme_id = syscall::data::GlobalSchemes::Time.scheme_id();
+        let inner = UserInner::new(scheme_id, scheme_id, alloc::sync::Weak::new());
+
+        {
+            let mut states = inner.states.lock(token.token());
+            states.insert(State::Waiting {
+                context: alloc::sync::Weak::new(),
+                fds: alloc::vec![Arc::clone(&description)],
+                callee_responsible: PageSpan::new(
+                    crate::memory::Page::containing_address(
+                        crate::memory::VirtualAddress::new(crate::memory::PAGE_SIZE),
+                    ),
+                    1,
+                ),
+                canceling: false,
+            });
+        }
+
+        // The handler context is already unavailable. Its address space, not
+        // the PageSpan value, owns the grants; dropping this UserInner must
+        // still close the transferred descriptors without inventing an unmap.
+        inner.into_drop(&mut token);
+        assert_eq!(close_observer::snapshot(), (1, 1, 1, 2, 0, 0));
+
+        FileDescriptor { description }
+            .close(&mut token)
+            .expect("close final descriptor owner");
+        assert_eq!(close_observer::snapshot(), (2, 2, 2, 1, 1, 1));
     }
 
     #[test]
