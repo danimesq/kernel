@@ -565,3 +565,36 @@ No reset, rebase, squash, force-push, or deletion of either side's commits was p
 Post-merge verification confirmed that the merge commit has both expected parents, `main` is an ancestor of the audit branch, the audit branch has no commits missing from `main`, the FD audit document and branch-side implementation remain present, and the merged files contain no conflict markers.
 
 This is a history/content reconciliation only. It does not constitute a new formatting, compilation, unit-test, ARMv7 build, or QEMU validation run. All earlier validation boundaries remain in force.
+
+
+## FD ownership cleanup and integrated validation (2026-12-16)
+
+### Implementation follow-up
+
+- `AddrSpace::munmap_inner` now preflights every overlapping grant before extracting or unmapping any part of the requested span. A rejected span therefore leaves the grant registry unchanged instead of partially mutating it.
+- `UserInner::into_drop` upgrades the handler address space before tearing down the wait queue and keeps the resulting `Arc<AddrSpaceWrapper>` alive throughout cleanup. `PageSpan` is only a range descriptor; the address space owns the grants. If unmap is rejected, the preflight leaves those grants registered. If the handler context is already unavailable, another address-space owner retains them, or the final owner performs normal address-space reclamation.
+- `WaitCondition::wait` and `wait_inner` no longer tie the borrow of a `LockToken` to the token's inner lock lifetime. This permits the interrupted Pipe write path to release the queue lock token before closing the rejected descriptor batch.
+- `PipeScheme` drains its queued descriptors when the final endpoint closes, independently of whether an in-flight `Arc<Pipe>` prevents `Arc::into_inner` from succeeding. The regression retains an extra Pipe Arc while closing both endpoints.
+- The Pipe tests cover an oversized FDWRITE batch and the interrupted-wait cleanup branch. The latter exercises the exact cleanup helper used by the interruption branch; it does not simulate a live scheduler interruption.
+- `FD_EXCLUSIVE` now rejects the entire shared-reference batch and closes every submitted reference. `CONSUME` closes the consumed descriptor batch even when the scheme call returns an error.
+- UserScheme teardown closes descriptors in `Waiting`, `Responded(Fd)`, and `Responded(MultipleFds)` states after the handler context becomes unavailable. Orphaned single- and multiple-FD responses also have direct cleanup regressions.
+- The test-only close observer now installs a stable mock per-CPU block before scheme setup and retains it until the test thread exits, so `CleanLockToken` teardown cannot observe a dangling per-CPU pointer.
+- The feature-gated ARMv7 debug probe was reconciled with the wrapped handle map by reading `.handles.len()`.
+
+### Validation evidence
+
+- Kernel workflow run **#153**, source commit `88b5a233e2ef163e3fcc1a0cae820ccca555f84a`: formatting checks for all eight Rust files touched by this follow-up, syscall ABI check, RMM AArch32 check/build/host tests, focused FD regressions, host kernel tests, complete AArch32 kernel check, ELF link/metadata, and Cortex-A7 QEMU smoke boot all passed.
+- The broad host suite excludes `context::switch::tests::test_work_stealing`, which independently SIGSEGVs in this host harness. It is not counted as a passing test and remains a separate issue. All other host tests in the configured run passed.
+- Focused FD regression groups passed: shared descriptor close observer; transactional munmap preflight; UserScheme response and handler teardown; `FD_EXCLUSIVE` and `CONSUME`; Pipe queue teardown, capacity rejection, and interrupted-write cleanup.
+- Bootloader workflow run **#446** completed the production ARMv7 handoff on the formatted kernel predecessor `3369b3ad65036f2a4bda240e9ce64eca9f751bee`. It emitted `ARMV7: USERSPACE PROC CREATE OPENAT ROLLBACK PASSED` exactly once. For context id 8, the observed registry count changed 3 to 2, handle count 2 to 1, free frames 19290 to 19309, and used frames 843 to 824; the final address-space owner and page tables were reclaimed.
+- A second production QEMU run is checking the exact final code commit `88b5a233e2ef163e3fcc1a0cae820ccca555f84a` (bootloader workflow run **#447**, in progress at report time).
+
+### Validation boundaries and remaining gaps
+
+- The `munmap_preflight` tests exercise the transactional validation helper, not a forced failure halfway through a live hardware unmap. The implementation's preflight is what prevents that partial mutation.
+- The UserScheme dead-handler test exercises teardown with an unavailable handler context and populated Waiting/Responded states; it is not a concurrent live caller-death race test.
+- The Pipe interruption regression exercises the cleanup helper called by the interrupted wait branch, not an actual asynchronous scheduler signal.
+- The `FD_EXCLUSIVE` and `CONSUME` regressions exercise the extracted production cleanup helpers rather than invoking a complete userspace syscall through a live context.
+- The production QEMU scenario validates the ARMv7 loader/kernel handoff and ProcScheme create/OPENAT rollback. It does not itself exercise UserScheme FD transfer, PipeScheme FDWRITE, or the FD_EXCLUSIVE/CONSUME syscall paths.
+- The production QEMU target is the single-core Cortex-A7 environment; it is not SMP or physical-board validation.
+- Repository-wide `cargo fmt --all -- --check` reports formatting drift in unrelated files already present on the merged tree. The CI formatting gate therefore checks the eight Rust files changed by this follow-up, and those checks pass.
