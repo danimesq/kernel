@@ -17,7 +17,7 @@ use syscall::{
 use crate::{
     context::{
         self,
-        context::{bulk_insert_fds, HardBlockedReason},
+        context::{bulk_insert_fds, close_descriptions, HardBlockedReason},
         file::{FileDescription, FileDescriptor, InternalFlags, LockedFileDescription},
         memory::{
             handle_notify_files, AddrSpace, AddrSpaceWrapper, BorrowedFmapSource, Grant,
@@ -184,13 +184,15 @@ impl UserInner {
     }
 
     fn next_id(&self, token: &mut CleanLockToken) -> Result<u32> {
-        let idx = {
-            let mut states = self.states.lock(token.token());
-            states.insert(State::Placeholder)
-        };
+        let mut states = self.states.lock(token.token());
+        let idx = states.insert(State::Placeholder);
 
-        // TODO: implement blocking?
-        u32::try_from(idx).map_err(|_| Error::new(EAGAIN))
+        // Avoid leaving an unreachable Placeholder behind if the request ID
+        // cannot be represented by the userspace ABI.
+        u32::try_from(idx).map_err(|_| {
+            let _ = states.remove(idx);
+            Error::new(EAGAIN)
+        })
     }
 
     fn call(
@@ -203,12 +205,20 @@ impl UserInner {
         token: &mut CleanLockToken,
         allow_direct_switch: bool,
     ) -> Result<Response> {
+        let tag = match self.next_id(token) {
+            Ok(tag) => tag,
+            Err(error) => {
+                close_descriptions(fds, token);
+                return Err(error);
+            }
+        };
+
         self.call_inner(
             fds,
             Sqe {
                 opcode: opcode as u8,
                 sqe_flags: SqeFlags::empty(),
-                tag: self.next_id(token)?,
+                tag,
                 caller: ctx.pid as u64,
                 args: {
                     let mut a = args.args();
