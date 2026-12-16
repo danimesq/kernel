@@ -75,6 +75,16 @@ impl Response {
             Response::Fd(_) | Response::MultipleFds(_) => Err(Error::new(EIO)),
         }
     }
+
+    fn close_owned_descriptors(self, token: &mut CleanLockToken) {
+        match self {
+            Response::Fd(description) => {
+                let _ = (crate::context::file::FileDescriptor { description }).close(token);
+            }
+            Response::MultipleFds(Some(descriptions)) => close_descriptions(descriptions, token),
+            Response::Regular(..) | Response::MultipleFds(None) => {}
+        }
+    }
 }
 
 const ONE: NonZeroUsize = match NonZeroUsize::new(1) {
@@ -948,6 +958,7 @@ impl UserInner {
     }
     fn respond(&self, tag: u32, mut response: Response, token: &mut CleanLockToken) -> Result<()> {
         let to_close: Vec<Arc<LockedFileDescription>>;
+        let mut orphaned_response = None;
 
         {
             let mut states_lock = self.states.lock(token.token());
@@ -955,10 +966,16 @@ impl UserInner {
             match states.get_mut(tag as usize) {
                 Some(o) => match mem::replace(o, State::Placeholder) {
                     // invalid state
-                    State::Placeholder => return Err(Error::new(EBADFD)),
+                    State::Placeholder => {
+                        drop(states_lock);
+                        response.close_owned_descriptors(token);
+                        return Err(Error::new(EBADFD));
+                    }
                     // invalid scheme to kernel call
                     old_state @ (State::Responded(_) | State::Fmap(_)) => {
                         *o = old_state;
+                        drop(states_lock);
+                        response.close_owned_descriptors(token);
                         return Err(Error::new(EINVAL));
                     }
 
@@ -1009,6 +1026,7 @@ impl UserInner {
                             }
                             None => {
                                 states.remove(tag as usize);
+                                orphaned_response = Some(response);
                             }
                         }
 
@@ -1033,10 +1051,17 @@ impl UserInner {
                     }
                 },
                 // invalid state
-                None => return Err(Error::new(EBADFD)),
+                None => {
+                    drop(states_lock);
+                    response.close_owned_descriptors(token);
+                    return Err(Error::new(EBADFD));
+                }
             }
         }
 
+        if let Some(response) = orphaned_response {
+            response.close_owned_descriptors(token);
+        }
         close_descriptions(to_close, token);
         Ok(())
     }
