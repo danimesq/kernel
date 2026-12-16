@@ -587,7 +587,7 @@ This is a history/content reconciliation only. It does not constitute a new form
 - The broad host suite excludes `context::switch::tests::test_work_stealing`, which independently SIGSEGVs in this host harness. It is not counted as a passing test and remains a separate issue. All other host tests in the configured run passed.
 - Focused FD regression groups passed: shared descriptor close observer; transactional munmap preflight; UserScheme response and handler teardown; `FD_EXCLUSIVE` and `CONSUME`; Pipe queue teardown, capacity rejection, and interrupted-write cleanup.
 - Bootloader workflow run **#446** completed the production ARMv7 handoff on the formatted kernel predecessor `3369b3ad65036f2a4bda240e9ce64eca9f751bee`. It emitted `ARMV7: USERSPACE PROC CREATE OPENAT ROLLBACK PASSED` exactly once. For context id 8, the observed registry count changed 3 to 2, handle count 2 to 1, free frames 19290 to 19309, and used frames 843 to 824; the final address-space owner and page tables were reclaimed.
-- A second production QEMU run is checking the exact final code commit `88b5a233e2ef163e3fcc1a0cae820ccca555f84a` (bootloader workflow run **#447**, in progress at report time).
+- Bootloader workflow run **#447** completed successfully against the exact final code commit `88b5a233e2ef163e3fcc1a0cae820ccca555f84a`. It emitted `ARMV7: USERSPACE PROC CREATE OPENAT ROLLBACK PASSED` exactly once. The final observer snapshot for context id 8 showed contexts 3 to 2, handles 2 to 1, free frames 19290 to 19309, used frames 843 to 824, grant cleanup, page-table return, and final address-space reference release.
 
 ### Validation boundaries and remaining gaps
 
