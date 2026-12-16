@@ -543,3 +543,23 @@ pub struct Pipe {
     has_run_dup: AtomicBool,
     fd_queue: Mutex<L1, VecDeque<Arc<LockedFileDescription>>>,
 }
+
+
+#[cfg(test)]
+mod tests {
+    use super::fd_batch_fits;
+
+    #[test]
+    fn fd_batch_capacity_is_checked_for_the_entire_batch() {
+        let max = crate::context::CONTEXT_MAX_FILES;
+
+        assert!(fd_batch_fits(0, 0));
+        assert!(fd_batch_fits(0, max));
+        assert!(fd_batch_fits(max - 1, 1));
+        assert!(fd_batch_fits(max - 2, 2));
+
+        assert!(!fd_batch_fits(max - 1, 2));
+        assert!(!fd_batch_fits(max, 1));
+        assert!(!fd_batch_fits(usize::MAX, 1));
+    }
+}
