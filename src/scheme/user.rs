@@ -2244,11 +2244,9 @@ fn current_uid_gid(token: &mut CleanLockToken) -> [u32; 2] {
     [p.euid, p.egid]
 }
 
-
 #[cfg(test)]
 mod fd_metadata_tests {
-    use super::{metadata_to_usize, parse_scheme_socket_call};
-    use crate::syscall::flag::SchemeSocketCall;
+    use super::{metadata_to_usize, parse_scheme_socket_call, SchemeSocketCall};
 
     #[test]
     fn armv7_metadata_values_do_not_truncate_into_valid_fd_verbs() {
@@ -2273,6 +2271,9 @@ mod fd_metadata_tests {
     #[test]
     fn native_metadata_conversion_accepts_the_native_word_maximum() {
         let native_max = usize::MAX as u64;
-        assert_eq!(metadata_to_usize(native_max, native_max).unwrap(), usize::MAX);
+        assert_eq!(
+            metadata_to_usize(native_max, native_max).unwrap(),
+            usize::MAX
+        );
     }
 }
