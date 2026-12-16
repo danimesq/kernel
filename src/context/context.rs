@@ -850,18 +850,17 @@ impl FdTbl {
             return Err(file);
         }
 
-        let slot = {
+        {
             let (fdtbl, real_index) = self.select_fdtbl_mut(index);
-            fdtbl.get_slot_mut(real_index)
-        };
-        let Some(slot) = slot else {
-            return Err(file);
-        };
-        if slot.is_some() {
-            return Err(file);
+            let Some(slot) = fdtbl.get_slot_mut(real_index) else {
+                return Err(file);
+            };
+            if slot.is_some() {
+                return Err(file);
+            }
+            *slot = Some(file);
         }
 
-        *slot = Some(file);
         self.active_count += 1;
         Ok(i)
     }
