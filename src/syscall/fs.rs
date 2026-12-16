@@ -713,17 +713,17 @@ mod fd_ownership_tests {
         let mut token = unsafe { CleanLockToken::new() };
         let description = time_description(&mut token);
         let _observer = close_observer::watch(&description);
-        let submitted = Arc::clone(&description);
+        let submitted = alloc::vec![Arc::clone(&description), Arc::clone(&description)];
 
-        let error = accept_exclusive_fd_batch(alloc::vec![submitted], &mut token)
-            .expect_err("shared descriptor must fail FD_EXCLUSIVE");
+        let error = accept_exclusive_fd_batch(submitted, &mut token)
+            .expect_err("shared descriptor batch must fail FD_EXCLUSIVE");
         assert_eq!(error.errno, syscall::error::EBUSY);
-        assert_eq!(close_observer::snapshot(), (1, 1, 1, 2, 0, 0));
+        assert_eq!(close_observer::snapshot(), (2, 2, 2, 2, 0, 0));
 
         FileDescriptor { description }
             .close(&mut token)
             .expect("close final descriptor owner");
-        assert_eq!(close_observer::snapshot(), (2, 2, 2, 1, 1, 1));
+        assert_eq!(close_observer::snapshot(), (3, 3, 3, 1, 1, 1));
     }
 
     #[test]
@@ -732,7 +732,12 @@ mod fd_ownership_tests {
         let description = time_description(&mut token);
         let _observer = close_observer::watch(&description);
         let target_file = Arc::clone(&description);
-        let consumed = alloc::vec![FileDescriptor { description }];
+        let consumed = alloc::vec![
+            FileDescriptor {
+                description: Arc::clone(&description),
+            },
+            FileDescriptor { description },
+        ];
 
         let result = close_consumed_call_descriptors(
             Err(syscall::error::Error::new(EIO)),
@@ -742,6 +747,6 @@ mod fd_ownership_tests {
         );
 
         assert_eq!(result.unwrap_err().errno, EIO);
-        assert_eq!(close_observer::snapshot(), (1, 1, 1, 1, 1, 1));
+        assert_eq!(close_observer::snapshot(), (2, 2, 2, 1, 1, 1));
     }
 }
