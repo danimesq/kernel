@@ -200,22 +200,26 @@ pub(crate) mod close_observer {
 
     pub(crate) struct ObserverGuard;
 
+    pub(crate) fn install_mock_percpu() {
+        MOCK_PERCPU_OWNER.with(|owner| {
+            let mut owner = owner.borrow_mut();
+            if owner.is_none() {
+                *owner = Some(Box::new(PercpuBlock::init(LogicalCpuId::new(0))));
+            }
+            let ptr = owner.as_ref().expect("mock percpu installed").as_ref()
+                as *const PercpuBlock;
+            PercpuBlock::set_mock_current(ptr);
+        });
+    }
+
     pub(crate) fn watch(description: &Arc<LockedFileDescription>) -> ObserverGuard {
+        install_mock_percpu();
         while OBSERVER_LOCKED
             .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
             .is_err()
         {
             core::hint::spin_loop();
         }
-
-        // Descriptor close reaches event::unregister_file, which consults
-        // PercpuBlock::current(). Give the host test thread a stable mock CPU.
-        MOCK_PERCPU_OWNER.with(|owner| {
-            let percpu = Box::new(PercpuBlock::init(LogicalCpuId::new(0)));
-            let ptr = &*percpu as *const PercpuBlock;
-            *owner.borrow_mut() = Some(percpu);
-            PercpuBlock::set_mock_current(ptr);
-        });
 
         DESCRIPTOR_CLOSES.store(0, Ordering::Relaxed);
         DETACHES.store(0, Ordering::Relaxed);
@@ -294,6 +298,7 @@ mod tests {
 
     #[test]
     fn shared_descriptor_close_detaches_without_closing_until_last_arc() {
+        close_observer::install_mock_percpu();
         let mut token = unsafe { CleanLockToken::new() };
         let scheme = KernelSchemes::Global(GlobalSchemes::Time);
         let number = scheme
