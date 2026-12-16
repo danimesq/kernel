@@ -545,3 +545,23 @@ Commits: `1c3a0a949b0c4092b20893ea7ce543197cad19c5`, `3b5d74cc89c32295a58bf4b85f
 These new PipeScheme and UserScheme regressions are committed source only. No host test, formatting, compile, ARMv7 or QEMU run has yet been associated with these commits. Do not report them as passing until executed.
 
 The broader UserScheme caller-death, munmap failure, handler-address-space and grant/frame lifetime matrix remains open. In particular, `into_drop` still logs an error when handler-side `munmap` fails; the ownership of the consumed `PageSpan` and any partially unmapped grants needs a dedicated transactional/retention design before changing that path.
+
+
+## Branch-history reconciliation with main (2026-12-16 17:20 BRT)
+
+The audit branch had diverged from `main`: 145 audit-side commits and 12 main-side commits after merge base `bdbfb27f4a71b0282f880fa3298625cb65b8bcf3`. The histories were reconciled with a real two-parent merge commit:
+
+- Merge commit: `f7b995d1bf9c88c0b3db3c5e0bf455c656e13a21`
+- First parent (audit branch before reconciliation): `b365bdf6ad2b09bf0adc95301cd8e68cf5851ec9`
+- Second parent (main): `458cc4358907a9e77687479d35fdb58ff0c859c1`
+
+No reset, rebase, squash, force-push, or deletion of either side's commits was performed. The branch's existing tree was retained as the merge base for content composition, and the main-side additions were incorporated:
+
+- Added `AGENTS.md`, the ARMv7 DMA coherency contract, the RedoxFS 0.9+ integration plan, and the security-hardening policy.
+- Merged the main README's repository-ownership and security-hardening guidance into the audit branch's existing README.
+- Preserved the audit branch's ARMv7 and FD-audit document index while adding the main-side DMA, RedoxFS, and security entries.
+- Merged the main-side ARMv7 DMA cache-alias maintenance function and grant-time call into the branch's newer `src/context/memory.rs`, retaining the branch-side memory-management changes.
+
+Post-merge verification confirmed that the merge commit has both expected parents, `main` is an ancestor of the audit branch, the audit branch has no commits missing from `main`, the FD audit document and branch-side implementation remain present, and the merged files contain no conflict markers.
+
+This is a history/content reconciliation only. It does not constitute a new formatting, compilation, unit-test, ARMv7 build, or QEMU validation run. All earlier validation boundaries remain in force.
