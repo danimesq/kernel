@@ -172,7 +172,7 @@ impl FileDescriptor {
 }
 
 #[cfg(test)]
-mod close_observer {
+pub(crate) mod close_observer {
     use super::LockedFileDescription;
     use alloc::sync::Arc;
     use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -188,9 +188,9 @@ mod close_observer {
     static SCHEME_CLOSE_COMPLETIONS: AtomicUsize = AtomicUsize::new(0);
     static LAST_ARC_STRONG_COUNT: AtomicUsize = AtomicUsize::new(0);
 
-    pub(super) struct ObserverGuard;
+    pub(crate) struct ObserverGuard;
 
-    pub(super) fn watch(description: &Arc<LockedFileDescription>) -> ObserverGuard {
+    pub(crate) fn watch(description: &Arc<LockedFileDescription>) -> ObserverGuard {
         while OBSERVER_LOCKED
             .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
             .is_err()
@@ -244,7 +244,7 @@ mod close_observer {
         }
     }
 
-    pub(super) fn snapshot() -> (usize, usize, usize, usize, usize, usize) {
+    pub(crate) fn snapshot() -> (usize, usize, usize, usize, usize, usize) {
         (
             DESCRIPTOR_CLOSES.load(Ordering::Relaxed),
             DETACHES.load(Ordering::Relaxed),
