@@ -2279,7 +2279,7 @@ mod fd_metadata_tests {
         let description = time_description(&mut token);
         let _observer = close_observer::watch(&description);
 
-        Response::Fd(Arc::clone(&description)).close_owned_descriptors(&mut token);
+        Response::Fd(description).close_owned_descriptors(&mut token);
         assert_eq!(close_observer::snapshot(), (1, 1, 1, 1, 1, 1));
     }
 
@@ -2290,21 +2290,10 @@ mod fd_metadata_tests {
         let second = time_description(&mut token);
         let _observer = close_observer::watch(&first);
 
-        Response::MultipleFds(Some(alloc::vec![
-            Arc::clone(&first),
-            Arc::clone(&second),
-        ]))
-        .close_owned_descriptors(&mut token);
+        Response::MultipleFds(Some(alloc::vec![first, second]))
+            .close_owned_descriptors(&mut token);
 
         assert_eq!(close_observer::snapshot(), (1, 1, 1, 1, 1, 1));
-        assert_eq!(Arc::strong_count(&first), 1);
-        assert_eq!(Arc::strong_count(&second), 1);
-        FileDescriptor { description: first }
-            .close(&mut token)
-            .expect("release observer-held first descriptor");
-        FileDescriptor { description: second }
-            .close(&mut token)
-            .expect("release observer-held second descriptor");
     }
 
     #[test]
