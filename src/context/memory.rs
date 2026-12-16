@@ -168,8 +168,14 @@ impl UnmapResult {
         let funmap_result = scheme_res
             .and_then(|scheme| scheme.kfunmap(number, base_offset, self.size, self.flags, token));
 
+        #[cfg(test)]
+        let description_ptr = Arc::as_ptr(&description) as usize;
         if let Ok(fd) = Arc::try_unwrap(description) {
-            fd.into_inner().try_close(token)?;
+            fd.into_inner().try_close(
+                token,
+                #[cfg(test)]
+                description_ptr,
+            )?;
         }
         funmap_result?;
 
