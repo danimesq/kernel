@@ -509,3 +509,39 @@ Commit: `17876be383f0931a8fb1a229d2867f53daea013c` (includes the preceding obser
 ### Validation boundary
 
 The observer changes are committed but not yet formatted, compiled, or executed. The kernel repository currently has no workflow run associated with this audit-branch commit. The QEMU result above validates the separate paired ProcScheme implementation, not this new test observer. Continue to distinguish those two evidence tracks.
+
+
+## Follow-up: Pipe queued-FD teardown and orphaned UserScheme response tests (2026-12-16 17:10 BRT)
+
+### PipeScheme ownership defect and fix
+
+Inspection of `PipeScheme::close` found that a pipe's `fd_queue` held `Arc<LockedFileDescription>` values, but final pipe destruction previously dropped the queue without calling `close_descriptions`. Dropping those Arcs bypassed descriptor detach and scheme-close notifications.
+
+A second lifetime issue mattered: waiting for `Arc::into_inner(pipe)` to succeed was insufficient. An in-flight operation may retain another `Arc<Pipe>` after the final endpoint is closed. The queue must be drained when the final endpoint is marked closed and removed from `PIPES`, independently of whether all external Pipe Arcs have disappeared.
+
+The final-endpoint path now drains `fd_queue` under its mutex and explicitly calls `close_descriptions`. The reader-alive flag is cleared before acquiring the queue lock; a concurrent writer either finishes its enqueue before the drain or observes the closed reader and closes its rejected descriptors.
+
+Added regressions:
+
+- `final_pipe_endpoint_closes_queued_descriptors`: a descriptor queued by `kfdwrite` remains owned while the reader endpoint closes, then is detached and scheme-closed when the writer endpoint closes last.
+- `fdwrite_to_closed_reader_closes_rejected_descriptors`: a rejected FDWRITE after reader closure explicitly closes the submitted descriptor.
+- Existing batch-capacity boundary test remains intact.
+
+Commits: `9bfc9a10714ba203b414e7f5bb00ad1cc2c07e98`, `83bf5b0d6feeb5afdc7ce9d358cd23e7244a34f3`, `9decbaa7bec2c3deadc64c4eb5b9ab2e776111c4`, `70b836bd4bd6a8bd31339650e67cd4d9130baacb`.
+
+### UserScheme orphaned response ownership
+
+Added direct regressions for the response cleanup primitive used by orphaned/invalid response paths:
+
+- `Response::Fd` closes the transferred description through FileDescriptor::close.
+- `Response::MultipleFds(Some(...))` closes every description in the transferred batch.
+
+Both use the pointer-scoped observer and assert detach attempt/completion, final Arc close-path entry, and successful scheme close. Existing ARMv7 metadata truncation/request-ID tests remain unchanged.
+
+Commits: `1c3a0a949b0c4092b20893ea7ce543197cad19c5`, `3b5d74cc89c32295a58bf4b85f58a6fb17931217`.
+
+### Validation boundary
+
+These new PipeScheme and UserScheme regressions are committed source only. No host test, formatting, compile, ARMv7 or QEMU run has yet been associated with these commits. Do not report them as passing until executed.
+
+The broader UserScheme caller-death, munmap failure, handler-address-space and grant/frame lifetime matrix remains open. In particular, `into_drop` still logs an error when handler-side `munmap` fails; the ownership of the consumed `PageSpan` and any partially unmapped grants needs a dedicated transactional/retention design before changing that path.
