@@ -402,7 +402,7 @@ impl Context {
         i: FileHandle,
         file: FileDescriptor,
         lock_token: &mut LockToken<L4>,
-    ) -> core::result::Result<FileHandle, FileDescriptor> {
+    ) -> core::result::Result<(FileHandle, Option<FileDescriptor>), FileDescriptor> {
         self.files
             .write(lock_token.token())
             .insert_file_checked(i, file)
@@ -839,30 +839,28 @@ impl FdTbl {
         &mut self,
         i: FileHandle,
         file: FileDescriptor,
-    ) -> core::result::Result<FileHandle, FileDescriptor> {
+    ) -> core::result::Result<(FileHandle, Option<FileDescriptor>), FileDescriptor> {
         let index = i.get();
+        if Self::strip_tags(index) >= super::CONTEXT_MAX_FILES {
+            return Err(file);
+        }
         let is_occupied = self.is_occupied(index);
-
-        if Self::strip_tags(index) >= super::CONTEXT_MAX_FILES
-            || (!is_occupied && self.active_count >= super::CONTEXT_MAX_FILES)
-            || is_occupied
-        {
+        if !is_occupied && self.active_count >= super::CONTEXT_MAX_FILES {
             return Err(file);
         }
 
-        {
+        let old = {
             let (fdtbl, real_index) = self.select_fdtbl_mut(index);
             let Some(slot) = fdtbl.get_slot_mut(real_index) else {
                 return Err(file);
             };
-            if slot.is_some() {
-                return Err(file);
-            }
-            *slot = Some(file);
-        }
+            slot.replace(file)
+        };
 
-        self.active_count += 1;
-        Ok(i)
+        if old.is_none() {
+            self.active_count += 1;
+        }
+        Ok((i, old))
     }
 
     fn bulk_insert_files(
