@@ -116,14 +116,18 @@ pub struct FileDescriptor {
 impl FileDescription {
     /// Try closing a file, although at this point the description will be destroyed anyway, if
     /// doing so fails.
-    pub fn try_close(self, token: &mut CleanLockToken) -> Result<()> {
+    pub fn try_close(
+        self,
+        token: &mut CleanLockToken,
+        #[cfg(test)] description_ptr: usize,
+    ) -> Result<()> {
         let scheme = self.scheme_ref.upgrade()?;
         event::unregister_file(scheme.scheme_id(), self.number, token);
 
         let result = scheme.close(self.number, token);
         #[cfg(test)]
         if result.is_ok() {
-            close_observer::record_scheme_close_completed();
+            close_observer::record_scheme_close_completed(description_ptr);
         }
         result
     }
@@ -149,14 +153,18 @@ impl FileDescriptor {
                 close_observer::record_detach_attempt(description_ptr);
                 scheme.detach(number, token)?;
                 #[cfg(test)]
-                close_observer::record_detach_completed();
+                close_observer::record_detach_completed(description_ptr);
             }
         }
 
         if let Ok(file) = Arc::try_unwrap(self.description).map(RwLock::into_inner) {
             #[cfg(test)]
             close_observer::record_final_close_attempt(description_ptr);
-            file.try_close(token)?;
+            file.try_close(
+                token,
+                #[cfg(test)]
+                description_ptr,
+            )?;
         }
 
         Ok(())
@@ -218,8 +226,10 @@ mod close_observer {
         }
     }
 
-    pub(super) fn record_detach_completed() {
-        DETACH_COMPLETIONS.fetch_add(1, Ordering::Relaxed);
+    pub(super) fn record_detach_completed(description_ptr: usize) {
+        if is_observed(description_ptr) {
+            DETACH_COMPLETIONS.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     pub(super) fn record_final_close_attempt(description_ptr: usize) {
@@ -228,8 +238,10 @@ mod close_observer {
         }
     }
 
-    pub(super) fn record_scheme_close_completed() {
-        SCHEME_CLOSE_COMPLETIONS.fetch_add(1, Ordering::Relaxed);
+    pub(super) fn record_scheme_close_completed(description_ptr: usize) {
+        if is_observed(description_ptr) {
+            SCHEME_CLOSE_COMPLETIONS.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     pub(super) fn snapshot() -> (usize, usize, usize, usize, usize, usize) {
