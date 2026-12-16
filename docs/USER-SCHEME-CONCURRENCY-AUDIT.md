@@ -119,8 +119,55 @@ same grant.
 7. Record exact commands, outcomes, and any unsupported schedules. Do not
    describe deterministic state tests as real race coverage.
 
+## Refined findings from the implementation pass
+
+The source inspection resolves part of the original ownership question and
+narrows what still needs implementation:
+
+- In `respond`, `context.upgrade()` is performed while the state-table lock
+  is held. A successful upgrade yields a strong context reference before the
+  lock is released. Therefore the caller context cannot disappear between
+  the liveness decision and the subsequent `unblock_context` call. The state
+  lock also serializes competing responses claiming the same `Waiting`
+  entry. The missing evidence is a real scheduled interleaving test, not an
+  identified gap in this atomic transition.
+- `into_drop` is protected by the documented in-flight `Arc<UserInner>`
+  invariant. A call still executing keeps the inner object alive, so scheme
+  handle removal alone cannot drain its states prematurely.
+- `PageSpan` is not a resource owner. The owning `AddrSpaceWrapper` contains
+  the grant registry, and `munmap` delegates to `AddrSpace::munmap_inner`.
+  That routine validates the complete requested span before extracting the
+  first grant. The existing memory test
+  `munmap_preflight_rejects_later_pinned_grant_before_mutating_any_grant`
+  asserts that a rejected range leaves both grants registered. Thus an
+  unmap error does not lose the grant merely because the copied range value
+  was consumed by the call.
+- The remaining subtlety is lifetime after failed unmap: teardown must keep
+  the relevant address-space owner alive until the final owner performs its
+  normal reclamation. The current `into_drop` snapshots an `Arc<AddrSpaceWrapper>`
+  before draining states, and logs an unmap failure rather than dropping
+  ownership through the `PageSpan`. This is a source-level ownership argument;
+  a live address-space test is still needed to prove reclamation.
+- `respond` deliberately unblocks the caller before attempting the
+  callee-owned unmap. This is an observable overlap, not automatically a
+  defect: the grant remains registered in the handler's address space. The
+  test must prove that caller progress, failed unmap, and final address-space
+  teardown do not create double reclamation or a leaked grant. Do not reorder
+  the wakeup merely to make the test easier; that would change syscall
+  semantics and needs a separate correctness argument.
+
+## Implementation decision
+
+Do not add a fake threaded test or change wakeup/unmap ordering based only on
+source inspection. The next code change must use the repository's actual
+kernel test/scheduler harness and exercise a real address space with a
+controlled unmap rejection. If that harness cannot run on the available
+host, land only a narrowly scoped test seam plus CI-backed evidence, not a
+claim that the concurrency race has been tested.
+
 ## Current validation status
 
-This document records source-level analysis only. No concurrency test was
-added or executed in this preparatory step. No kernel build, QEMU run, or
-formatting check was run here.
+This document records source-level analysis only. The implementation pass
+also inspected the grant registry, unmap preflight, and existing regression
+test. No concurrency test was added or executed. No kernel build, QEMU run,
+or formatting check was run here.
