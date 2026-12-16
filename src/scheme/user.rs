@@ -2250,7 +2250,62 @@ fn current_uid_gid(token: &mut CleanLockToken) -> [u32; 2] {
 
 #[cfg(test)]
 mod fd_metadata_tests {
-    use super::{metadata_to_usize, parse_scheme_socket_call, SchemeSocketCall};
+    use super::{
+        metadata_to_usize, parse_scheme_socket_call, Response, SchemeSocketCall,
+    };
+    use crate::{
+        context::file::{close_observer, FileDescription, InternalFlags, KernelSchemeRef},
+        scheme::KernelSchemes,
+        sync::{CleanLockToken, RwLock, L6},
+    };
+    use alloc::sync::Arc;
+    use syscall::GlobalSchemes;
+
+    fn time_description(token: &mut CleanLockToken) -> Arc<crate::context::file::LockedFileDescription> {
+        let scheme = KernelSchemes::Global(GlobalSchemes::Time);
+        let number = scheme.scheme_root(token).expect("Time scheme root");
+        Arc::new(RwLock::<L6, _>::new(FileDescription {
+            offset: 0,
+            scheme_ref: KernelSchemeRef::Global(GlobalSchemes::Time),
+            number,
+            flags: 0,
+            internal_flags: InternalFlags::NOTIFY_ON_NEXT_DETACH,
+        }))
+    }
+
+    #[test]
+    fn orphaned_single_fd_response_closes_its_owned_description() {
+        let mut token = unsafe { CleanLockToken::new() };
+        let description = time_description(&mut token);
+        let _observer = close_observer::watch(&description);
+
+        Response::Fd(Arc::clone(&description)).close_owned_descriptors(&mut token);
+        assert_eq!(close_observer::snapshot(), (1, 1, 1, 1, 1, 1));
+    }
+
+    #[test]
+    fn orphaned_multiple_fd_response_closes_every_owned_description() {
+        let mut token = unsafe { CleanLockToken::new() };
+        let first = time_description(&mut token);
+        let second = time_description(&mut token);
+        let _observer = close_observer::watch(&first);
+
+        Response::MultipleFds(Some(alloc::vec![
+            Arc::clone(&first),
+            Arc::clone(&second),
+        ]))
+        .close_owned_descriptors(&mut token);
+
+        assert_eq!(close_observer::snapshot(), (1, 1, 1, 1, 1, 1));
+        assert_eq!(Arc::strong_count(&first), 1);
+        assert_eq!(Arc::strong_count(&second), 1);
+        FileDescriptor { description: first }
+            .close(&mut token)
+            .expect("release observer-held first descriptor");
+        FileDescriptor { description: second }
+            .close(&mut token)
+            .expect("release observer-held second descriptor");
+    }
 
     #[test]
     fn armv7_metadata_values_do_not_truncate_into_valid_fd_verbs() {
