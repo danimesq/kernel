@@ -1353,6 +1353,43 @@ impl UserInner {
 
     pub fn into_drop(self, token: &mut CleanLockToken) {
         self.todo.condition.into_drop(token);
+
+        // Any in-flight call holds an Arc<UserInner>, so reaching into_drop
+        // means no caller can still own or complete one of these states.
+        // Recover the handler's address space explicitly: the last scheme
+        // handle may be closed by a process other than the handler itself.
+        let handler_addr_space = self.context.upgrade().and_then(|context| {
+            context
+                .read(token.token())
+                .addr_space()
+                .ok()
+                .map(Arc::clone)
+        });
+
+        let mut states = self.states.into_inner();
+        while let Some(index) = states.iter().next().map(|(index, _)| index) {
+            match states.remove(index) {
+                State::Waiting {
+                    fds,
+                    callee_responsible,
+                    ..
+                } => {
+                    close_descriptions(fds, token);
+
+                    if !callee_responsible.is_empty() {
+                        if let Some(addr_space) = handler_addr_space.as_ref() {
+                            if let Ok(unmapped) =
+                                addr_space.munmap(callee_responsible, true, token)
+                            {
+                                handle_notify_files(unmapped, token);
+                            }
+                        }
+                    }
+                }
+                State::Responded(response) => response.close_owned_descriptors(token),
+                State::Fmap(_) | State::Placeholder => {}
+            }
+        }
     }
 }
 pub struct CaptureGuard<const READ: bool, const WRITE: bool> {
