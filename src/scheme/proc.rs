@@ -1313,8 +1313,8 @@ impl ContextHandle {
                 let (hopefully_this_scheme, number) = extract_scheme_number(addrspace_fd, token)?;
                 verify_scheme(hopefully_this_scheme)?;
 
-                let mut handles = HANDLES.write(token.token());
                 let debug_id = context.read(token.token()).debug_id;
+                let mut handles = HANDLES.write(token.token());
                 let (new_addrspace, source_refs_before) = match handles.get(&number) {
                     Some(Handle {
                         kind: ContextHandle::AddrSpace { addrspace },
