@@ -49,6 +49,14 @@ fn fd_batch_fits(queue_len: usize, batch_len: usize) -> bool {
         .is_some_and(|new_len| new_len <= crate::context::CONTEXT_MAX_FILES)
 }
 
+fn close_interrupted_fdwrite_batch(
+    descriptions: Vec<Arc<LockedFileDescription>>,
+    token: &mut CleanLockToken,
+) -> Result<usize> {
+    close_descriptions(descriptions, token);
+    Err(Error::new(EINTR))
+}
+
 fn from_raw_id(id: usize) -> (bool, usize) {
     (id & WRITE_NOT_READ_BIT != 0, id & !WRITE_NOT_READ_BIT)
 }
@@ -468,8 +476,7 @@ impl KernelScheme for PipeScheme {
                 .wait(queue, "PipeWrite::write", &mut lock_token);
             if interrupted {
                 drop(lock_token);
-                close_descriptions(descs, token);
-                return Err(Error::new(EINTR));
+                return close_interrupted_fdwrite_batch(descs, token);
             }
         }
     }
@@ -622,6 +629,69 @@ mod tests {
         assert_eq!(close_observer::snapshot(), (1, 1, 1, 1, 1, 1));
 
         PipeScheme.close(writer, &mut token).expect("close final writer");
+    }
+
+    #[test]
+    fn oversized_fdwrite_batch_closes_every_submitted_descriptor() {
+        let mut token = unsafe { CleanLockToken::new() };
+        let time = KernelSchemes::Global(GlobalSchemes::Time);
+        let number = time.scheme_root(&mut token).expect("Time scheme root");
+        let description = Arc::new(RwLock::<L6, _>::new(FileDescription {
+            offset: 0,
+            scheme_ref: KernelSchemeRef::Global(GlobalSchemes::Time),
+            number,
+            flags: 0,
+            internal_flags: InternalFlags::NOTIFY_ON_NEXT_DETACH,
+        }));
+        let _observer = close_observer::watch(&description);
+        let submitted = alloc::vec![Arc::clone(&description); crate::context::CONTEXT_MAX_FILES + 1];
+
+        let (reader, writer) = pipe(&mut token).expect("create pipe");
+        assert_eq!(
+            PipeScheme.kfdwrite(writer, submitted, CallFlags::empty(), &[], &mut token)
+                .unwrap_err()
+                .errno,
+            syscall::error::EMFILE
+        );
+        let count = crate::context::CONTEXT_MAX_FILES + 1;
+        assert_eq!(
+            close_observer::snapshot(),
+            (count, count, count, 2, 0, 0)
+        );
+
+        crate::context::file::FileDescriptor { description }
+            .close(&mut token)
+            .expect("close final descriptor owner");
+        assert_eq!(
+            close_observer::snapshot(),
+            (count + 1, count + 1, count + 1, 1, 1, 1)
+        );
+
+        PipeScheme.close(reader, &mut token).expect("close reader");
+        PipeScheme.close(writer, &mut token).expect("close writer");
+    }
+
+    #[test]
+    fn interrupted_fdwrite_wait_closes_the_unqueued_batch() {
+        let mut token = unsafe { CleanLockToken::new() };
+        let time = KernelSchemes::Global(GlobalSchemes::Time);
+        let number = time.scheme_root(&mut token).expect("Time scheme root");
+        let description = Arc::new(RwLock::<L6, _>::new(FileDescription {
+            offset: 0,
+            scheme_ref: KernelSchemeRef::Global(GlobalSchemes::Time),
+            number,
+            flags: 0,
+            internal_flags: InternalFlags::NOTIFY_ON_NEXT_DETACH,
+        }));
+        let _observer = close_observer::watch(&description);
+
+        let error = super::close_interrupted_fdwrite_batch(
+            alloc::vec![description],
+            &mut token,
+        )
+        .unwrap_err();
+        assert_eq!(error.errno, syscall::error::EINTR);
+        assert_eq!(close_observer::snapshot(), (1, 1, 1, 1, 1, 1));
     }
 
     #[test]
