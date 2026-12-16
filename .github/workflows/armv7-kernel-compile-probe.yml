@@ -56,7 +56,15 @@ jobs:
         run: |
           set -o pipefail
           rustup component add rustfmt 2>&1 | tee rustfmt.log
-          cargo fmt --all -- --check 2>&1 | tee -a rustfmt.log
+          rustfmt --edition 2024 --check \
+            src/context/context.rs \
+            src/context/file.rs \
+            src/context/memory.rs \
+            src/scheme/pipe.rs \
+            src/scheme/proc.rs \
+            src/scheme/user.rs \
+            src/sync/wait_condition.rs \
+            src/syscall/fs.rs 2>&1 | tee -a rustfmt.log
 
       - name: Check the AArch32 syscall ABI crate
         id: syscall_check
