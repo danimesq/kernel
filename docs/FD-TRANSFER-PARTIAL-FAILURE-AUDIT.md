@@ -245,3 +245,43 @@ The original documentation-only checkpoint commits remain intact. No rebase or m
 ### Updated continuation prompt
 
 Continue on danimesq/kernel branch audit/fd-transfer-error-cleanup-20261216. Read this document first, inspect the current branch HEAD and the full diff, then run formatting and compilation before adding more changes. Preserve the commits already on this branch. Fix any compiler findings, add descriptor close-count regression coverage for the remaining error paths, inspect UserInner state teardown/caller-death races, then resume the Proc creation/configuration failpoint campaign. Do not claim tests or runtime acceptance that have not actually been executed.
+
+
+## Execution update after 2026-12-16 11:32 BRT
+
+### Branch and diff verification
+
+- The live branch ref was queried again before this documentation update. Its HEAD was `c9540df300eee8b4b928715101a4fcb4de0082bc`, matching the 08:02 BRT checkpoint SHA.
+- GitHub compare against `efa581aa84abe6615b9f82524a5c97bc022e9fbe` reports **20 commits ahead, 0 behind**, with that exact base as the merge base.
+- The complete compare response contains seven changed paths: this audit report, `docs/README.md`, and the five expected source files (`src/scheme/mod.rs`, `src/scheme/pipe.rs`, `src/scheme/proc.rs`, `src/scheme/user.rs`, and `src/syscall/fs.rs`). No unexpected path was present.
+- The 20-commit sequence was enumerated. The 16 implementation commits and the two original documentation checkpoint commits remain intact; no history-changing operation was performed.
+
+### Validation environment and evidence
+
+- The available execution container has Git 2.47.3, but `cargo`, `rustc`, `rustfmt`, and `rustup` are unavailable.
+- A clone of the branch was attempted, but the container could not resolve `github.com`. Consequently, there is no local checkout on which to run Rust tooling.
+- GitHub Actions was queried for this exact HEAD with both `push` and `pull_request` events. Both queries returned no workflow runs. The commit status endpoint also returned no status entries.
+- The checked-in ARMv7 workflow is configured for `pull_request` and `workflow_dispatch`; no workflow-dispatch action is exposed in the available GitHub tools. No PR was opened.
+- **Not run in this continuation:** rustfmt, host compilation, host tests, ARMv7 syscall/RMM checks, ARMv7 kernel build, ELF validation, QEMU, or runtime failpoint scenarios. The existing pipe capacity test is present in source, but remains unexecuted. No compile or runtime acceptance claim is made.
+
+### Additional source-review findings
+
+1. **ARMv7 metadata conversion remains unchecked.** In `src/scheme/user.rs`, `UserInner::call_fdwrite` parses `metadata[0]` using `metadata[0] as usize`. The metadata element is `u64`; on a 32-bit target this truncates high bits before `SchemeSocketCall::try_from_raw`. The adjacent request-ID conversion already uses `usize::try_from`, but the verb conversion does not. A malformed value with nonzero high bits can therefore alias a valid low-width verb. Follow-up: use checked conversion, explicitly close the rejected descriptor batch, and add a 32-bit regression case.
+
+2. **Handler-address-space cleanup needs failure-state coverage.** `UserInner::respond` takes `callee_responsible` out of `State::Waiting` and resolves the unmap target with `AddrSpace::current()`. If resolving the current address space fails, the response path returns an error after the waiting state has already been removed; the span is not retained in another state for retry. `UserInner::into_drop` similarly logs an unavailable handler address space or an unmap error while draining the state. This is not by itself proof of a leak when the handler address space is already being destroyed, but it is an unresolved ownership boundary when that address space may remain alive through other references. Add tests that distinguish handler-context death, a live handler with no address space, and an actual unmap failure; verify address-space weak-reference expiration and frame reclamation.
+
+3. **The CONSUME batch helper is atomic with respect to validation.** The current `FdTbl::bulk_remove_files` calls `validate_handles` before removing anything; that validator rejects missing, out-of-range, and duplicate handles. The new `call_normal` validation therefore does not partially remove the first descriptor when a later descriptor is invalid or duplicated.
+
+4. **The interrupted pipe wait releases its queue guard.** `WaitCondition::wait` transfers the guard into `wait_inner`; the guard is dropped on the early signal return as well as on the normal wait path. The `EINTR` branch's subsequent descriptor cleanup is therefore not performed while retaining the queue guard. The earlier preliminary suspicion of a queue-lock re-entry issue is withdrawn.
+
+5. **Explicit descriptor cleanup retains the shared-reference rule.** `close_descriptions` wraps each Arc in a `FileDescriptor` and calls `close`; `FileDescriptor::close` performs detach notification when requested and only calls scheme close after the Arc becomes uniquely owned. Tests still need observable close/detach counts to prove this behavior for the rejection paths.
+
+### Next actions
+
+1. Obtain a Rust-enabled checkout of this exact branch and run formatting, host compilation, and host tests before further source edits.
+2. Address compiler findings first. Then fix the unchecked FD-write verb conversion and add focused 32-bit coverage.
+3. Add close/detach counters for rejected batches, including Proc stale/wrong-kind handles, UserScheme malformed and stale MoveFd requests, Pipe reader/endpoint/wait failures, FD_EXCLUSIVE, and CONSUME.
+4. Add UserInner caller-death and teardown tests covering Waiting and Responded states, handler-context availability, callee-responsible spans, unmap outcomes, and allocator/weak-reference counters.
+5. Repeat the existing Proc creation/configuration failpoint campaign, followed by ARMv7 checks, ELF validation, and the separately classified QEMU acceptance path.
+
+No source code was changed during this continuation. This section records repository inspection and the local validation blocker only.
