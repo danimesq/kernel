@@ -1049,13 +1049,15 @@ impl KernelScheme for ProcScheme {
             }
         };
 
-        if descs.len() != 1 {
-            for file in descs {
-                let _ = file.close(token);
-            }
+        let mut descriptions = descs.into_iter();
+        let Some(file) = descriptions.next() else {
             return Err(Error::new(EINVAL));
+        };
+        // This operation consumes one descriptor. Close any unexpected extras
+        // instead of silently dropping their scheme-local handles.
+        for extra in descriptions {
+            let _ = extra.close(token);
         }
-        let file = descs.into_iter().next().expect("one descriptor validated");
 
         if let Some(old_file) = {
             let mut context_guard = context.read(token.token());
