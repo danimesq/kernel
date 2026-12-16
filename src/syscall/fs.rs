@@ -694,7 +694,7 @@ mod fd_ownership_tests {
         sync::{CleanLockToken, RwLock, L6},
     };
     use alloc::sync::Arc;
-    use syscall::{data::GlobalSchemes, error::EIO, CallFlags};
+    use syscall::{data::GlobalSchemes, error::EIO};
 
     fn time_description(token: &mut CleanLockToken) -> Arc<LockedFileDescription> {
         let scheme = KernelSchemes::Global(GlobalSchemes::Time);
