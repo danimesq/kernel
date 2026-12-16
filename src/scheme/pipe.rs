@@ -566,6 +566,7 @@ mod tests {
 
     #[test]
     fn final_pipe_endpoint_closes_queued_descriptors() {
+        close_observer::install_mock_percpu();
         let mut token = unsafe { CleanLockToken::new() };
         let time = KernelSchemes::Global(GlobalSchemes::Time);
         let number = time.scheme_root(&mut token).expect("Time root");
