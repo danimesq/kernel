@@ -2257,7 +2257,7 @@ mod fd_metadata_tests {
             file::{close_observer, FileDescription, FileDescriptor, InternalFlags, KernelSchemeRef},
             memory::PageSpan,
         },
-        scheme::{KernelScheme, KernelSchemes},
+        scheme::{KernelScheme, KernelSchemes, SchemeExt},
         sync::{CleanLockToken, RwLock, L6},
     };
     use alloc::sync::Arc;
