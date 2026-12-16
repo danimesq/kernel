@@ -711,6 +711,7 @@ mod fd_ownership_tests {
 
     #[test]
     fn fd_exclusive_rejection_closes_the_submitted_batch() {
+        close_observer::install_mock_percpu();
         let mut token = unsafe { CleanLockToken::new() };
         let description = time_description(&mut token);
         let _observer = close_observer::watch(&description);
@@ -729,6 +730,7 @@ mod fd_ownership_tests {
 
     #[test]
     fn consume_closes_descriptors_even_when_scheme_call_fails() {
+        close_observer::install_mock_percpu();
         let mut token = unsafe { CleanLockToken::new() };
         let description = time_description(&mut token);
         let _observer = close_observer::watch(&description);
