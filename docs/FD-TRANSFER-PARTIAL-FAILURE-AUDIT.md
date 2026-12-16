@@ -340,3 +340,83 @@ The ARMv7 boundary is simulated explicitly in the first two tests, so their asse
 5. Resume repeated Proc creation/configuration failpoint runs and then the ARMv7/QEMU validation campaign.
 
 The source changes above are implemented and committed. Their compile and runtime status remains unverified.
+
+
+## Checkpoint after close/detach observer implementation (2026-12-16 16:45 BRT)
+
+### Code committed at the interruption
+
+The work that had been in progress when the conversation stopped was already committed through the GitHub contents API. There is no uncommitted working-tree patch represented by that operation.
+
+- Commit: `f96e9fe1edf1d18805b7d1556ddbfbaae7e5d0e9`
+- Message: `test(fd): observe descriptor detach and final-close behavior`
+- Changed file: `src/context/file.rs`
+- Added `#[cfg(test)]` pointer-scoped close observer counters for descriptor-close attempts, detach calls, and entry into the unique-Arc final-close path.
+- Added `shared_descriptor_close_detaches_without_closing_until_last_arc`, using the Time scheme to verify that closing a shared Arc detaches without final close, and that final close is reached only on the last Arc.
+- The observer is test-only. It serializes its own observation window and filters events by the exact `LockedFileDescription` pointer.
+- Test code is **committed but not executed**. Compilation, formatting and runtime behavior remain unverified in this continuation. The counter called `FINAL_CLOSES` records entry into `try_close` after successful `Arc::try_unwrap`; the test also asserts that the Time scheme close returns success.
+
+### Current branch checkpoint
+
+- Live branch: `audit/fd-transfer-error-cleanup-20261216`
+- HEAD verified after the descriptor observer commit: `f96e9fe1edf1d18805b7d1556ddbfbaae7e5d0e9`
+- Comparison against original audit base `efa581aa84abe6615b9f82524a5c97bc022e9fbe`: 27 commits ahead, 0 behind.
+- The previous 26 commits and the historical audit report content are preserved.
+- No source edit is pending outside a commit as far as the remote GitHub branch state is concerned. No local clone/worktree was available in this session to inspect a local Git status.
+
+### Cross-repository PR triage snapshot (2026-12-16)
+
+This is a readiness/dependency assessment, not an instruction to merge automatically. No PR was merged, closed, opened or retargeted in this continuation. The PR review API returned no submitted reviews or inline review threads for the five open PRs inspected.
+
+| Repository / PR | Observed status | Dependency and recommendation |
+| --- | --- | --- |
+| `base#2` | Already merged 2026-12-14; DMA-policy workflow passed (2 tests). | No open `base` PR was found. This half of the DMA contract is already integrated. |
+| `kernel#9` | Open, non-draft, GitHub reports mergeable; AArch32 workflow run `49440956687` passed all jobs, including LPAE regression, full host suite (15 passed), kernel build, ELF validation and QEMU smoke. | Best technically mature merge candidate among the open kernel PRs. Its LPAE fix is also described as present in the M3 `kernel#7` branch, so merge this first only with a follow-up reconciliation of the duplicate fix in `kernel#7`; do not merge the stale M3 branch blindly. |
+| `kernel#8` | Open, draft, GitHub reports mergeable; workflow runs `49249191636` and `49249191643` passed the AArch32 toolchain/build/ELF/QEMU smoke gates. | Complements already-merged `base#2` by cleaning/invalidation of the kernel cacheable alias before publishing non-cacheable DMA mappings. It is not yet proven by a DMA device/runtime test and explicitly excludes SMP. Can be considered before H3 driver follow-ups after its draft state and scope are deliberately resolved; do not describe it as hardware DMA acceptance. |
+| `kernel#7` | Open, draft, GitHub reports not mergeable. Compare against current `main` at the time of inspection showed 104 commits ahead and 7 behind. No workflow run/status was associated with the exact PR head SHA at the inspection time. | Foundational ARMv7 kernel port paired with `bootloader#1`. Requires branch reconciliation with current main, CI on the exact head, and resolution of the standalone `kernel#9` LPAE fix overlap before merge. |
+| `bootloader#1` | Open, draft, GitHub reports mergeable. Runs `49452920388` and `49452920406` passed all jobs, including the first userspace syscall and H3 QEMU SD/handoff tracks at those tested revisions. | Stacked product milestone paired with `kernel#7`. Keep it draft until the kernel PR is reconciled/merged and the production handoff is rerun against the resulting kernel commit. |
+| `bootloader#3` | Open, draft, GitHub reports mergeable. Its latest relevant push run `49696769700` failed the production full-kernel QEMU job; all other jobs in that run passed. | Stacked on `bootloader#1`; do not merge before `bootloader#1`. The new openat rollback gate is failing and must be diagnosed/fixed, then rerun before it can be considered. |
+
+### Exact QEMU failure found in bootloader#3
+
+Run `49696769700`, failed job `153083868490`, built both the production ARMv7 kernel and bootloader successfully and ran the QEMU fixture. The failure was not a compile failure and not one of the first four context-creation failpoints.
+
+The serial log showed successful cleanup evidence for:
+
+- context-creation failpoint after init;
+- context-creation failpoint after address-space allocation;
+- context-creation failpoint after registry insertion;
+- context-handle publication failpoint;
+- unscheduled-context removal and resource reclamation.
+
+It then emitted:
+
+`ARMV7: USERSPACE PROC CREATE OPENAT ROLLBACK FAILED`
+
+The acceptance script had required:
+
+`ARMV7: USERSPACE PROC CREATE OPENAT ROLLBACK PASSED`
+
+The run ended before the remaining later failure-injection assertions. The next session should inspect the exact openat rollback sequence in `tests/armv7-userspace-smoke.S`, the expected error/FD-table invariants, and the corresponding ProcScheme/kernel code. Do not weaken or remove the marker to make CI green. Preserve the successful evidence from the earlier stages.
+
+### Suggested merge order, subject to fresh checks at merge time
+
+1. Reconfirm `kernel#9` is still green and mergeable; reconcile its LPAE fix with `kernel#7` before integrating the full M3 branch.
+2. Resolve `kernel#8`'s draft state and review its cache-maintenance assumptions; because `base#2` is already merged, the kernel cache-alias half can land independently of future H3 MMC/IDMA work, but keep the single-core/SMP and no-hardware-DMA boundaries explicit.
+3. Reconcile and validate `kernel#7` against current main, then rerun paired bootloader acceptance on the exact merged kernel commit.
+4. Only then promote/merge `bootloader#1`.
+5. Fix and rerun the failing openat rollback acceptance in stacked `bootloader#3`; retarget/reconcile it after `bootloader#1` lands.
+6. There is currently no open `base` PR in the queried repository; `base#2` is already merged.
+
+Freshly query each PR's state, head SHA, mergeability, checks and review state immediately before any merge decision. Branches and checks may have moved since this snapshot.
+
+### Next implementation work in the kernel audit branch
+
+1. Compile and format the branch as the first priority. The descriptor observer/test is only committed source until it passes.
+2. Extend close/detach regression coverage to rejected descriptor batches in ProcScheme, UserScheme, PipeScheme, `FD_EXCLUSIVE` and `CONSUME`; ensure counters distinguish attempted close, detach notification, final Arc ownership and successful scheme close.
+3. Test caller death while UserScheme requests are Waiting and Responded, including orphaned single-FD and multi-FD responses, invalid tags and teardown.
+4. Exercise registered-handler context death/unavailability and `munmap` success/failure. Verify span ownership, pin references, address-space Weak expiry and allocator/frame counters. Do not discard a span merely because unmap returned an error.
+5. Resume Proc creation/configuration failpoint coverage. Keep the successful earlier rollback/allocator evidence and add the missing openat rollback diagnosis as a separate case.
+6. Rerun host, ARMv7, ELF and QEMU checks; keep single-core QEMU evidence separate from SMP and physical hardware results.
+
+The source commit above is the last completed code change in this checkpoint. No additional implementation has been made after it.
