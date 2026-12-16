@@ -459,7 +459,10 @@ impl KernelScheme for SchemeList {
     ) -> Result<usize> {
         match self.get_user_inner(id, token) {
             Some(inner) => inner.call_fdwrite(descs, flags, metadata, token),
-            None => Err(Error::new(EBADF)),
+            None => {
+                crate::context::context::close_descriptions(descs, token);
+                Err(Error::new(EBADF))
+            }
         }
     }
 
@@ -784,6 +787,9 @@ pub trait KernelScheme: Send + Sync + 'static {
         metadata: &[u64],
         token: &mut CleanLockToken,
     ) -> Result<usize> {
+        // A rejected FD transfer still owns the incoming references. Close them
+        // explicitly because FileDescriptor has no Drop implementation.
+        crate::context::context::close_descriptions(descs, token);
         Err(Error::new(EOPNOTSUPP))
     }
     fn kfdread(
