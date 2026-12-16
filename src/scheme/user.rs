@@ -2259,7 +2259,7 @@ mod fd_metadata_tests {
         sync::{CleanLockToken, RwLock, L6},
     };
     use alloc::sync::Arc;
-    use syscall::GlobalSchemes;
+    use syscall::data::GlobalSchemes;
 
     fn time_description(token: &mut CleanLockToken) -> Arc<crate::context::file::LockedFileDescription> {
         let scheme = KernelSchemes::Global(GlobalSchemes::Time);
