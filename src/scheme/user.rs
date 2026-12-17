@@ -2701,7 +2701,9 @@ mod fd_metadata_tests {
             "removing the scheme handle must defer teardown while a call is in flight"
         );
         release.wait();
-        worker.join().expect("in-flight response worker must finish");
+        worker
+            .join()
+            .expect("in-flight response worker must finish");
 
         assert!(
             matches!(
