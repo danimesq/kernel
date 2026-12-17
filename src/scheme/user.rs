@@ -3009,11 +3009,11 @@ mod fd_metadata_tests {
         close_observer::install_mock_percpu();
         let mut token = unsafe { CleanLockToken::new() };
 
-        let head_frame = crate::memory::RaiiFrame::allocate()
-            .expect("allocate the test syscall head frame");
+        let head_frame =
+            crate::memory::RaiiFrame::allocate().expect("allocate the test syscall head frame");
         let head_phys = head_frame.get();
-        let tail_frame = crate::memory::RaiiFrame::allocate()
-            .expect("allocate the test syscall tail frame");
+        let tail_frame =
+            crate::memory::RaiiFrame::allocate().expect("allocate the test syscall tail frame");
         let tail_phys = tail_frame.get();
 
         {
@@ -3054,11 +3054,17 @@ mod fd_metadata_tests {
             let current = context::current();
             let current = current.read(token.token());
             assert!(
-                matches!(current.syscall_head, crate::context::context::SyscallFrame::Used { .. }),
+                matches!(
+                    current.syscall_head,
+                    crate::context::context::SyscallFrame::Used { .. }
+                ),
                 "BorrowedHtBuf Drop must defer slot restoration"
             );
             assert!(
-                matches!(current.syscall_tail, crate::context::context::SyscallFrame::Used { .. }),
+                matches!(
+                    current.syscall_tail,
+                    crate::context::context::SyscallFrame::Used { .. }
+                ),
                 "CaptureGuard Drop must defer slot restoration"
             );
         }
