@@ -2437,8 +2437,14 @@ mod fd_metadata_tests {
             };
         }
 
-        let (closes, detaches, detach_completions, observed_arc_count, final_close_attempts, scheme_closes) =
-            close_observer::snapshot();
+        let (
+            closes,
+            detaches,
+            detach_completions,
+            observed_arc_count,
+            final_close_attempts,
+            scheme_closes,
+        ) = close_observer::snapshot();
         assert_eq!(closes, 48);
         assert_eq!(detaches, 48);
         assert_eq!(detach_completions, 48);
