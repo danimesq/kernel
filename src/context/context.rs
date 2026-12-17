@@ -259,6 +259,64 @@ impl Drop for ContextDropObserver {
 }
 
 impl Context {
+    /// Construct a scheduler context for host tests without allocating kernel
+    /// syscall frames from the physical-frame allocator.
+    #[cfg(test)]
+    pub(crate) fn new_test_context() -> Context {
+        let mut context = Self {
+            debug_id: 0,
+            sig: None,
+            status: Status::HardBlocked {
+                reason: HardBlockedReason::NotYetStarted,
+            },
+            status_reason: "",
+            running: false,
+            currently_scheduled: false,
+            cpu_id: None,
+            schedule_time: 0,
+            switch_time: 0,
+            active_cpu_time: 0,
+            sched_cpu_time: 0,
+            sched_affinity: Lazy::new(|| LogicalCpuSet::all()),
+            inside_syscall: false,
+            syscall_head: SyscallFrame::Dummy,
+            syscall_tail: SyscallFrame::Dummy,
+            wake: None,
+            arch: arch::Context::new(),
+            kfx: arch::new_kfx().expect("allocate test context FX state"),
+            kstack: Kstack::default(),
+            addr_space: None,
+            name: ArrayString::new(),
+            files: Arc::new(RwLock::new(FdTbl::new())),
+            userspace: false,
+            being_sigkilled: false,
+            fmap_ret: None,
+            prio: 20,
+            vtime: 0,
+            vd: 0,
+            rem_slice: 0,
+            is_active: false,
+            queue_key: None,
+            owner_proc_id: None,
+            euid: 0,
+            egid: 0,
+            pid: 0,
+            #[cfg(feature = "syscall_debug")]
+            syscall_debug_info: crate::syscall::debug::SyscallDebugInfo::default(),
+            preempt_locks: 0,
+            #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+            drop_observer: ContextDropObserver {
+                debug_id: 0,
+                addr_space: None,
+            },
+        };
+
+        static DEBUG_ID: AtomicU32 = AtomicU32::new(1);
+        context.debug_id = DEBUG_ID.fetch_add(1, Ordering::Relaxed);
+        cpu_stats::add_context();
+        context
+    }
+
     pub fn new(owner_proc_id: Option<NonZeroUsize>, kstack: Kstack) -> Result<Context> {
         static DEBUG_ID: AtomicU32 = AtomicU32::new(1);
         let debug_id = DEBUG_ID.fetch_add(1, Ordering::Relaxed);
