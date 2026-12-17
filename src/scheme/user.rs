@@ -2508,10 +2508,12 @@ mod fd_metadata_tests {
         // Each iteration races the final caller Arc drop against the actual
         // Weak::upgrade inside UserInner::respond. Either ordering is valid:
         // the response is retained for a live caller, or it is orphan-cleaned.
-        for _ in 0..8 {
+        for iteration in 0..8 {
+            std::println!("caller-race {iteration}: before context fixture");
             let caller = Arc::new(crate::context::ContextLock::new(
                 crate::context::context::Context::new_test_context(),
             ));
+            std::println!("caller-race {iteration}: context fixture created");
             unsafe {
                 caller.write_arc().status = crate::context::Status::Dead { excp: None };
             }
@@ -2531,6 +2533,7 @@ mod fd_metadata_tests {
                 });
                 u32::try_from(tag).expect("request tag fits the UserScheme ABI")
             };
+            std::println!("caller-race {iteration}: waiting state installed");
 
             let start = StdArc::new(Barrier::new(3));
             let caller_drop = {
@@ -2566,14 +2569,18 @@ mod fd_metadata_tests {
                 })
             };
 
+            std::println!("caller-race {iteration}: workers spawned");
             start.wait();
+            std::println!("caller-race {iteration}: barrier released");
             response
                 .join()
                 .expect("response worker must finish")
                 .expect("one response must complete regardless of caller liveness");
+            std::println!("caller-race {iteration}: response joined");
             let caller_context = caller_drop
                 .join()
                 .expect("caller-drop worker must release its final Arc");
+            std::println!("caller-race {iteration}: caller Arc unwrapped");
             {
                 let states = inner.states.lock(token.token());
                 let response_was_stored = matches!(
@@ -2586,9 +2593,14 @@ mod fd_metadata_tests {
                 );
             }
             drop(caller_context);
+            std::println!("caller-race {iteration}: context dropped");
 
             match Arc::try_unwrap(inner) {
-                Ok(inner) => inner.into_drop(&mut token),
+                Ok(inner) => {
+                    std::println!("caller-race {iteration}: before UserInner teardown");
+                    inner.into_drop(&mut token);
+                    std::println!("caller-race {iteration}: after UserInner teardown");
+                },
                 Err(_) => panic!("response worker must release its UserInner reference"),
             };
             assert_eq!(
