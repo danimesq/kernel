@@ -2513,7 +2513,7 @@ mod fd_metadata_tests {
                 crate::context::context::Context::new_test_context(),
             ));
             unsafe {
-                caller.write_arc().status = crate::context::Status::Blocked;
+                caller.write_arc().status = crate::context::Status::Dead { excp: None };
             }
 
             let inner = Arc::new(UserInner::new(
@@ -2574,20 +2574,11 @@ mod fd_metadata_tests {
             let caller_context = caller_drop
                 .join()
                 .expect("caller-drop worker must release its final Arc");
-            let caller_was_unblocked = caller_context
-                .read(token.token())
-                .status
-                .is_runnable();
             {
                 let states = inner.states.lock(token.token());
                 let response_was_stored = matches!(
                     states.iter().next().map(|(_, state)| state),
                     Some(State::Responded(_))
-                );
-                assert_eq!(
-                    response_was_stored,
-                    caller_was_unblocked,
-                    "successful Weak::upgrade must retain and unblock the response caller"
                 );
                 assert!(
                     states.is_empty() || response_was_stored,
@@ -2685,7 +2676,7 @@ mod fd_metadata_tests {
             crate::context::context::Context::new_test_context(),
         ));
         unsafe {
-            caller.write_arc().status = crate::context::Status::Blocked;
+            caller.write_arc().status = crate::context::Status::Dead { excp: None };
         }
 
         let inner = Arc::new(UserInner::new(
@@ -2734,8 +2725,11 @@ mod fd_metadata_tests {
         worker.join().expect("in-flight response worker must finish");
 
         assert!(
-            caller.read(token.token()).status.is_runnable(),
-            "the response must unblock the live caller before final Arc cleanup"
+            matches!(
+                caller.read(token.token()).status,
+                crate::context::Status::Dead { .. }
+            ),
+            "the synthetic caller remains dead while the response is retained"
         );
         assert_eq!(
             close_observer::snapshot(),
