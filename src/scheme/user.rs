@@ -2673,6 +2673,82 @@ mod fd_metadata_tests {
     }
 
     #[test]
+    fn scheme_removal_during_inflight_response_cleans_on_final_arc_drop() {
+        use std::sync::{Arc as StdArc, Barrier};
+
+        close_observer::install_mock_percpu();
+        let mut token = unsafe { CleanLockToken::new() };
+        let description = time_description(&mut token);
+        let _observer = close_observer::watch(&description);
+        let scheme_id = GlobalSchemes::Time.scheme_id();
+        let caller = Arc::new(crate::context::ContextLock::new(
+            crate::context::context::Context::new_test_context(),
+        ));
+        unsafe {
+            caller.write_arc().status = crate::context::Status::Blocked;
+        }
+
+        let inner = Arc::new(UserInner::new(
+            scheme_id,
+            scheme_id,
+            alloc::sync::Weak::new(),
+        ));
+        let tag = {
+            let mut states = inner.states.lock(token.token());
+            let tag = states.insert(State::Waiting {
+                context: Arc::downgrade(&caller),
+                fds: alloc::vec![Arc::clone(&description)],
+                callee_responsible: PageSpan::empty(),
+                canceling: false,
+            });
+            u32::try_from(tag).expect("request tag fits the UserScheme ABI")
+        };
+
+        let ready = StdArc::new(Barrier::new(2));
+        let release = StdArc::new(Barrier::new(2));
+        let in_flight = Arc::clone(&inner);
+        let response_description = Arc::clone(&description);
+        let worker = std::thread::spawn(move || {
+            close_observer::install_mock_percpu();
+            let mut worker_token = unsafe { CleanLockToken::new() };
+            ready.wait();
+
+            // SchemeList::remove drops its handle while this in-flight Arc
+            // keeps UserInner alive. The response then stores a descriptor;
+            // this worker owns the final Arc and must trigger cleanup on drop.
+            release.wait();
+            in_flight
+                .respond(tag, Response::Fd(response_description), &mut worker_token)
+                .expect("in-flight response must complete after scheme removal");
+        });
+
+        // Wait until the in-flight operation definitely owns its Arc.
+        ready.wait();
+        assert!(
+            Arc::into_inner(inner).is_none(),
+            "removing the scheme handle must defer teardown while a call is in flight"
+        );
+        release.wait();
+        worker.join().expect("in-flight response worker must finish");
+
+        assert!(
+            caller.read(token.token()).status.is_runnable(),
+            "the response must unblock the live caller before final Arc cleanup"
+        );
+        assert_eq!(
+            close_observer::snapshot(),
+            (2, 2, 2, 2, 0, 0),
+            "the final UserInner Arc drop must close waiting and stored response descriptors"
+        );
+
+        drop(caller);
+        FileDescriptor { description }
+            .close(&mut token)
+            .expect("close the final descriptor owner");
+        assert_eq!(close_observer::snapshot(), (3, 3, 3, 1, 1, 1));
+    }
+
+    #[test]
     fn armv7_metadata_values_do_not_truncate_into_valid_fd_verbs() {
         let armv7_max = u64::from(u32::MAX);
         let valid_move_fd = SchemeSocketCall::MoveFd as u64;
