@@ -165,9 +165,64 @@ controlled unmap rejection. If that harness cannot run on the available
 host, land only a narrowly scoped test seam plus CI-backed evidence, not a
 claim that the concurrency race has been tested.
 
+## Execution update — 2026-12-16
+
+The repository's existing host-test workflow was identified in
+`.github/workflows/armv7-kernel-compile-probe.yml`. It runs the kernel's
+`cargo test --bin kernel --no-default-features` harness, with tests serialized
+at the outer test-runner level. The test build already uses `std` facilities
+for per-thread mock percpu state, so focused host-thread races can exercise the
+real `UserInner` lock and response method without pretending to schedule
+kernel contexts on host threads.
+
+Two concurrency regressions have now been added under
+`src/scheme/user.rs`:
+
+1. `concurrent_duplicate_orphan_responses_close_every_descriptor_once`
+   repeats 16 times. Two host threads call the real
+   `UserInner::respond` concurrently for the same orphaned request. The test
+   requires exactly one claim to succeed, the other to return `EBADFD`, no
+   residual slab entry, all three descriptor references to be closed, and
+   the underlying scheme close to occur only after the final Arc owner is
+   released.
+2. `caller_last_arc_drop_races_with_userscheme_response_upgrade`
+   repeats 8 times. One host thread releases the final caller
+   `Arc<ContextLock>` while another calls the real `respond` method. It
+   accepts either legal result of the atomic `Weak::upgrade` decision and
+   verifies that the response and waiting descriptors are ultimately closed
+   and that no state/descriptor ownership remains after teardown.
+
+The workflow now includes this audit branch in its push filter and runs both
+new regressions as focused steps, in addition to the existing UserScheme,
+FD ownership, pipe, host-kernel, AArch32 build, and QEMU checks.
+
+### Remaining coverage boundaries
+
+- These are real concurrent host threads contending on the kernel's actual
+  state lock and response path. They are **not** tests of the kernel scheduler
+  running two kernel contexts on separate hardware CPUs.
+- The wakeup-before-callee-unmap overlap still needs a live address-space
+  scenario, with a controlled unmap rejection and grant-registry/reclamation
+  assertions. No test-only production hook was added for it.
+- The in-flight `Arc<UserInner>` versus scheme-handle teardown invariant is
+  still source-verified, not yet exercised through a full SchemeList removal
+  race.
+- The existing `munmap_preflight_rejects_later_pinned_grant_before_mutating_any_grant`
+  regression proves transactional validation of the grant registry. A live
+  address-space teardown/reclamation test is still required to complete the
+  ownership proof.
+
+### Validation status for this update
+
+The source and workflow changes are committed to the audit branch. The local
+container cannot resolve `github.com` and has neither `rustc` nor `cargo`,
+so no local formatting, compilation, or test command could be executed. The
+GitHub Actions run must be inspected before these tests can be described as
+passing. Do not infer success from the presence of a workflow file or a commit.
+
 ## Current validation status
 
-This document records source-level analysis only. The implementation pass
-also inspected the grant registry, unmap preflight, and existing regression
-test. No concurrency test was added or executed. No kernel build, QEMU run,
-or formatting check was run here.
+This document combines source-level analysis with the two newly added host-
+thread regressions described above. Their execution result is pending CI.
+No local kernel build, QEMU run, or formatting check was possible in this
+environment.
