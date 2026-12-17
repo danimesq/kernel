@@ -111,6 +111,8 @@ jobs:
           timeout 60s cargo test --bin kernel --no-default-features munmap_preflight -- --nocapture 2>&1 | tee -a fd-close-observer.log
           echo "=== UserScheme response and handler teardown ===" | tee -a fd-close-observer.log
           timeout 60s cargo test --bin kernel --no-default-features fd_metadata_tests -- --nocapture 2>&1 | tee -a fd-close-observer.log
+          echo "=== final UserInner Arc drop closes pending descriptors ===" | tee -a fd-close-observer.log
+          timeout 60s cargo test --bin kernel --no-default-features dropping_last_userscheme_arc_closes_waiting_and_responded_descriptors -- --nocapture 2>&1 | tee -a fd-close-observer.log
           echo "=== concurrent duplicate UserScheme response ownership ===" | tee -a fd-close-observer.log
           timeout 60s cargo test --bin kernel --no-default-features concurrent_duplicate_orphan_responses_close_every_descriptor_once -- --nocapture 2>&1 | tee -a fd-close-observer.log
           echo "=== caller death versus UserScheme response upgrade ===" | tee -a fd-close-observer.log
