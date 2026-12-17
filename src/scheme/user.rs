@@ -2511,9 +2511,7 @@ mod fd_metadata_tests {
         // exercises retention without queueing a fake context for scheduling.
         for _ in 0..8 {
             let test_context = crate::context::context::Context::new_test_context();
-            std::println!("caller-race: Context value created");
             let caller = Arc::new(crate::context::ContextLock::new(test_context));
-            std::println!("caller-race: ContextLock created");
             unsafe {
                 caller.write_arc().status = crate::context::Status::Dead { excp: None };
             }
