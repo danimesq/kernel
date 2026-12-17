@@ -2557,11 +2557,22 @@ mod fd_metadata_tests {
                 first_succeeded, second_succeeded,
                 "exactly one response may claim a Waiting request"
             );
+            // The loser may observe the entry while the winner is still
+            // Responding (EINVAL), or after an orphaned winner removed it
+            // (EBADFD). Both are valid rejection outcomes.
             if !first_succeeded {
-                assert_eq!(first_result, Err(syscall::Error::new(syscall::EBADFD)));
+                assert!(
+                    first_result == Err(syscall::Error::new(syscall::EBADFD))
+                        || first_result == Err(syscall::Error::new(syscall::EINVAL)),
+                    "losing response must be rejected as in-progress or removed"
+                );
             }
             if !second_succeeded {
-                assert_eq!(second_result, Err(syscall::Error::new(syscall::EBADFD)));
+                assert!(
+                    second_result == Err(syscall::Error::new(syscall::EBADFD))
+                        || second_result == Err(syscall::Error::new(syscall::EINVAL)),
+                    "losing response must be rejected as in-progress or removed"
+                );
             }
 
             assert!(
