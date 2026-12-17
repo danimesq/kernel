@@ -208,6 +208,19 @@ pub(crate) mod close_observer {
             }
             let ptr = owner.as_ref().expect("mock percpu installed").as_ref() as *const PercpuBlock;
             PercpuBlock::set_mock_current(ptr);
+
+            // Context-affine deferred cleanup tests require a real current
+            // ContextLock on the mocked CPU.
+            let percpu = unsafe { &*ptr };
+            let current_missing = { percpu.switch_internals.current_context_raw().is_none() };
+            if current_missing {
+                let context = Arc::new(crate::context::ContextLock::new(
+                    crate::context::context::Context::new_test_context(),
+                ));
+                unsafe {
+                    percpu.switch_internals.set_current_context(context);
+                }
+            }
         });
     }
 

@@ -2546,7 +2546,7 @@ impl Drop for AddrSpace {
         let grants = unsafe { ManuallyDrop::take(&mut self.grants) };
         let table = unsafe { ManuallyDrop::take(&mut self.table) };
 
-        crate::deferred::defer(move |token| {
+        crate::deferred::defer_current(move |token| {
             let mut table = table;
             Self::inner_drop_parts(grants, &mut table, token);
             // Emit this before Table::drop returns the page-table frame.

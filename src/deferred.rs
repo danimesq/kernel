@@ -1,34 +1,36 @@
-//! Lock-free queue for destructors that need a caller-owned CleanLockToken.
+//! Deferred teardown queue for destructors that need a caller-owned CleanLockToken.
 //!
 //! A Rust `Drop::drop` method cannot receive the token that owns the current
-//! lock-ordering scope. Such destructors move their resources into this queue;
-//! the next CleanLockToken drop drains it while that token is still valid.
-//!
-//! This queue is intentionally limited to cleanup work that is safe to execute
-//! on any kernel CPU. Context-affine cleanup must not be submitted here.
+//! lock-ordering scope. Such destructors move their resources into this queue.
+//! Context-dependent work is bound to the ContextLock current at enqueue time;
+//! context-independent work may be run by any current context.
 
-use alloc::boxed::Box;
+use alloc::{boxed::Box, sync::Arc};
 use core::sync::atomic::{AtomicPtr, Ordering};
 
-use crate::sync::CleanLockToken;
+use crate::{context::ContextLock, sync::CleanLockToken};
 
 type Cleanup = Box<dyn FnOnce(&mut CleanLockToken) + Send + 'static>;
 
 struct Node {
     next: *mut Node,
+    owner: Option<Arc<ContextLock>>,
     cleanup: Option<Cleanup>,
 }
 
-// The raw pointer is only the intrusive link in the atomic MPSC stack. The
-// payload is Send, and publication/removal is synchronized by HEAD.
+// The raw pointer is the intrusive link in the atomic MPSC stack. The payload
+// is Send and publication/removal is synchronized by HEAD.
 unsafe impl Send for Node {}
 
 static HEAD: AtomicPtr<Node> = AtomicPtr::new(core::ptr::null_mut());
 
-/// Enqueue cleanup to run when a CleanLockToken next leaves scope.
-pub fn defer(cleanup: impl FnOnce(&mut CleanLockToken) + Send + 'static) {
+fn push(
+    owner: Option<Arc<ContextLock>>,
+    cleanup: impl FnOnce(&mut CleanLockToken) + Send + 'static,
+) {
     let node = Box::into_raw(Box::new(Node {
         next: core::ptr::null_mut(),
+        owner,
         cleanup: Some(Box::new(cleanup)),
     }));
 
@@ -46,8 +48,40 @@ pub fn defer(cleanup: impl FnOnce(&mut CleanLockToken) + Send + 'static) {
     }
 }
 
-/// Drain every task currently queued, including tasks enqueued by a task being
-/// drained. Multiple CPUs may drain independent detached batches concurrently.
+/// Enqueue context-independent work that may be drained by any valid token.
+///
+/// Use this only when the cleanup does not depend on `context::current()`.
+pub fn defer(cleanup: impl FnOnce(&mut CleanLockToken) + Send + 'static) {
+    push(None, cleanup);
+}
+
+/// Enqueue cleanup to run with a valid token in the ContextLock current at
+/// destruction time. The queue retains that context until the cleanup runs.
+pub fn defer_current(cleanup: impl FnOnce(&mut CleanLockToken) + Send + 'static) {
+    let owner = {
+        let current = crate::context::try_current();
+        current
+            .as_ref()
+            .map(Arc::clone)
+            .expect("context-affine deferred cleanup requires a current context")
+    };
+    push(Some(owner), cleanup);
+}
+
+/// Enqueue cleanup for an explicit context. This is useful for tests and for
+/// teardown paths that already retain the originating ContextLock.
+pub fn defer_for(
+    owner: Arc<ContextLock>,
+    cleanup: impl FnOnce(&mut CleanLockToken) + Send + 'static,
+) {
+    push(Some(owner), cleanup);
+}
+
+/// Drain context-independent tasks and tasks owned by the current context.
+///
+/// Tasks belonging to another context are requeued. The loop also drains tasks
+/// enqueued by callbacks in the same context. Multiple CPUs may detach and
+/// drain independent batches concurrently.
 pub fn drain(token: &mut CleanLockToken) {
     loop {
         let mut node = HEAD.swap(core::ptr::null_mut(), Ordering::Acquire);
@@ -55,22 +89,83 @@ pub fn drain(token: &mut CleanLockToken) {
             return;
         }
 
+        let mut pending_head = core::ptr::null_mut();
+        let mut pending_tail = core::ptr::null_mut();
+        let mut did_work = false;
+        let mut current_checked = false;
+        let mut current_context: Option<Arc<ContextLock>> = None;
+
         while !node.is_null() {
             // SAFETY: this node was detached from HEAD exactly once by swap.
             let mut owned = unsafe { Box::from_raw(node) };
             node = owned.next;
 
-            if let Some(cleanup) = owned.cleanup.take() {
-                cleanup(token);
+            let may_run = match owned.owner.as_ref() {
+                None => true,
+                Some(owner) => {
+                    if !current_checked {
+                        let current = crate::context::try_current();
+                        current_context = current.as_ref().map(Arc::clone);
+                        current_checked = true;
+                    }
+                    current_context
+                        .as_ref()
+                        .is_some_and(|current| Arc::ptr_eq(current, owner))
+                }
+            };
+
+            if may_run {
+                if let Some(cleanup) = owned.cleanup.take() {
+                    cleanup(token);
+                }
+                did_work = true;
+            } else {
+                // Keep ownership of the node and prepend it to a private list.
+                // It will be republished atomically after the detached batch.
+                owned.next = pending_head;
+                let raw = Box::into_raw(owned);
+                if pending_head.is_null() {
+                    pending_tail = raw;
+                }
+                pending_head = raw;
             }
+        }
+
+        if !pending_head.is_null() {
+            let mut head = HEAD.load(Ordering::Relaxed);
+            loop {
+                // SAFETY: pending_tail is the final node in our private chain.
+                unsafe {
+                    (*pending_tail).next = head;
+                }
+                match HEAD.compare_exchange_weak(
+                    head,
+                    pending_head,
+                    Ordering::Release,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => break,
+                    Err(actual) => head = actual,
+                }
+            }
+        }
+
+        // If only other contexts' tasks were present, stop rather than
+        // repeatedly detaching and republishing the same nodes.
+        if !did_work {
+            return;
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{defer, drain};
-    use crate::sync::CleanLockToken;
+    use super::{defer, defer_for, drain};
+    use crate::{
+        context::{file::close_observer, Context, ContextLock},
+        percpu::PercpuBlock,
+        sync::CleanLockToken,
+    };
     use alloc::sync::Arc;
     use core::sync::atomic::{AtomicUsize, Ordering};
 
@@ -117,8 +212,42 @@ mod tests {
             worker.join().expect("deferred producer must finish");
         }
 
-        // The root token's Drop is the normal production drain point.
+        // These tasks are explicitly context-independent.
         drop(unsafe { CleanLockToken::new() });
         assert_eq!(completed.load(Ordering::SeqCst), PRODUCERS);
+    }
+
+    #[test]
+    fn context_owned_tasks_wait_for_their_originating_context() {
+        close_observer::install_mock_percpu();
+        let original_context = {
+            let current = crate::context::try_current();
+            Arc::clone(current.as_ref().expect("mock current context installed"))
+        };
+        let other_context = Arc::new(ContextLock::new(Context::new_test_context()));
+        let completed = Arc::new(AtomicUsize::new(0));
+        let task_completed = Arc::clone(&completed);
+
+        defer_for(Arc::clone(&other_context), move |_| {
+            task_completed.fetch_add(1, Ordering::SeqCst);
+        });
+
+        let mut token = unsafe { CleanLockToken::new() };
+        drain(&mut token);
+        assert_eq!(completed.load(Ordering::SeqCst), 0);
+
+        unsafe {
+            PercpuBlock::current()
+                .switch_internals
+                .set_current_context(Arc::clone(&other_context));
+        }
+        drain(&mut token);
+        assert_eq!(completed.load(Ordering::SeqCst), 1);
+
+        unsafe {
+            PercpuBlock::current()
+                .switch_internals
+                .set_current_context(original_context);
+        }
     }
 }

@@ -1558,7 +1558,7 @@ impl Drop for UserInner {
         let states = mem::replace(&mut self.states, Mutex::new(Slab::new())).into_inner();
         let context = self.context.clone();
 
-        crate::deferred::defer(move |token| {
+        crate::deferred::defer_current(move |token| {
             UserInner::cleanup_parts(context, todo, states, token);
         });
     }

@@ -163,12 +163,14 @@ The queue is drained by `Drop for CleanLockToken`, while the caller's unique
 root token is still alive and all token-derived lock guards have already left
 scope.
 
-The queue accepts only `Send + 'static` cleanup closures and is intended for
-work that is safe to execute on any kernel CPU. It is not a general-purpose
-context-affine destructor queue. Tasks enqueued by a running task are drained
-in the same drain pass. Explicit `UserInner::into_drop` and
-`AddrSpaceWrapper::into_drop` remain synchronous and continue to use the
-token already supplied by their caller.
+The queue accepts only `Send + 'static` cleanup closures and distinguishes
+context-independent work from context-affine work. `defer` is reserved for
+callbacks that are safe in any current context. `defer_current` retains the
+current `ContextLock`; a different context's token cannot execute that task.
+This is required because descriptor close and address-space unmap can invoke
+scheme callbacks that use `context::current()`. Explicit
+`UserInner::into_drop` and `AddrSpaceWrapper::into_drop` remain synchronous
+and continue to use the token already supplied by their caller.
 
 A direct regression test now calls the actual `SchemeList::remove` path with
 an in-flight strong reference, performs a real `UserInner::fevent` operation,
@@ -231,3 +233,19 @@ not placed in the any-CPU deferred queue. Those paths need a dedicated
 owner-context design and remain a blocker for a claim that *all* destructor
 token contracts have been audited. `WaitCondition::Drop` was safe to defer
 because it owns only weak waiter references.
+
+
+## Reaper execution-context ownership
+
+The deferred queue now distinguishes two classes of tasks. Context-independent
+work uses `defer` and may be drained by any valid token. `UserInner` and
+`AddrSpace` final-owner cleanup use `defer_current`, which retains the
+originating `ContextLock`. A token dropped by a different context leaves
+those tasks queued; only a token dropped while the originating context is
+current can execute them. This matters because descriptor close and unmap
+notifications can call back into UserScheme and use `context::current()`.
+
+The new `context_owned_tasks_wait_for_their_originating_context` regression
+verifies that another context cannot execute a context-owned task and that
+the originating context can drain it. The MPSC producer tests continue to
+cover the context-independent queue path.
