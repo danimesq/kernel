@@ -2483,7 +2483,7 @@ mod fd_metadata_tests {
                 .expect("create caller context for response race"),
             ));
             unsafe {
-                caller.write_arc().status = crate::context::Status::Blocked;
+                caller.write_arc().status = crate::context::Status::Dead { excp: None };
             }
 
             let inner = Arc::new(UserInner::new(
@@ -2537,7 +2537,10 @@ mod fd_metadata_tests {
                 let states = inner.states.lock(token.token());
                 assert!(
                     states.is_empty()
-                        || matches!(states.iter().next().map(|(_, state)| state), Some(State::Responded(_))),
+                        || matches!(
+                            states.iter().next().map(|(_, state)| state),
+                            Some(State::Responded(_))
+                        ),
                     "response must leave either no state or one completed response"
                 );
             }
