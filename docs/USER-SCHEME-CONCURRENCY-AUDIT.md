@@ -1,228 +1,154 @@
-# UserScheme concurrency audit
+# UserScheme concurrency and teardown audit
 
-Date: 2026-12-16
-Base commit: `314313d4608527c27f8110901f7d5038d3b0e335`
-Base branch: `audit/fd-transfer-error-cleanup-20261216`
+Date: 2026-12-16 to 2026-12-17  
+Parent: `audit/fd-transfer-error-cleanup-20261216`  
+Scope branch: `audit/userscheme-concurrency-20261216`
 
-## Scope
+## Findings
 
-This follow-up targets real interleavings in `UserInner::respond`, caller
-teardown, and handler address-space unmapping. It does not treat the existing
-deterministic ownership tests or the production ProcScheme/OPENAT QEMU run as
-coverage for these races.
+### 1. Deferred `UserInner` teardown leaked explicitly owned descriptors
 
-The current source was inspected at the base commit. No Rust source or test
-was changed in this preparatory commit.
+`SchemeList::remove` calls `UserInner::into_drop` only when
+`Arc::into_inner(user.inner)` succeeds. An in-flight operation can retain a
+strong `Arc<UserInner>`, making `into_inner` return `None`. When that
+operation later released the final `Arc`, the fields of `UserInner` were
+previously dropped normally.
 
-## Source-level observations
+That was insufficient: `State::Waiting` and `State::Responded` hold
+`Arc<LockedFileDescription>` values, but `FileDescriptor` has no automatic
+`Drop` close. Dropping those references did not perform the explicit
+scheme close/detach operation. The deferred final-drop path could therefore
+leak descriptors.
 
-1. `respond` takes the state-table lock, replaces a state with
-   `Placeholder`, and then either installs `Responded` and unblocks the
-   upgraded caller, or removes the state when the caller's `Weak` cannot be
-   upgraded.
-2. The caller can become runnable after `unblock_context` while
-   `respond` is still attempting to unmap `callee_responsible`. A test
-   must therefore exercise the overlap, not merely call the operations in
-   sequence.
-3. If the handler address space cannot be upgraded, or `munmap` rejects the
-   span, `respond` returns an error. The grant registry remains the owner;
-   a `PageSpan` is only a range descriptor and is not itself ownership.
-4. `into_drop` relies on the invariant that every in-flight call retains an
-   `Arc<UserInner>`. It snapshots the handler address space before draining
-   states and attempts to unmap callee-owned spans while retaining that
-   address-space owner.
-5. A deterministic test with an empty `Weak<ContextLock>` proves the
-   orphan-response cleanup branch, but does not prove the race between a
-   caller's final strong reference and `Weak::upgrade`.
+**Fix:** `UserInner::inner_drop` now owns the shared, idempotent cleanup
+routine. Explicit `into_drop` and `Drop::drop` both use it. The final
+`Arc<UserInner>` now closes descriptors from waiting and responded states,
+consumes the wait condition using the caller's clean token, and attempts to
+release callee-owned spans while retaining the handler address-space owner.
 
-## Required concurrency scenarios
+The wait queue is held in `ManuallyDrop` because its condition must be
+explicitly consumed with a `CleanLockToken`; `cleanup_done` prevents a
+second take or second cleanup.
 
-### A. Caller death versus response
+### 2. `Weak::upgrade` and duplicate response claims
 
-Arrange for a caller to own the final strong context reference while a
-response is submitted. Use an explicit synchronization point immediately
-before the response's `Weak::upgrade` decision, then release the caller
-reference. Repeat both legal orderings:
+`UserInner::respond` performs `Weak<ContextLock>::upgrade` while holding
+the state-table lock. That strong reference, if obtained, keeps the caller
+alive through the liveness decision and the subsequent unblock call. The
+same lock serializes competing responses attempting to claim a `Waiting`
+state.
 
-- upgrade succeeds: the response is installed and the caller is unblocked;
-- upgrade fails: the waiting state is removed and response-owned descriptors
-  are closed.
+Two host-thread tests now exercise the actual response method and state lock:
 
-Assertions: exactly one terminal state transition; no descriptor leak or
-double close; no stale slab entry.
+- `concurrent_duplicate_orphan_responses_close_every_descriptor_once`
+  runs 16 rounds with two responders racing for one orphaned request. Exactly
+  one response may claim the entry; the other must receive `EBADFD` and
+  close the descriptor it supplied. The test checks that the slab entry is
+  removed and that all descriptor references are explicitly closed.
+- `caller_last_arc_drop_races_with_userscheme_response_upgrade` runs 8
+  rounds, racing the caller's final strong-reference drop against the real
+  `Weak::upgrade` in `respond`. Either legal result is accepted: a retained
+  response or orphan cleanup. Both paths must leave no stale request state
+  and close all descriptor ownership exactly once.
 
-### B. Wakeup versus callee-owned unmap
+The caller fixture is marked `Dead` deliberately. These tests isolate the
+reference-count/liveness race and do not pretend that a synthetic context is
+registered with the kernel scheduler.
 
-Pause response processing after the caller has been unblocked but before
-`munmap` completes. Let the caller resume while the unmap is pending.
+### 3. Scheme-handle removal while a response is in flight
 
-Assertions: the caller cannot cause the grant to be freed twice; the
-address-space grant registry remains authoritative until successful unmap or
-final address-space teardown; failed unmap leaves the grant accounted for.
+`scheme_removal_during_inflight_response_cleans_on_final_arc_drop`
+coordinates removal of the external owner with a response worker retaining
+the final in-flight `Arc<UserInner>`. It verifies the `Arc::into_inner(None)`
+case, the response's descriptor transfer, and final-drop cleanup.
 
-### C. Handler teardown versus an in-flight response
+`dropping_last_userscheme_arc_closes_waiting_and_responded_descriptors`
+also checks final-drop cleanup directly with both `Waiting` and
+`Responded` entries populated.
 
-Hold a real in-flight `Arc<UserInner>`, begin teardown of the externally
-visible scheme handle, and race response completion against the final
-in-flight owner being released.
+### 4. Host-test fixture exposed an independent `AlignedBox` bug
 
-Assertions: `into_drop` cannot run while an in-flight call still owns the
-inner object; once it runs, all remaining waiting/responded descriptors are
-closed exactly once and callee-owned grants remain reachable by their owner.
+The new caller-liveness fixture needs a valid kernel `Context` without
+allocating syscall frames from the kernel's physical-frame allocator.
+`Context::new_test_context` provides that fixture with dummy syscall frames.
 
-### D. Duplicate/late responses
+Using it exposed a pre-existing error in the `cfg(test)` implementation of
+`AlignedBox::try_zeroed_slice`: it converted `Vec::with_capacity(len)`
+directly to a boxed slice. Capacity is not length, so the resulting slice
+could be empty even when the wrapper was reconstructed with a nonzero length.
+`new_kfx` then wrote through an invalid slice and the host test process
+segfaulted.
 
-Submit two responses for one request while coordinating their attempts to
-claim the same state.
+**Fix:** the test implementation now initializes exactly `len` zeroed
+elements before leaking the boxed slice. Two regressions verify the requested
+length, zero initialization, writable elements, and the zero-length case.
 
-Assertions: one response may claim the waiting state; the loser receives the
-existing invalid-state error and closes all descriptors it brought. No
-response descriptor is silently abandoned.
+## Grant ownership and unmap errors
 
-### E. Unmap failure under overlap
+- `PageSpan` is a range descriptor, not an owner of mapped grants.
+- `AddrSpaceWrapper` owns the grant registry; `munmap` delegates to
+  `AddrSpace::munmap_inner`.
+- `munmap_inner` validates the full requested span before extracting the
+  first grant.
+- `munmap_preflight_rejects_later_pinned_grant_before_mutating_any_grant`
+  verifies that a rejected range leaves earlier and later grants registered.
+- During `UserInner` cleanup, the handler address-space `Arc` is retained
+  while callee-owned spans are unmapped. If unmap is rejected, the grant
+  remains owned by the address-space registry; its final owner performs
+  normal address-space reclamation.
 
-Inject a deterministic unmap failure while the caller is allowed to resume.
-Then release the final handler/address-space references in a controlled order.
+The source-level ownership question is therefore narrower than the original
+hypothesis: consuming a `PageSpan` does not consume grant ownership. The
+remaining missing evidence is a live address-space test that coordinates
+caller wakeup, an injected unmap failure, and final address-space reclamation.
 
-Assertions: failure does not erase grant ownership; final address-space
-teardown reclaims the grant; no caller/handler path independently frees the
-same grant.
+## Validation coverage
 
-## Harness requirements
+The CI workflow
+`.github/workflows/armv7-kernel-compile-probe.yml` includes this branch and
+runs:
 
-- Use real kernel synchronization and real `UserInner` / context / address
-  space objects. Do not model concurrency with sequential calls or a
-  standalone imitation of the state machine.
-- Add test-only rendezvous hooks at narrow transition boundaries. Keep them
-  absent from non-test builds.
-- Avoid holding the state-table lock while waiting at a rendezvous point.
-- Make each schedule deterministic with barriers/conditions rather than
-  sleeps or timing assumptions.
-- Instrument descriptor close counts and grant registration/reclamation.
-- Run each controlled schedule repeatedly, then run the relevant kernel test
-  target and the production QEMU suite.
-- Keep the existing formatting policy: check the files touched by this
-  campaign rather than reformatting unrelated pre-existing files.
+- the focused descriptor, UserScheme, PipeScheme, `FD_EXCLUSIVE`, and
+  `CONSUME` regressions;
+- the kernel host test suite, excluding the separately isolated
+  `context::switch::tests::test_work_stealing` crash;
+- AArch32 syscall ABI and RMM checks/build;
+- the complete AArch32 kernel check and ELF link/metadata validation;
+- a separate ARMv7 Cortex-A7 QEMU smoke image.
 
-## Implementation order
+Run `49952704776` (commit `30d261303200b8828db400ab137699a8e02aedc2`)
+produced these results:
 
-1. Identify the kernel test target's supported way to create and schedule
-   concurrent contexts/threads. Do not assume host `std::thread` is usable
-   in this no-std kernel test environment.
-2. Add test-only rendezvous support around the caller-upgrade decision and
-   the post-unblock/pre-unmap boundary.
-3. Implement scenario A and assert descriptor accounting.
-4. Implement scenario B and assert grant ownership across failed and
-   successful unmap.
-5. Implement scenarios C-E.
-6. Run targeted tests, touched-file formatting, and production QEMU.
-7. Record exact commands, outcomes, and any unsupported schedules. Do not
-   describe deterministic state tests as real race coverage.
+- UserScheme metadata/concurrency/teardown module: 10 passed, 0 failed.
+- Kernel host test suite: 36 passed, 0 failed, 1 filtered out.
+- PipeScheme focused tests: 5 passed, 0 failed.
+- AArch32 RMM checks/build, kernel check, ELF link, and ELF metadata:
+  passed.
+- QEMU smoke image: reached the AArch32 entry marker and passed BSS/data,
+  FDT, and PL011 serial checks.
 
-## Refined findings from the implementation pass
+The overall workflow gate on that run failed only because `rustfmt`
+requested a line wrap in the new scheme-removal test. That formatting was
+corrected in a subsequent commit, and `src/common/aligned_box.rs` was added
+to the workflow's formatting file list. The follow-up CI run is the
+authoritative validation for the cleaned-up branch.
 
-The source inspection resolves part of the original ownership question and
-narrows what still needs implementation:
+## Explicitly unclosed coverage
 
-- In `respond`, `context.upgrade()` is performed while the state-table lock
-  is held. A successful upgrade yields a strong context reference before the
-  lock is released. Therefore the caller context cannot disappear between
-  the liveness decision and the subsequent `unblock_context` call. The state
-  lock also serializes competing responses claiming the same `Waiting`
-  entry. The missing evidence is a real scheduled interleaving test, not an
-  identified gap in this atomic transition.
-- `into_drop` is protected by the documented in-flight `Arc<UserInner>`
-  invariant. A call still executing keeps the inner object alive, so scheme
-  handle removal alone cannot drain its states prematurely.
-- `PageSpan` is not a resource owner. The owning `AddrSpaceWrapper` contains
-  the grant registry, and `munmap` delegates to `AddrSpace::munmap_inner`.
-  That routine validates the complete requested span before extracting the
-  first grant. The existing memory test
-  `munmap_preflight_rejects_later_pinned_grant_before_mutating_any_grant`
-  asserts that a rejected range leaves both grants registered. Thus an
-  unmap error does not lose the grant merely because the copied range value
-  was consumed by the call.
-- The remaining subtlety is lifetime after failed unmap: teardown must keep
-  the relevant address-space owner alive until the final owner performs its
-  normal reclamation. The current `into_drop` snapshots an `Arc<AddrSpaceWrapper>`
-  before draining states, and logs an unmap failure rather than dropping
-  ownership through the `PageSpan`. This is a source-level ownership argument;
-  a live address-space test is still needed to prove reclamation.
-- `respond` deliberately unblocks the caller before attempting the
-  callee-owned unmap. This is an observable overlap, not automatically a
-  defect: the grant remains registered in the handler's address space. The
-  test must prove that caller progress, failed unmap, and final address-space
-  teardown do not create double reclamation or a leaked grant. Do not reorder
-  the wakeup merely to make the test easier; that would change syscall
-  semantics and needs a separate correctness argument.
+1. **Wakeup versus callee-owned unmap:** the actual `respond` ordering wakes
+   the caller before attempting the handler-side unmap. The host concurrency
+   tests do not simulate a real scheduled kernel caller racing a live
+   address-space unmap.
+2. **Unmap failure and final reclamation:** transactional preflight is tested,
+   and address-space ownership is established from the implementation, but
+   an end-to-end live address-space test with injected failure and observed
+   reclamation is still missing.
+3. **Hardware concurrency:** the new races use host `std::thread` instances
+   contending on the actual kernel state lock and response method. They are
+   not a multi-CPU kernel scheduler test.
+4. **QEMU scope:** the ARMv7 run is a boot smoke test for entry, memory
+   initialization, FDT, and serial output. It does not exercise UserScheme FD
+   transfers in QEMU.
 
-## Implementation decision
-
-Do not add a fake threaded test or change wakeup/unmap ordering based only on
-source inspection. The next code change must use the repository's actual
-kernel test/scheduler harness and exercise a real address space with a
-controlled unmap rejection. If that harness cannot run on the available
-host, land only a narrowly scoped test seam plus CI-backed evidence, not a
-claim that the concurrency race has been tested.
-
-## Execution update — 2026-12-16
-
-The repository's existing host-test workflow was identified in
-`.github/workflows/armv7-kernel-compile-probe.yml`. It runs the kernel's
-`cargo test --bin kernel --no-default-features` harness, with tests serialized
-at the outer test-runner level. The test build already uses `std` facilities
-for per-thread mock percpu state, so focused host-thread races can exercise the
-real `UserInner` lock and response method without pretending to schedule
-kernel contexts on host threads.
-
-Two concurrency regressions have now been added under
-`src/scheme/user.rs`:
-
-1. `concurrent_duplicate_orphan_responses_close_every_descriptor_once`
-   repeats 16 times. Two host threads call the real
-   `UserInner::respond` concurrently for the same orphaned request. The test
-   requires exactly one claim to succeed, the other to return `EBADFD`, no
-   residual slab entry, all three descriptor references to be closed, and
-   the underlying scheme close to occur only after the final Arc owner is
-   released.
-2. `caller_last_arc_drop_races_with_userscheme_response_upgrade`
-   repeats 8 times. One host thread releases the final caller
-   `Arc<ContextLock>` while another calls the real `respond` method. It
-   accepts either legal result of the atomic `Weak::upgrade` decision and
-   verifies that the response and waiting descriptors are ultimately closed
-   and that no state/descriptor ownership remains after teardown.
-
-The workflow now includes this audit branch in its push filter and runs both
-new regressions as focused steps, in addition to the existing UserScheme,
-FD ownership, pipe, host-kernel, AArch32 build, and QEMU checks.
-
-### Remaining coverage boundaries
-
-- These are real concurrent host threads contending on the kernel's actual
-  state lock and response path. They are **not** tests of the kernel scheduler
-  running two kernel contexts on separate hardware CPUs.
-- The wakeup-before-callee-unmap overlap still needs a live address-space
-  scenario, with a controlled unmap rejection and grant-registry/reclamation
-  assertions. No test-only production hook was added for it.
-- The in-flight `Arc<UserInner>` versus scheme-handle teardown invariant is
-  still source-verified, not yet exercised through a full SchemeList removal
-  race.
-- The existing `munmap_preflight_rejects_later_pinned_grant_before_mutating_any_grant`
-  regression proves transactional validation of the grant registry. A live
-  address-space teardown/reclamation test is still required to complete the
-  ownership proof.
-
-### Validation status for this update
-
-The source and workflow changes are committed to the audit branch. The local
-container cannot resolve `github.com` and has neither `rustc` nor `cargo`,
-so no local formatting, compilation, or test command could be executed. The
-GitHub Actions run must be inspected before these tests can be described as
-passing. Do not infer success from the presence of a workflow file or a commit.
-
-## Current validation status
-
-This document combines source-level analysis with the two newly added host-
-thread regressions described above. Their execution result is pending CI.
-No local kernel build, QEMU run, or formatting check was possible in this
-environment.
+Do not describe these remaining scenarios as covered until their corresponding
+live-kernel tests exist and pass.
