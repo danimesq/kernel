@@ -946,11 +946,7 @@ impl AddrSpace {
         Self::inner_drop_parts(grants, &mut *self.table, token);
     }
 
-    fn inner_drop_parts(
-        grants: UserGrants,
-        table: &mut Table,
-        token: &mut CleanLockToken,
-    ) {
+    fn inner_drop_parts(grants: UserGrants, table: &mut Table, token: &mut CleanLockToken) {
         for mut grant in grants.into_iter() {
             // Unpinning the grant is allowed, because pinning only occurs in UserScheme calls to
             // prevent unmapping the mapped range twice (which would corrupt only the scheme

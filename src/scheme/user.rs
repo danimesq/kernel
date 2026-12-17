@@ -1022,7 +1022,9 @@ impl UserInner {
                         response.close_owned_descriptors(token);
                         return Err(Error::new(EBADFD));
                     }
-                    old_state @ (State::Responded(_) | State::Responding { .. } | State::Fmap(_)) => {
+                    old_state @ (State::Responded(_)
+                    | State::Responding { .. }
+                    | State::Fmap(_)) => {
                         *o = old_state;
                         drop(states_lock);
                         response.close_owned_descriptors(token);
@@ -1113,7 +1115,9 @@ impl UserInner {
                     };
 
                     if !restored {
-                        debug!("UserScheme response lost its Responding state after munmap failure");
+                        debug!(
+                            "UserScheme response lost its Responding state after munmap failure"
+                        );
                     }
                     response.close_owned_descriptors(token);
                     return Err(error);
@@ -1129,11 +1133,7 @@ impl UserInner {
 
             match states.get_mut(tag as usize) {
                 Some(o) => match mem::replace(o, State::Placeholder) {
-                    State::Responding {
-                        context,
-                        fds,
-                        ..
-                    } => match context.upgrade() {
+                    State::Responding { context, fds, .. } => match context.upgrade() {
                         Some(context) => {
                             if let Response::MultipleFds(ref mut response_fds) = response {
                                 *response_fds = Some(fds);
@@ -2727,9 +2727,9 @@ mod fd_metadata_tests {
                 context: Arc::downgrade(&caller),
                 fds: Vec::new(),
                 callee_responsible: PageSpan::new(
-                    crate::memory::Page::containing_address(
-                        crate::memory::VirtualAddress::new(crate::memory::PAGE_SIZE),
-                    ),
+                    crate::memory::Page::containing_address(crate::memory::VirtualAddress::new(
+                        crate::memory::PAGE_SIZE,
+                    )),
                     1,
                 ),
                 canceling: false,
@@ -2817,7 +2817,9 @@ mod fd_metadata_tests {
         ready.wait();
         scheme_list.remove(scheme_id.get(), &mut token);
         release.wait();
-        worker.join().expect("in-flight UserScheme operation must finish");
+        worker
+            .join()
+            .expect("in-flight UserScheme operation must finish");
 
         assert_eq!(
             close_observer::snapshot(),
