@@ -113,6 +113,8 @@ jobs:
           timeout 60s cargo test --bin kernel --no-default-features fd_metadata_tests -- --nocapture 2>&1 | tee -a fd-close-observer.log
           echo "=== concurrent duplicate UserScheme response ownership ===" | tee -a fd-close-observer.log
           timeout 60s cargo test --bin kernel --no-default-features concurrent_duplicate_orphan_responses_close_every_descriptor_once -- --nocapture 2>&1 | tee -a fd-close-observer.log
+          echo "=== caller death versus UserScheme response upgrade ===" | tee -a fd-close-observer.log
+          timeout 60s cargo test --bin kernel --no-default-features caller_last_arc_drop_races_with_userscheme_response_upgrade -- --nocapture 2>&1 | tee -a fd-close-observer.log
           echo "=== FD_EXCLUSIVE and CONSUME ===" | tee -a fd-close-observer.log
           timeout 60s cargo test --bin kernel --no-default-features fd_ownership_tests -- --nocapture 2>&1 | tee -a fd-close-observer.log
           echo "=== PipeScheme queue, capacity and interruption ===" | tee -a fd-close-observer.log
