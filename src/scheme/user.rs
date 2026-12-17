@@ -2348,7 +2348,11 @@ mod fd_metadata_tests {
         let description = time_description(&mut token);
         let _observer = close_observer::watch(&description);
         let scheme_id = syscall::data::GlobalSchemes::Time.scheme_id();
-        let inner = UserInner::new(scheme_id, scheme_id, alloc::sync::Weak::new());
+        let inner = Arc::new(UserInner::new(
+            scheme_id,
+            scheme_id,
+            alloc::sync::Weak::new(),
+        ));
 
         {
             let mut states = inner.states.lock(token.token());
@@ -2636,9 +2640,11 @@ mod fd_metadata_tests {
             ]))));
         }
 
-        // This is the path SchemeList::remove previously missed when
-        // Arc::into_inner returned None for an in-flight caller.
-        drop(inner);
+        // Model SchemeList::remove: dropping the scheme handle while an
+        // in-flight operation owns another Arc makes into_inner return None.
+        let in_flight = Arc::clone(&inner);
+        assert!(Arc::into_inner(inner).is_none());
+        drop(in_flight);
         assert_eq!(close_observer::snapshot(), (4, 4, 4, 2, 0, 0));
 
         FileDescriptor { description }
