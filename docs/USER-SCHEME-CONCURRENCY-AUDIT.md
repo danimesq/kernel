@@ -183,3 +183,18 @@ length, initialization, writes, and empty slices.
 
 The wakeup-versus-unmap protocol and a live-address-space grant-reclamation
 test remain separate acceptance criteria.
+
+## Wakeup/unmap protocol correction
+
+`respond` now transitions a request from `Waiting` to `Responding` before
+releasing the state-table lock for callee-owned unmap. The caller's wait loop
+re-blocks if it receives an unrelated wakeup while the request is in
+`Responding`. Only after successful `munmap` does the handler publish
+`Responded` and unblock the caller. On failure, the original `Waiting`
+ownership (including its descriptor vector and `PageSpan`) is restored and
+the rejected response's descriptors are closed.
+
+A host regression covers the failure path with the real `respond` state
+transition and verifies that the state remains retryable and the caller is
+not made runnable. This is not yet the requested live scheduler/address-space
+interleaving test; that remains unclosed coverage.

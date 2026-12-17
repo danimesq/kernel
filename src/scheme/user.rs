@@ -59,6 +59,14 @@ enum State {
         callee_responsible: PageSpan,
         canceling: bool,
     },
+    // A response has claimed this request and is releasing the handler-owned
+    // mappings. The caller must remain blocked until that operation commits.
+    Responding {
+        context: Weak<ContextLock>,
+        fds: Vec<Arc<LockedFileDescription>>,
+        callee_responsible: PageSpan,
+        canceling: bool,
+    },
     Responded(Response),
     Fmap(Weak<ContextLock>),
     Placeholder,
@@ -419,6 +427,27 @@ impl UserInner {
                             context::current()
                                 .write(token.token())
                                 .block("UserInner::call (spurious wakeup)");
+                            drop(states);
+                        }
+
+                        // The responder owns the unmap phase. A spurious
+                        // wakeup must re-block without sending cancellation or
+                        // transferring callee-owned memory back to the caller.
+                        State::Responding {
+                            context,
+                            fds,
+                            callee_responsible,
+                            canceling,
+                        } => {
+                            *o = State::Responding {
+                                context,
+                                fds,
+                                callee_responsible,
+                                canceling,
+                            };
+                            context::current()
+                                .write(token.token())
+                                .block("UserInner::call (awaiting callee-side unmap)");
                             drop(states);
                         }
 
@@ -936,7 +965,9 @@ impl UserInner {
                                 return Err(Error::new(EBADFD));
                             }
                             // invalid kernel to scheme call
-                            old_state @ (State::Waiting { .. } | State::Responded(_)) => {
+                            old_state @ (State::Waiting { .. }
+                            | State::Responding { .. }
+                            | State::Responded(_)) => {
                                 *o = old_state;
                                 return Err(Error::new(EINVAL));
                             }
@@ -982,28 +1013,21 @@ impl UserInner {
         Ok(())
     }
     fn respond(&self, tag: u32, mut response: Response, token: &mut CleanLockToken) -> Result<()> {
-        let to_close: Vec<Arc<LockedFileDescription>>;
-        let mut orphaned_response = None;
-
-        {
+        let callee_responsible = {
             let mut states_lock = self.states.lock(token.token());
-            let (states, mut lock_token) = states_lock.token_split();
-            match states.get_mut(tag as usize) {
+            match states_lock.get_mut(tag as usize) {
                 Some(o) => match mem::replace(o, State::Placeholder) {
-                    // invalid state
                     State::Placeholder => {
                         drop(states_lock);
                         response.close_owned_descriptors(token);
                         return Err(Error::new(EBADFD));
                     }
-                    // invalid scheme to kernel call
-                    old_state @ (State::Responded(_) | State::Fmap(_)) => {
+                    old_state @ (State::Responded(_) | State::Responding { .. } | State::Fmap(_)) => {
                         *o = old_state;
                         drop(states_lock);
                         response.close_owned_descriptors(token);
                         return Err(Error::new(EINVAL));
                     }
-
                     State::Waiting {
                         context,
                         fds,
@@ -1019,66 +1043,122 @@ impl UserInner {
                             *res = Err(Error::new(EINTR));
                         }
 
-                        // TODO: Require ECANCELED?
+                        // EINTR is only valid after cancellation has been requested.
                         if let Response::Regular(ref mut res, _, _) = response
                             && !canceling
                             && *res == Err(Error::new(EINTR))
                         {
-                            // EINTR is valid after cancelation has been requested, but not otherwise.
-                            // This is because the userspace signal trampoline will be invoked after a
-                            // syscall returns EINTR.
                             *res = Err(Error::new(EIO));
                         }
 
-                        let waiting_context = context.upgrade();
-                        if let Response::MultipleFds(ref mut response_fds) = response {
-                            if waiting_context.is_some() {
-                                *response_fds = Some(fds);
-                                to_close = Vec::new();
-                            } else {
-                                // The caller disappeared, so the response cannot
-                                // take ownership of these descriptors.
-                                to_close = fds;
-                            }
-                        } else {
-                            to_close = fds;
-                        }
-
-                        match waiting_context {
-                            Some(context) => {
-                                *o = State::Responded(response);
-                                unblock_context(&context, &mut lock_token.token().downgrade());
-                            }
-                            None => {
-                                states.remove(tag as usize);
-                                orphaned_response = Some(response);
-                            }
-                        }
-
-                        drop(states_lock);
-
-                        if !callee_responsible.is_empty() {
-                            let unpin = true;
-                            let unmap_result = match self.handler_addr_space(token) {
-                                Some(addr_space) => {
-                                    addr_space.munmap(callee_responsible, unpin, token)
-                                }
-                                None => Err(Error::new(ESRCH)),
-                            };
-                            match unmap_result {
-                                Ok(res) => handle_notify_files(res, token),
-                                Err(error) => {
-                                    if let Some(response) = orphaned_response.take() {
-                                        response.close_owned_descriptors(token);
-                                    }
-                                    close_descriptions(to_close, token);
-                                    return Err(error);
-                                }
-                            }
-                        }
+                        let unmap_span = callee_responsible;
+                        *o = State::Responding {
+                            context,
+                            fds,
+                            callee_responsible,
+                            canceling,
+                        };
+                        unmap_span
                     }
                 },
-                // invalid state
+                None => {
+                    drop(states_lock);
+                    response.close_owned_descriptors(token);
+                    return Err(Error::new(EBADFD));
+                }
+            }
+        };
+
+        // Do not publish Responded or wake the caller until the handler-owned
+        // mappings have been successfully removed. The Responding state keeps
+        // the request claimed while the state-table lock is released.
+        if !callee_responsible.is_empty() {
+            let unmap_result = match self.handler_addr_space(token) {
+                Some(addr_space) => addr_space.munmap(callee_responsible, true, token),
+                None => Err(Error::new(ESRCH)),
+            };
+
+            match unmap_result {
+                Ok(unmapped) => handle_notify_files(unmapped, token),
+                Err(error) => {
+                    // A failed transactional munmap must leave the request
+                    // retryable. Its original descriptors and PageSpan remain
+                    // owned by Waiting; descriptors from the rejected response
+                    // are closed below.
+                    let restored = {
+                        let mut states = self.states.lock(token.token());
+                        match states.get_mut(tag as usize) {
+                            Some(o) => match mem::replace(o, State::Placeholder) {
+                                State::Responding {
+                                    context,
+                                    fds,
+                                    callee_responsible,
+                                    canceling,
+                                } => {
+                                    *o = State::Waiting {
+                                        context,
+                                        fds,
+                                        callee_responsible,
+                                        canceling,
+                                    };
+                                    true
+                                }
+                                old_state => {
+                                    *o = old_state;
+                                    false
+                                }
+                            },
+                            None => false,
+                        }
+                    };
+
+                    if !restored {
+                        debug!("UserScheme response lost its Responding state after munmap failure");
+                    }
+                    response.close_owned_descriptors(token);
+                    return Err(error);
+                }
+            }
+        }
+
+        let mut to_close = Vec::new();
+        let mut orphaned_response = None;
+        {
+            let mut states_lock = self.states.lock(token.token());
+            let (states, mut lock_token) = states_lock.token_split();
+
+            match states.get_mut(tag as usize) {
+                Some(o) => match mem::replace(o, State::Placeholder) {
+                    State::Responding {
+                        context,
+                        fds,
+                        ..
+                    } => match context.upgrade() {
+                        Some(context) => {
+                            if let Response::MultipleFds(ref mut response_fds) = response {
+                                *response_fds = Some(fds);
+                            } else {
+                                to_close = fds;
+                            }
+
+                            *o = State::Responded(response);
+                            // Publication and wakeup are serialized by the
+                            // state lock, after successful unmap completion.
+                            unblock_context(&context, &mut lock_token.token().downgrade());
+                        }
+                        None => {
+                            states.remove(tag as usize);
+                            to_close = fds;
+                            orphaned_response = Some(response);
+                        }
+                    },
+                    old_state => {
+                        *o = old_state;
+                        drop(states_lock);
+                        response.close_owned_descriptors(token);
+                        return Err(Error::new(EIO));
+                    }
+                },
                 None => {
                     drop(states_lock);
                     response.close_owned_descriptors(token);
@@ -1421,6 +1501,11 @@ impl UserInner {
         while let Some(index) = states.iter().next().map(|(index, _)| index) {
             match states.remove(index) {
                 State::Waiting {
+                    fds,
+                    callee_responsible,
+                    ..
+                }
+                | State::Responding {
                     fds,
                     callee_responsible,
                     ..
@@ -2619,6 +2704,67 @@ mod fd_metadata_tests {
             .close(&mut token)
             .expect("close the final descriptor owner");
         assert_eq!(close_observer::snapshot(), (17, 17, 17, 1, 1, 1));
+    }
+
+    #[test]
+    fn failed_callee_unmap_does_not_publish_or_consume_the_response() {
+        close_observer::install_mock_percpu();
+        let mut token = unsafe { CleanLockToken::new() };
+        let description = time_description(&mut token);
+        let _observer = close_observer::watch(&description);
+        let caller = Arc::new(crate::context::ContextLock::new(
+            crate::context::context::Context::new_test_context(),
+        ));
+        unsafe {
+            caller.write_arc().status = crate::context::Status::Dead { excp: None };
+        }
+
+        let scheme_id = GlobalSchemes::Time.scheme_id();
+        let inner = UserInner::new(scheme_id, scheme_id, alloc::sync::Weak::new());
+        let tag = {
+            let mut states = inner.states.lock(token.token());
+            let tag = states.insert(State::Waiting {
+                context: Arc::downgrade(&caller),
+                fds: Vec::new(),
+                callee_responsible: PageSpan::new(
+                    crate::memory::Page::containing_address(
+                        crate::memory::VirtualAddress::new(crate::memory::PAGE_SIZE),
+                    ),
+                    1,
+                ),
+                canceling: false,
+            });
+            u32::try_from(tag).expect("request tag fits the UserScheme ABI")
+        };
+
+        assert_eq!(
+            inner.respond(tag, Response::Fd(Arc::clone(&description)), &mut token),
+            Err(syscall::Error::new(syscall::ESRCH)),
+            "the handler has no live address space, so callee-owned unmap must fail"
+        );
+
+        {
+            let states = inner.states.lock(token.token());
+            assert!(
+                matches!(states.get(tag as usize), Some(State::Waiting { .. })),
+                "failed unmap must restore Waiting rather than publishing Responded"
+            );
+        }
+        assert!(
+            matches!(
+                caller.read(token.token()).status,
+                crate::context::Status::Dead { .. }
+            ),
+            "a failed unmap must not make the caller runnable"
+        );
+        assert_eq!(close_observer::snapshot(), (1, 1, 1, 2, 0, 0));
+
+        inner.into_drop(&mut token);
+        drop(caller);
+        FileDescriptor { description }
+            .close(&mut token)
+            .expect("close final descriptor owner");
+        assert_eq!(close_observer::snapshot(), (2, 2, 2, 1, 1, 1));
     }
 
     #[test]

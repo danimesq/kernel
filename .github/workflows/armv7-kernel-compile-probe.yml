@@ -115,6 +115,8 @@ jobs:
           timeout 60s cargo test --bin kernel --no-default-features fd_metadata_tests -- --nocapture 2>&1 | tee -a fd-close-observer.log
           echo "=== deferred cleanup queue drains nested work ===" | tee -a fd-close-observer.log
           timeout 60s cargo test --bin kernel --no-default-features deferred::tests::drain_also_processes_tasks_enqueued_by_cleanup -- --nocapture 2>&1 | tee -a fd-close-observer.log
+          echo "=== failed callee unmap does not publish or consume the response ===" | tee -a fd-close-observer.log
+          timeout 60s cargo test --bin kernel --no-default-features failed_callee_unmap_does_not_publish_or_consume_the_response -- --nocapture 2>&1 | tee -a fd-close-observer.log
           echo "=== real SchemeList removal with an in-flight UserScheme operation ===" | tee -a fd-close-observer.log
           timeout 60s cargo test --bin kernel --no-default-features scheme_list_remove_defers_cleanup_until_inflight_operation_releases_arc -- --nocapture 2>&1 | tee -a fd-close-observer.log
           echo "=== final UserInner Arc drop closes pending descriptors ===" | tee -a fd-close-observer.log
