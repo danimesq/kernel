@@ -47,6 +47,9 @@ pub struct UserInner {
 
     // TODO: custom packed radix tree data structure
     states: Mutex<L1, Slab<State>>,
+    // Scheme removal may race with an in-flight Arc<UserInner>. The final Arc
+    // drop must still run explicit descriptor and grant cleanup.
+    cleanup_done: bool,
 }
 
 enum State {
@@ -201,6 +204,7 @@ impl UserInner {
             context,
             todo: WaitQueue::new(),
             states: Mutex::new(Slab::with_capacity(32)),
+            cleanup_done: false,
         }
     }
 
@@ -1374,17 +1378,31 @@ impl UserInner {
         Ok(num_fds)
     }
 
-    pub fn into_drop(self, token: &mut CleanLockToken) {
-        // Any in-flight call holds an Arc<UserInner>, so reaching into_drop
-        // means no caller can still own or complete one of these states.
-        // Recover the handler's address space before consuming the wait queue:
-        // the last scheme handle may be closed by another process. Keep this
-        // Arc alive for the entire teardown so its grant registry remains the
-        // owner even if an unmap is rejected.
-        let handler_addr_space = self.handler_addr_space(token);
-        self.todo.condition.into_drop(token);
+    pub fn into_drop(mut self, token: &mut CleanLockToken) {
+        self.inner_drop(token);
+    }
 
-        let mut states = self.states.into_inner();
+    // Shared by explicit scheme teardown and the final Arc drop. This must be
+    // idempotent because SchemeList can unwrap the Arc immediately, or an
+    // in-flight caller can become the final owner after SchemeList::remove.
+    fn inner_drop(&mut self, token: &mut CleanLockToken) {
+        if self.cleanup_done {
+            return;
+        }
+        self.cleanup_done = true;
+
+        // Keep the handler address space alive while releasing callee-owned
+        // spans. Its grant registry remains the owner if munmap rejects one.
+        let handler_addr_space = self.handler_addr_space(token);
+
+        // Consume the old wait condition with the caller's token. The
+        // replacement is empty and will be harmlessly dropped with self.
+        let todo = mem::replace(&mut self.todo, WaitQueue::new());
+        todo.condition.into_drop(token);
+
+        // The exclusive &mut self lets us take the state table without
+        // acquiring another lock level.
+        let mut states = mem::replace(&mut self.states, Mutex::new(Slab::new())).into_inner();
         while let Some(index) = states.iter().next().map(|(index, _)| index) {
             match states.remove(index) {
                 State::Waiting {
@@ -1399,7 +1417,7 @@ impl UserInner {
                         // owned by AddrSpaceWrapper. munmap_inner preflights
                         // the entire range before mutation, so an Err leaves
                         // the grants registered. The final address-space owner
-                        // reclaims them if the handler context has disappeared.
+                        // reclaims them.
                         match handler_addr_space.as_ref() {
                             Some(addr_space) => {
                                 match addr_space.munmap(callee_responsible, true, token) {
@@ -1422,6 +1440,17 @@ impl UserInner {
         }
     }
 }
+impl Drop for UserInner {
+    fn drop(&mut self) {
+        // SchemeList::remove may lose the race to an in-flight Arc and skip
+        // explicit into_drop. The last in-flight owner still has to close
+        // every descriptor and leave callee-owned grants with their address
+        // space owner.
+        let mut token = unsafe { CleanLockToken::new() };
+        self.inner_drop(&mut token);
+    }
+}
+
 pub struct CaptureGuard<const READ: bool, const WRITE: bool> {
     destroyed: bool,
     base: usize,
@@ -2578,6 +2607,41 @@ mod fd_metadata_tests {
             .close(&mut token)
             .expect("close the final descriptor owner");
         assert_eq!(close_observer::snapshot(), (17, 17, 17, 1, 1, 1));
+    }
+
+    #[test]
+    fn dropping_last_userscheme_arc_closes_waiting_and_responded_descriptors() {
+        close_observer::install_mock_percpu();
+        let mut token = unsafe { CleanLockToken::new() };
+        let description = time_description(&mut token);
+        let _observer = close_observer::watch(&description);
+        let scheme_id = GlobalSchemes::Time.scheme_id();
+        let inner = UserInner::new(scheme_id, scheme_id, alloc::sync::Weak::new());
+
+        {
+            let mut states = inner.states.lock(token.token());
+            states.insert(State::Waiting {
+                context: alloc::sync::Weak::new(),
+                fds: alloc::vec![Arc::clone(&description)],
+                callee_responsible: PageSpan::empty(),
+                canceling: false,
+            });
+            states.insert(State::Responded(Response::Fd(Arc::clone(&description))));
+            states.insert(State::Responded(Response::MultipleFds(Some(alloc::vec![
+                Arc::clone(&description),
+                Arc::clone(&description),
+            ]))));
+        }
+
+        // This is the path SchemeList::remove previously missed when
+        // Arc::into_inner returned None for an in-flight caller.
+        drop(inner);
+        assert_eq!(close_observer::snapshot(), (4, 4, 4, 2, 0, 0));
+
+        FileDescriptor { description }
+            .close(&mut token)
+            .expect("close final descriptor owner");
+        assert_eq!(close_observer::snapshot(), (5, 5, 5, 1, 1, 1));
     }
 
     #[test]
