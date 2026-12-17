@@ -1395,10 +1395,11 @@ impl UserInner {
         // spans. Its grant registry remains the owner if munmap rejects one.
         let handler_addr_space = self.handler_addr_space(token);
 
-        // Consume the old wait condition with the caller's token. ManuallyDrop
-        // prevents its Drop implementation from creating a second clean token.
-        let todo = mem::replace(&mut self.todo, ManuallyDrop::new(WaitQueue::new()));
-        ManuallyDrop::into_inner(todo).condition.into_drop(token);
+        // Take the wait queue exactly once. Its WaitCondition must be
+        // explicitly consumed with this token instead of running Drop.
+        // SAFETY: cleanup_done is set above and prevents a second take.
+        let todo = unsafe { ManuallyDrop::take(&mut self.todo) };
+        todo.condition.into_drop(token);
 
         // The exclusive &mut self lets us take the state table without
         // acquiring another lock level.
@@ -2507,7 +2508,7 @@ mod fd_metadata_tests {
         // Each iteration races the final caller Arc drop against the actual
         // Weak::upgrade inside UserInner::respond. Either ordering is valid:
         // the response is retained for a live caller, or it is orphan-cleaned.
-        for iteration in 0..8 {
+        for _ in 0..8 {
             let caller = Arc::new(crate::context::ContextLock::new(
                 crate::context::context::Context::new_test_context(),
             ));
@@ -2573,8 +2574,6 @@ mod fd_metadata_tests {
             let caller_context = caller_drop
                 .join()
                 .expect("caller-drop worker must release its final Arc");
-            drop(caller_context);
-
             let caller_was_unblocked = caller_context
                 .read(token.token())
                 .status
