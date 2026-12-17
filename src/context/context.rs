@@ -283,7 +283,7 @@ impl Context {
             syscall_tail: SyscallFrame::Dummy,
             wake: None,
             arch: arch::Context::new(),
-            kfx: arch::new_kfx().expect("allocate test context FX state"),
+            kfx: super::arch::new_kfx().expect("allocate test context FX state"),
             kstack: Kstack::default(),
             addr_space: None,
             name: ArrayString::new(),
