@@ -3036,16 +3036,16 @@ mod fd_metadata_tests {
 
         // CaptureGuard owns a second BorrowedHtBuf. Its Drop is deferred too,
         // and its release path must restore the tail frame exactly once.
-        let capture = super::CaptureGuard {
+        let capture = super::CaptureGuard::<false, false> {
             destroyed: false,
             base: DANGLING,
             len: 0,
             span: PageSpan::empty(),
-            head: super::CopyInfo {
+            head: super::CopyInfo::<false, false> {
                 src: None,
                 dst: None,
             },
-            tail: super::CopyInfo {
+            tail: super::CopyInfo::<false, false> {
                 src: Some(BorrowedHtBuf {
                     inner: Some(tail_frame),
                     head_and_not_tail: false,
