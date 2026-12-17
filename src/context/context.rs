@@ -263,6 +263,11 @@ impl Context {
     /// syscall frames from the physical-frame allocator.
     #[cfg(test)]
     pub(crate) fn new_test_context() -> Context {
+        std::println!("new_test_context: start");
+        let arch_context = arch::Context::new();
+        std::println!("new_test_context: arch context created");
+        let kfx = super::arch::new_kfx().expect("allocate test context FX state");
+        std::println!("new_test_context: FX state created");
         let mut context = Self {
             debug_id: 0,
             sig: None,
@@ -282,8 +287,8 @@ impl Context {
             syscall_head: SyscallFrame::Dummy,
             syscall_tail: SyscallFrame::Dummy,
             wake: None,
-            arch: arch::Context::new(),
-            kfx: super::arch::new_kfx().expect("allocate test context FX state"),
+            arch: arch_context,
+            kfx,
             kstack: Kstack::default(),
             addr_space: None,
             name: ArrayString::new(),
@@ -314,6 +319,7 @@ impl Context {
         static DEBUG_ID: AtomicU32 = AtomicU32::new(1);
         context.debug_id = DEBUG_ID.fetch_add(1, Ordering::Relaxed);
         cpu_stats::add_context();
+        std::println!("new_test_context: complete");
         context
     }
 
