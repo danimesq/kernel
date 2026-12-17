@@ -151,8 +151,8 @@ mod tests {
 
     #[test]
     fn zeroed_slice_has_requested_length_and_zeroed_elements() {
-        let mut bytes = AlignedBox::<[u8], 64>::try_zeroed_slice(32)
-            .expect("allocate zeroed test slice");
+        let mut bytes =
+            AlignedBox::<[u8], 64>::try_zeroed_slice(32).expect("allocate zeroed test slice");
 
         assert_eq!(bytes.len(), 32);
         assert!(bytes.iter().all(|byte| *byte == 0));
@@ -163,8 +163,7 @@ mod tests {
 
     #[test]
     fn zeroed_empty_slice_has_zero_length() {
-        let bytes = AlignedBox::<[u8], 64>::try_zeroed_slice(0)
-            .expect("allocate empty test slice");
+        let bytes = AlignedBox::<[u8], 64>::try_zeroed_slice(0).expect("allocate empty test slice");
         assert!(bytes.is_empty());
     }
 }
