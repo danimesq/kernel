@@ -2351,6 +2351,111 @@ mod fd_metadata_tests {
     }
 
     #[test]
+    fn concurrent_duplicate_orphan_responses_close_every_descriptor_once() {
+        use std::sync::{Arc as StdArc, Barrier};
+
+        close_observer::install_mock_percpu();
+        let mut token = unsafe { CleanLockToken::new() };
+        let description = time_description(&mut token);
+        let _observer = close_observer::watch(&description);
+        let scheme_id = GlobalSchemes::Time.scheme_id();
+
+        // Re-run the same claim race with fresh state tables. Each round has
+        // two real host threads contending on UserInner's actual state lock.
+        for _ in 0..16 {
+            let inner = Arc::new(UserInner::new(
+                scheme_id,
+                scheme_id,
+                alloc::sync::Weak::new(),
+            ));
+            let tag = {
+                let mut states = inner.states.lock(token.token());
+                let tag = states.insert(State::Waiting {
+                    context: alloc::sync::Weak::new(),
+                    fds: alloc::vec![Arc::clone(&description)],
+                    callee_responsible: PageSpan::empty(),
+                    canceling: false,
+                });
+                u32::try_from(tag).expect("request tag fits the UserScheme ABI")
+            };
+
+            let start = StdArc::new(Barrier::new(3));
+            let first = {
+                let inner = Arc::clone(&inner);
+                let description = Arc::clone(&description);
+                let start = StdArc::clone(&start);
+                std::thread::spawn(move || {
+                    close_observer::install_mock_percpu();
+                    let mut token = unsafe { CleanLockToken::new() };
+                    start.wait();
+                    inner.respond(tag, Response::Fd(description), &mut token)
+                })
+            };
+            let second = {
+                let inner = Arc::clone(&inner);
+                let description = Arc::clone(&description);
+                let start = StdArc::clone(&start);
+                std::thread::spawn(move || {
+                    close_observer::install_mock_percpu();
+                    let mut token = unsafe { CleanLockToken::new() };
+                    start.wait();
+                    inner.respond(tag, Response::Fd(description), &mut token)
+                })
+            };
+
+            // Release both response workers together. Exactly one may claim
+            // the Waiting state; the loser must close the FD it supplied.
+            start.wait();
+            let first_result = first.join().expect("first response worker must finish");
+            let second_result = second.join().expect("second response worker must finish");
+            let first_succeeded = first_result.is_ok();
+            let second_succeeded = second_result.is_ok();
+            assert_ne!(
+                first_succeeded, second_succeeded,
+                "exactly one response may claim a Waiting request"
+            );
+            if !first_succeeded {
+                assert_eq!(first_result, Err(syscall::Error::new(syscall::EBADFD)));
+            }
+            if !second_succeeded {
+                assert_eq!(second_result, Err(syscall::Error::new(syscall::EBADFD)));
+            }
+
+            assert!(
+                inner.states.lock(token.token()).is_empty(),
+                "the claimed request must not leave a stale slab entry"
+            );
+            assert_eq!(
+                Arc::strong_count(&description),
+                1,
+                "the waiting FD and both response-owned FDs must all be closed"
+            );
+
+            match Arc::try_unwrap(inner) {
+                Ok(inner) => inner.into_drop(&mut token),
+                Err(_) => panic!("response workers must release every UserInner reference"),
+            };
+        }
+
+        let (closes, detaches, detach_completions, observed_arc_count, final_close_attempts, scheme_closes) =
+            close_observer::snapshot();
+        assert_eq!(closes, 48);
+        assert_eq!(detaches, 48);
+        assert_eq!(detach_completions, 48);
+        assert!(
+            (2..=4).contains(&observed_arc_count),
+            "concurrent close observation must see a live shared Arc"
+        );
+        assert_eq!(final_close_attempts, 0);
+        assert_eq!(scheme_closes, 0);
+
+        FileDescriptor { description }
+            .close(&mut token)
+            .expect("close the final descriptor owner");
+        assert_eq!(close_observer::snapshot(), (49, 49, 49, 1, 1, 1));
+    }
+
+    #[test]
     fn armv7_metadata_values_do_not_truncate_into_valid_fd_verbs() {
         let armv7_max = u64::from(u32::MAX);
         let valid_move_fd = SchemeSocketCall::MoveFd as u64;
