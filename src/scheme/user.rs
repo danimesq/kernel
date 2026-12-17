@@ -2462,6 +2462,122 @@ mod fd_metadata_tests {
     }
 
     #[test]
+    fn caller_last_arc_drop_races_with_userscheme_response_upgrade() {
+        use std::sync::{Arc as StdArc, Barrier};
+
+        close_observer::install_mock_percpu();
+        let mut token = unsafe { CleanLockToken::new() };
+        let description = time_description(&mut token);
+        let _observer = close_observer::watch(&description);
+        let scheme_id = GlobalSchemes::Time.scheme_id();
+
+        // Each iteration races the final caller Arc drop against the actual
+        // Weak::upgrade inside UserInner::respond. Either ordering is valid:
+        // the response is retained for a live caller, or it is orphan-cleaned.
+        for _ in 0..8 {
+            let caller = Arc::new(crate::context::ContextLock::new(
+                crate::context::context::Context::new(
+                    None,
+                    crate::context::context::Kstack::default(),
+                )
+                .expect("create caller context for response race"),
+            ));
+            unsafe {
+                caller.write_arc().status = crate::context::Status::Blocked;
+            }
+
+            let inner = Arc::new(UserInner::new(
+                scheme_id,
+                scheme_id,
+                alloc::sync::Weak::new(),
+            ));
+            let tag = {
+                let mut states = inner.states.lock(token.token());
+                let tag = states.insert(State::Waiting {
+                    context: Arc::downgrade(&caller),
+                    fds: alloc::vec![Arc::clone(&description)],
+                    callee_responsible: PageSpan::empty(),
+                    canceling: false,
+                });
+                u32::try_from(tag).expect("request tag fits the UserScheme ABI")
+            };
+
+            let start = StdArc::new(Barrier::new(3));
+            let caller_drop = {
+                let start = StdArc::clone(&start);
+                std::thread::spawn(move || {
+                    close_observer::install_mock_percpu();
+                    let _token = unsafe { CleanLockToken::new() };
+                    start.wait();
+                    drop(caller);
+                })
+            };
+            let response = {
+                let inner = Arc::clone(&inner);
+                let description = Arc::clone(&description);
+                let start = StdArc::clone(&start);
+                std::thread::spawn(move || {
+                    close_observer::install_mock_percpu();
+                    let mut token = unsafe { CleanLockToken::new() };
+                    start.wait();
+                    inner.respond(tag, Response::Fd(description), &mut token)
+                })
+            };
+
+            start.wait();
+            response
+                .join()
+                .expect("response worker must finish")
+                .expect("one response must complete regardless of caller liveness");
+            caller_drop
+                .join()
+                .expect("caller-drop worker must release its final Arc");
+
+            {
+                let states = inner.states.lock(token.token());
+                assert!(
+                    states.is_empty()
+                        || matches!(states.iter().next().map(|(_, state)| state), Some(State::Responded(_))),
+                    "response must leave either no state or one completed response"
+                );
+            }
+
+            match Arc::try_unwrap(inner) {
+                Ok(inner) => inner.into_drop(&mut token),
+                Err(_) => panic!("response worker must release its UserInner reference"),
+            };
+            assert_eq!(
+                Arc::strong_count(&description),
+                1,
+                "stored and response-owned descriptors must be closed in either ordering"
+            );
+        }
+
+        let (
+            closes,
+            detaches,
+            detach_completions,
+            observed_arc_count,
+            final_close_attempts,
+            scheme_closes,
+        ) = close_observer::snapshot();
+        assert_eq!(closes, 16);
+        assert_eq!(detaches, 16);
+        assert_eq!(detach_completions, 16);
+        assert!(
+            (2..=3).contains(&observed_arc_count),
+            "the final caller-drop race must retain shared descriptor ownership"
+        );
+        assert_eq!(final_close_attempts, 0);
+        assert_eq!(scheme_closes, 0);
+
+        FileDescriptor { description }
+            .close(&mut token)
+            .expect("close the final descriptor owner");
+        assert_eq!(close_observer::snapshot(), (17, 17, 17, 1, 1, 1));
+    }
+
+    #[test]
     fn armv7_metadata_values_do_not_truncate_into_valid_fd_verbs() {
         let armv7_max = u64::from(u32::MAX);
         let valid_move_fd = SchemeSocketCall::MoveFd as u64;
