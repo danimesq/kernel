@@ -2706,17 +2706,19 @@ mod fd_metadata_tests {
 
         let ready = StdArc::new(Barrier::new(2));
         let release = StdArc::new(Barrier::new(2));
+        let ready_for_worker = StdArc::clone(&ready);
+        let release_for_worker = StdArc::clone(&release);
         let in_flight = Arc::clone(&inner);
         let response_description = Arc::clone(&description);
         let worker = std::thread::spawn(move || {
             close_observer::install_mock_percpu();
             let mut worker_token = unsafe { CleanLockToken::new() };
-            ready.wait();
+            ready_for_worker.wait();
 
             // SchemeList::remove drops its handle while this in-flight Arc
             // keeps UserInner alive. The response then stores a descriptor;
             // this worker owns the final Arc and must trigger cleanup on drop.
-            release.wait();
+            release_for_worker.wait();
             in_flight
                 .respond(tag, Response::Fd(response_description), &mut worker_token)
                 .expect("in-flight response must complete after scheme removal");
