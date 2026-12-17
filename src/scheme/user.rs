@@ -3019,23 +3019,20 @@ mod fd_metadata_tests {
         {
             let current = context::current();
             let mut current = current.write(token.token());
-            current.syscall_head = crate::context::context::SyscallFrame::Used {
-                _frame: head_phys,
-            };
-            current.syscall_tail = crate::context::context::SyscallFrame::Used {
-                _frame: tail_phys,
-            };
+            current.syscall_head = crate::context::context::SyscallFrame::Free(head_frame);
+            current.syscall_tail = crate::context::context::SyscallFrame::Free(tail_frame);
         }
 
-        // This standalone BorrowedHtBuf must return the head frame using the
-        // original context's token rather than constructing a second token.
-        drop(BorrowedHtBuf {
-            inner: Some(head_frame),
-            head_and_not_tail: true,
-        });
+        // Use the production constructors so this test covers the real slot
+        // transition from Free to Used before deferred Drop restoration.
+        let borrowed_head = BorrowedHtBuf::head_locked(token.downgrade())
+            .expect("borrow the current context syscall head");
+        drop(borrowed_head);
 
-        // CaptureGuard owns a second BorrowedHtBuf. Its Drop is deferred too,
-        // and its release path must restore the tail frame exactly once.
+        // CaptureGuard owns a second real borrowed buffer. Its Drop is deferred
+        // too, and its release path must restore the tail frame exactly once.
+        let borrowed_tail = BorrowedHtBuf::tail_locked(token.downgrade())
+            .expect("borrow the current context syscall tail");
         let capture = super::CaptureGuard::<false, false> {
             destroyed: false,
             base: DANGLING,
@@ -3046,10 +3043,7 @@ mod fd_metadata_tests {
                 dst: None,
             },
             tail: super::CopyInfo::<false, false> {
-                src: Some(BorrowedHtBuf {
-                    inner: Some(tail_frame),
-                    head_and_not_tail: false,
-                }),
+                src: Some(borrowed_tail),
                 dst: None,
             },
             addrsp: None,
@@ -3073,19 +3067,25 @@ mod fd_metadata_tests {
         drop(token);
 
         let mut token = unsafe { CleanLockToken::new() };
-        let current = context::current();
-        let current = current.read(token.token());
-        match &current.syscall_head {
-            crate::context::context::SyscallFrame::Free(frame) => {
-                assert_eq!(frame.get(), head_phys);
+        {
+            let current = context::current();
+            let mut current = current.write(token.token());
+            match &current.syscall_head {
+                crate::context::context::SyscallFrame::Free(frame) => {
+                    assert_eq!(frame.get(), head_phys);
+                }
+                _ => panic!("deferred BorrowedHtBuf cleanup did not restore syscall_head"),
             }
-            _ => panic!("deferred BorrowedHtBuf cleanup did not restore syscall_head"),
-        }
-        match &current.syscall_tail {
-            crate::context::context::SyscallFrame::Free(frame) => {
-                assert_eq!(frame.get(), tail_phys);
+            match &current.syscall_tail {
+                crate::context::context::SyscallFrame::Free(frame) => {
+                    assert_eq!(frame.get(), tail_phys);
+                }
+                _ => panic!("deferred CaptureGuard cleanup did not restore syscall_tail"),
             }
-            _ => panic!("deferred CaptureGuard cleanup did not restore syscall_tail"),
+
+            // Restore the mock Context fixture for later host tests.
+            current.syscall_head = crate::context::context::SyscallFrame::Dummy;
+            current.syscall_tail = crate::context::context::SyscallFrame::Dummy;
         }
     }
 
