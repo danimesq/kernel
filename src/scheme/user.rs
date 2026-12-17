@@ -1016,7 +1016,6 @@ impl UserInner {
         // Upgrade before beginning the unmap phase, matching the previous
         // liveness contract: a live caller remains strongly owned until the
         // response is either published or rejected.
-        let waiting_context: Option<Arc<ContextLock>>;
         let (callee_responsible, waiting_context) = {
             let mut states_lock = self.states.lock(token.token());
             match states_lock.get_mut(tag as usize) {

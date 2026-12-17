@@ -141,7 +141,7 @@ impl WaitCondition {
         Self::inner_drop(contexts, token);
     }
 
-    fn inner_drop(contexts: Mutex<L3, Vec<Weak<ContextLock>>>, token: LockToken<'_, L1>) {
+    fn inner_drop(contexts: Mutex<L3, Vec<Weak<ContextLock>>>, mut token: LockToken<'_, L1>) {
         let mut contexts = contexts.into_inner();
         let mut token = token.downgrade();
         for context_weak in contexts.drain(..) {
