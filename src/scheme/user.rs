@@ -2923,6 +2923,11 @@ mod fd_metadata_tests {
             in_flight
                 .respond(tag, Response::Fd(response_description), &mut worker_token)
                 .expect("in-flight response must complete after scheme removal");
+
+            // Release the final Arc while its originating clean token is still
+            // alive. The token's Drop must drain the queued teardown.
+            drop(in_flight);
+            drop(worker_token);
         });
 
         // Wait until the in-flight operation definitely owns its Arc.
