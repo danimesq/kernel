@@ -198,3 +198,36 @@ A host regression covers the failure path with the real `respond` state
 transition and verifies that the state remains retryable and the caller is
 not made runnable. This is not yet the requested live scheduler/address-space
 interleaving test; that remains unclosed coverage.
+
+
+## Additional lifecycle boundaries found during implementation
+
+`WaitCondition::Drop` now moves its waiter list into the deferred queue;
+explicit `into_drop` remains synchronous. Its cleanup contains only weak
+context references and wakeups, so it can run on the CPU that drains the
+queue. A concurrent-producer regression exercises the MPSC publication path,
+and the root-token destructor is tested as the normal drain point.
+
+The response path upgrades and retains the caller's strong `Arc<ContextLock>`
+when it claims `Waiting`, then carries that owner across the callee-side
+unmap. This preserves the original liveness guarantee while delaying response
+publication and wakeup until unmap succeeds.
+
+**Scenario E limitation:** both current teardown call sites pass
+`unpin = true` to `AddrSpace::munmap`. Consequently the existing preflight
+predicate accepts pinned grants in these paths; the `EBUSY` rejection test
+covers the distinct `unpin = false` contract. The new
+`failed_callee_unmap_does_not_publish_or_consume_the_response` regression
+uses a missing handler address space and observes `ESRCH` before
+`AddrSpace::munmap` is called. It does not claim to inject a failure from
+`munmap_inner`. A live address-space test that observes grant/page
+reclamation and file notifications is still required.
+
+The audit also identified separate `Drop` implementations in
+`CaptureGuard` and `BorrowedHtBuf` that create their own
+`CleanLockToken`. Their cleanup is context-affine (including copying back
+user buffers and returning syscall head/tail frames), so they are deliberately
+not placed in the any-CPU deferred queue. Those paths need a dedicated
+owner-context design and remain a blocker for a claim that *all* destructor
+token contracts have been audited. `WaitCondition::Drop` was safe to defer
+because it owns only weak waiter references.

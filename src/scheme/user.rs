@@ -1013,7 +1013,11 @@ impl UserInner {
         Ok(())
     }
     fn respond(&self, tag: u32, mut response: Response, token: &mut CleanLockToken) -> Result<()> {
-        let callee_responsible = {
+        // Upgrade before beginning the unmap phase, matching the previous
+        // liveness contract: a live caller remains strongly owned until the
+        // response is either published or rejected.
+        let waiting_context: Option<Arc<ContextLock>>;
+        let (callee_responsible, waiting_context) = {
             let mut states_lock = self.states.lock(token.token());
             match states_lock.get_mut(tag as usize) {
                 Some(o) => match mem::replace(o, State::Placeholder) {
@@ -1054,13 +1058,14 @@ impl UserInner {
                         }
 
                         let unmap_span = callee_responsible;
+                        let waiting_context = context.upgrade();
                         *o = State::Responding {
                             context,
                             fds,
                             callee_responsible,
                             canceling,
                         };
-                        unmap_span
+                        (unmap_span, waiting_context)
                     }
                 },
                 None => {
@@ -1133,7 +1138,7 @@ impl UserInner {
 
             match states.get_mut(tag as usize) {
                 Some(o) => match mem::replace(o, State::Placeholder) {
-                    State::Responding { context, fds, .. } => match context.upgrade() {
+                    State::Responding { fds, .. } => match waiting_context {
                         Some(context) => {
                             if let Response::MultipleFds(ref mut response_fds) = response {
                                 *response_fds = Some(fds);

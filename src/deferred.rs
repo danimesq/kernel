@@ -91,4 +91,34 @@ mod tests {
         drain(&mut token);
         assert_eq!(completed.load(Ordering::SeqCst), 2);
     }
+
+    #[test]
+    fn concurrent_producers_are_drained_exactly_once() {
+        use std::sync::{Arc as StdArc, Barrier};
+
+        const PRODUCERS: usize = 8;
+        let completed = Arc::new(AtomicUsize::new(0));
+        let start = StdArc::new(Barrier::new(PRODUCERS + 1));
+        let mut workers = Vec::new();
+
+        for _ in 0..PRODUCERS {
+            let completed = Arc::clone(&completed);
+            let start = StdArc::clone(&start);
+            workers.push(std::thread::spawn(move || {
+                start.wait();
+                defer(move |_| {
+                    completed.fetch_add(1, Ordering::SeqCst);
+                });
+            }));
+        }
+
+        start.wait();
+        for worker in workers {
+            worker.join().expect("deferred producer must finish");
+        }
+
+        // The root token's Drop is the normal production drain point.
+        drop(unsafe { CleanLockToken::new() });
+        assert_eq!(completed.load(Ordering::SeqCst), PRODUCERS);
+    }
 }
