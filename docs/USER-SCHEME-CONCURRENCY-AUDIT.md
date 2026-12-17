@@ -225,14 +225,20 @@ uses a missing handler address space and observes `ESRCH` before
 `munmap_inner`. A live address-space test that observes grant/page
 reclamation and file notifications is still required.
 
-The audit also identified separate `Drop` implementations in
-`CaptureGuard` and `BorrowedHtBuf` that create their own
-`CleanLockToken`. Their cleanup is context-affine (including copying back
-user buffers and returning syscall head/tail frames), so they are deliberately
-not placed in the any-CPU deferred queue. Those paths need a dedicated
-owner-context design and remain a blocker for a claim that *all* destructor
-token contracts have been audited. `WaitCondition::Drop` was safe to defer
-because it owns only weak waiter references.
+`CaptureGuard::Drop` and `BorrowedHtBuf::Drop` no longer manufacture
+`CleanLockToken` instances. Both transfer their cleanup to
+`defer_current`, so their tasks run only with the original current
+`ContextLock`. `CaptureGuard` preserves the ordinary user-buffer copy-back
+path; if copy-back fails, its deferred cleanup still attempts to unmap and
+return the borrowed syscall frames. `BorrowedHtBuf` returns its frame to the
+owning context's syscall head/tail slot with the supplied token. This removes
+the remaining identified token-creation violations in these two destructors.
+
+The cleanup is deferred until a root token for the same context is dropped.
+This is safe only while the owning context remains schedulable through that
+scope; the queue retains a strong reference to prevent premature destruction.
+The context-ownership regression verifies that a different context cannot
+execute these cleanup tasks.
 
 
 ## Reaper execution-context ownership

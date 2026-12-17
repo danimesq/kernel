@@ -725,8 +725,23 @@ impl BorrowedHtBuf {
 
 impl Drop for BorrowedHtBuf {
     fn drop(&mut self) {
-        let mut token = unsafe { CleanLockToken::new() };
-        self.inner_drop(&mut token);
+        if let Some(inner) = self.inner.take() {
+            let head_and_not_tail = self.head_and_not_tail;
+
+            // The frame belongs to the current context's syscall buffers.
+            // Return it with a token from this same context after the current
+            // stack's remaining lock guards have been dropped.
+            crate::deferred::defer_current(move |token| {
+                let current = context::current();
+                let mut context = current.write(token.token());
+                *(if head_and_not_tail {
+                    &mut context.syscall_head
+                } else {
+                    &mut context.syscall_tail
+                }) = SyscallFrame::Free(inner);
+            });
+        }
+
         #[cfg(feature = "drop_panic")]
         {
             panic!("BorrowedHtBuf dropped");

@@ -1650,8 +1650,33 @@ impl<const READ: bool, const WRITE: bool> CaptureGuard<READ, WRITE> {
 }
 impl<const READ: bool, const WRITE: bool> Drop for CaptureGuard<READ, WRITE> {
     fn drop(&mut self) {
-        let mut token = unsafe { CleanLockToken::new() };
-        let _ = self.release_inner(&mut token);
+        // The destructor cannot manufacture a second CleanLockToken. Move the
+        // capture resources into an owner-context task so copy-back and unmap
+        // happen with the original caller address space still current.
+        let mut cleanup = ManuallyDrop::new(Self {
+            destroyed: self.destroyed,
+            base: self.base,
+            len: self.len,
+            span: self.span,
+            head: CopyInfo {
+                src: self.head.src.take(),
+                dst: self.head.dst,
+            },
+            tail: CopyInfo {
+                src: self.tail.src.take(),
+                dst: self.tail.dst,
+            },
+            addrsp: self.addrsp.take(),
+        });
+
+        crate::deferred::defer_current(move |token| {
+            // Preserve the normal output-copy path. If a usercopy fails, still
+            // release mappings and return the syscall head/tail frames.
+            if cleanup.release_inner(token).is_err() {
+                let _ = cleanup.release_inner_drop(token);
+            }
+        });
+
         #[cfg(feature = "drop_panic")]
         {
             panic!("CaptureGuard dropped");
