@@ -76,7 +76,13 @@ impl<T, const ALIGN: usize> AlignedBox<[T], ALIGN> {
     where
         T: ValidForZero,
     {
-        let boxed: &mut [T] = Box::leak(Vec::with_capacity(len).into_boxed_slice());
+        let mut values = Vec::with_capacity(len);
+        for _ in 0..len {
+            // SAFETY: ValidForZero guarantees that an all-zero bit pattern is
+            // a valid value for T.
+            values.push(unsafe { core::mem::zeroed() });
+        }
+        let boxed: &mut [T] = Box::leak(values.into_boxed_slice());
         Ok(Self {
             inner: core::ptr::slice_from_raw_parts_mut(core::ptr::from_mut(boxed).cast(), len),
         })
@@ -136,5 +142,29 @@ impl<T: Clone + ValidForZero, const ALIGN: usize> Clone for AlignedBox<[T], ALIG
             }
         }
         new
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::AlignedBox;
+
+    #[test]
+    fn zeroed_slice_has_requested_length_and_zeroed_elements() {
+        let mut bytes = AlignedBox::<[u8], 64>::try_zeroed_slice(32)
+            .expect("allocate zeroed test slice");
+
+        assert_eq!(bytes.len(), 32);
+        assert!(bytes.iter().all(|byte| *byte == 0));
+
+        bytes[0] = 0xA5;
+        assert_eq!(bytes[0], 0xA5);
+    }
+
+    #[test]
+    fn zeroed_empty_slice_has_zero_length() {
+        let bytes = AlignedBox::<[u8], 64>::try_zeroed_slice(0)
+            .expect("allocate empty test slice");
+        assert!(bytes.is_empty());
     }
 }
