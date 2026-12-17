@@ -3004,6 +3004,91 @@ mod fd_metadata_tests {
     }
 
     #[test]
+    fn capture_and_borrowed_buffer_drops_restore_syscall_frames_with_owner_token() {
+        close_observer::install_mock_percpu();
+        let mut token = unsafe { CleanLockToken::new() };
+
+        let head_frame = crate::memory::RaiiFrame::allocate()
+            .expect("allocate the test syscall head frame");
+        let head_phys = head_frame.get();
+        let tail_frame = crate::memory::RaiiFrame::allocate()
+            .expect("allocate the test syscall tail frame");
+        let tail_phys = tail_frame.get();
+
+        {
+            let current = context::current();
+            let mut current = current.write(token.token());
+            current.syscall_head = crate::context::context::SyscallFrame::Used {
+                _frame: head_phys,
+            };
+            current.syscall_tail = crate::context::context::SyscallFrame::Used {
+                _frame: tail_phys,
+            };
+        }
+
+        // This standalone BorrowedHtBuf must return the head frame using the
+        // original context's token rather than constructing a second token.
+        drop(BorrowedHtBuf {
+            inner: Some(head_frame),
+            head_and_not_tail: true,
+        });
+
+        // CaptureGuard owns a second BorrowedHtBuf. Its Drop is deferred too,
+        // and its release path must restore the tail frame exactly once.
+        let capture = super::CaptureGuard {
+            destroyed: false,
+            base: DANGLING,
+            len: 0,
+            span: PageSpan::empty(),
+            head: super::CopyInfo {
+                src: None,
+                dst: None,
+            },
+            tail: super::CopyInfo {
+                src: Some(BorrowedHtBuf {
+                    inner: Some(tail_frame),
+                    head_and_not_tail: false,
+                }),
+                dst: None,
+            },
+            addrsp: None,
+        };
+        drop(capture);
+
+        {
+            let current = context::current();
+            let current = current.read(token.token());
+            assert!(
+                matches!(current.syscall_head, crate::context::context::SyscallFrame::Used { .. }),
+                "BorrowedHtBuf Drop must defer slot restoration"
+            );
+            assert!(
+                matches!(current.syscall_tail, crate::context::context::SyscallFrame::Used { .. }),
+                "CaptureGuard Drop must defer slot restoration"
+            );
+        }
+
+        // The root token drains only after all guards above have been dropped.
+        drop(token);
+
+        let mut token = unsafe { CleanLockToken::new() };
+        let current = context::current();
+        let current = current.read(token.token());
+        match &current.syscall_head {
+            crate::context::context::SyscallFrame::Free(frame) => {
+                assert_eq!(frame.get(), head_phys);
+            }
+            _ => panic!("deferred BorrowedHtBuf cleanup did not restore syscall_head"),
+        }
+        match &current.syscall_tail {
+            crate::context::context::SyscallFrame::Free(frame) => {
+                assert_eq!(frame.get(), tail_phys);
+            }
+            _ => panic!("deferred CaptureGuard cleanup did not restore syscall_tail"),
+        }
+    }
+
+    #[test]
     fn armv7_metadata_values_do_not_truncate_into_valid_fd_verbs() {
         let armv7_max = u64::from(u32::MAX);
         let valid_move_fd = SchemeSocketCall::MoveFd as u64;
