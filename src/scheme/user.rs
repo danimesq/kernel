@@ -1397,10 +1397,7 @@ impl UserInner {
 
         // Consume the old wait condition with the caller's token. ManuallyDrop
         // prevents its Drop implementation from creating a second clean token.
-        let todo = mem::replace(
-            &mut self.todo,
-            ManuallyDrop::new(WaitQueue::new()),
-        );
+        let todo = mem::replace(&mut self.todo, ManuallyDrop::new(WaitQueue::new()));
         ManuallyDrop::into_inner(todo).condition.into_drop(token);
 
         // The exclusive &mut self lets us take the state table without
@@ -2352,11 +2349,7 @@ mod fd_metadata_tests {
         let description = time_description(&mut token);
         let _observer = close_observer::watch(&description);
         let scheme_id = syscall::data::GlobalSchemes::Time.scheme_id();
-        let inner = Arc::new(UserInner::new(
-            scheme_id,
-            scheme_id,
-            alloc::sync::Weak::new(),
-        ));
+        let inner = UserInner::new(scheme_id, scheme_id, alloc::sync::Weak::new());
 
         {
             let mut states = inner.states.lock(token.token());
@@ -2642,7 +2635,11 @@ mod fd_metadata_tests {
         let description = time_description(&mut token);
         let _observer = close_observer::watch(&description);
         let scheme_id = GlobalSchemes::Time.scheme_id();
-        let inner = UserInner::new(scheme_id, scheme_id, alloc::sync::Weak::new());
+        let inner = Arc::new(UserInner::new(
+            scheme_id,
+            scheme_id,
+            alloc::sync::Weak::new(),
+        ));
 
         {
             let mut states = inner.states.lock(token.token());
