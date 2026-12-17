@@ -1445,6 +1445,10 @@ impl UserInner {
 }
 impl Drop for UserInner {
     fn drop(&mut self) {
+        if self.cleanup_done {
+            return;
+        }
+
         // SchemeList::remove may lose the race to an in-flight Arc and skip
         // explicit into_drop. The last in-flight owner still has to close
         // every descriptor and leave callee-owned grants with their address
