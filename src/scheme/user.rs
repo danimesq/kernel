@@ -2396,6 +2396,7 @@ mod fd_metadata_tests {
         // Re-run the same claim race with fresh state tables. Each round has
         // two real host threads contending on UserInner's actual state lock.
         for _ in 0..16 {
+            std::println!("caller race: iteration {iteration}, status set");
             let inner = Arc::new(UserInner::new(
                 scheme_id,
                 scheme_id,
@@ -2503,11 +2504,13 @@ mod fd_metadata_tests {
         let description = time_description(&mut token);
         let _observer = close_observer::watch(&description);
         let scheme_id = GlobalSchemes::Time.scheme_id();
+        std::println!("caller race: starting");
 
         // Each iteration races the final caller Arc drop against the actual
         // Weak::upgrade inside UserInner::respond. Either ordering is valid:
         // the response is retained for a live caller, or it is orphan-cleaned.
-        for _ in 0..8 {
+        for iteration in 0..8 {
+            std::println!("caller race: iteration {iteration}, before Context::new");
             let caller = Arc::new(crate::context::ContextLock::new(
                 crate::context::context::Context::new(
                     None,
@@ -2515,6 +2518,7 @@ mod fd_metadata_tests {
                 )
                 .expect("create caller context for response race"),
             ));
+            std::println!("caller race: iteration {iteration}, context created");
             unsafe {
                 caller.write_arc().status = crate::context::Status::Dead { excp: None };
             }
@@ -2571,15 +2575,20 @@ mod fd_metadata_tests {
                 })
             };
 
+            std::println!("caller race: iteration {iteration}, workers ready");
             start.wait();
+            std::println!("caller race: iteration {iteration}, barrier released");
             response
                 .join()
                 .expect("response worker must finish")
                 .expect("one response must complete regardless of caller liveness");
+            std::println!("caller race: iteration {iteration}, response joined");
             let caller_context = caller_drop
                 .join()
                 .expect("caller-drop worker must release its final Arc");
+            std::println!("caller race: iteration {iteration}, caller Arc unwrapped");
             drop(caller_context);
+            std::println!("caller race: iteration {iteration}, caller context dropped");
 
             {
                 let states = inner.states.lock(token.token());
