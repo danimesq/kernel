@@ -76,15 +76,20 @@ impl<T, const ALIGN: usize> AlignedBox<[T], ALIGN> {
     where
         T: ValidForZero,
     {
-        let mut values = Vec::with_capacity(len);
-        for _ in 0..len {
-            // SAFETY: ValidForZero guarantees that an all-zero bit pattern is
-            // a valid value for T.
-            values.push(unsafe { core::mem::zeroed() });
+        // Match the production allocator contract, including the requested
+        // over-alignment. A zero-sized layout uses an aligned dangling pointer.
+        let layout = layout_upgrade_align(Layout::array::<T>(len).unwrap(), ALIGN);
+        let ptr = if layout.size() == 0 {
+            layout.align() as *mut u8
+        } else {
+            unsafe { std::alloc::alloc_zeroed(layout) }
+        };
+        if ptr.is_null() {
+            return Err(Enomem);
         }
-        let boxed: &mut [T] = Box::leak(values.into_boxed_slice());
+
         Ok(Self {
-            inner: core::ptr::slice_from_raw_parts_mut(core::ptr::from_mut(boxed).cast(), len),
+            inner: core::ptr::slice_from_raw_parts_mut(ptr.cast(), len),
         })
     }
 }
@@ -107,6 +112,19 @@ impl<T: ?Sized, const ALIGN: usize> Drop for AlignedBox<T, ALIGN> {
             let layout = self.layout();
             core::ptr::drop_in_place(self.inner);
             crate::ALLOCATOR.dealloc(self.inner.cast(), layout);
+        }
+    }
+}
+
+#[cfg(test)]
+impl<T: ?Sized, const ALIGN: usize> Drop for AlignedBox<T, ALIGN> {
+    fn drop(&mut self) {
+        unsafe {
+            let layout = self.layout();
+            core::ptr::drop_in_place(self.inner);
+            if layout.size() != 0 {
+                std::alloc::dealloc(self.inner.cast(), layout);
+            }
         }
     }
 }
@@ -162,8 +180,31 @@ mod tests {
     }
 
     #[test]
-    fn zeroed_empty_slice_has_zero_length() {
-        let bytes = AlignedBox::<[u8], 64>::try_zeroed_slice(0).expect("allocate empty test slice");
+    fn zeroed_empty_slice_has_zero_length_and_requested_alignment() {
+        let bytes = AlignedBox::<[u8], 128>::try_zeroed_slice(0)
+            .expect("allocate empty aligned test slice");
         assert!(bytes.is_empty());
+        assert_eq!(bytes.as_ptr() as usize % 128, 0);
+    }
+
+    fn assert_zeroed_slice_alignment<const ALIGN: usize>(len: usize) {
+        let mut bytes =
+            AlignedBox::<[u8], ALIGN>::try_zeroed_slice(len).expect("allocate aligned test slice");
+
+        assert_eq!(bytes.len(), len);
+        assert_eq!(bytes.as_ptr() as usize % ALIGN, 0);
+        assert!(bytes.iter().all(|byte| *byte == 0));
+
+        if let Some(first) = bytes.first_mut() {
+            *first = 0xA5;
+            assert_eq!(bytes[0], 0xA5);
+        }
+    }
+
+    #[test]
+    fn zeroed_slice_preserves_multiple_requested_alignments() {
+        assert_zeroed_slice_alignment::<64>(7);
+        assert_zeroed_slice_alignment::<128>(17);
+        assert_zeroed_slice_alignment::<256>(33);
     }
 }

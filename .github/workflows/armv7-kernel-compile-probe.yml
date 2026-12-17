@@ -60,6 +60,7 @@ jobs:
           rustfmt --edition 2024 --check \
             src/common/aligned_box.rs \
             src/context/context.rs \
+            src/deferred.rs \
             src/context/file.rs \
             src/context/memory.rs \
             src/scheme/pipe.rs \
@@ -112,6 +113,10 @@ jobs:
           timeout 60s cargo test --bin kernel --no-default-features munmap_preflight -- --nocapture 2>&1 | tee -a fd-close-observer.log
           echo "=== UserScheme response and handler teardown ===" | tee -a fd-close-observer.log
           timeout 60s cargo test --bin kernel --no-default-features fd_metadata_tests -- --nocapture 2>&1 | tee -a fd-close-observer.log
+          echo "=== deferred cleanup queue drains nested work ===" | tee -a fd-close-observer.log
+          timeout 60s cargo test --bin kernel --no-default-features deferred::tests::drain_also_processes_tasks_enqueued_by_cleanup -- --nocapture 2>&1 | tee -a fd-close-observer.log
+          echo "=== real SchemeList removal with an in-flight UserScheme operation ===" | tee -a fd-close-observer.log
+          timeout 60s cargo test --bin kernel --no-default-features scheme_list_remove_defers_cleanup_until_inflight_operation_releases_arc -- --nocapture 2>&1 | tee -a fd-close-observer.log
           echo "=== final UserInner Arc drop closes pending descriptors ===" | tee -a fd-close-observer.log
           timeout 60s cargo test --bin kernel --no-default-features dropping_last_userscheme_arc_closes_waiting_and_responded_descriptors -- --nocapture 2>&1 | tee -a fd-close-observer.log
           echo "=== concurrent duplicate UserScheme response ownership ===" | tee -a fd-close-observer.log

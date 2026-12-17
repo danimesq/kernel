@@ -175,10 +175,17 @@ impl CleanLockToken {
     /// This is safe to call as long as there are no currently acquired locks
     /// in the thread/task, and as long as there are no other CleanLockToken
     /// in the thread/task.
-    ///
-    /// A CleanLockToken
     pub unsafe fn new() -> Self {
         CleanLockToken(())
+    }
+}
+
+impl Drop for CleanLockToken {
+    fn drop(&mut self) {
+        // Deferred destructors cannot manufacture a fresh root token: this
+        // token is the unique authority that remains after its borrowed lock
+        // guards have gone out of scope.
+        crate::deferred::drain(self);
     }
 }
 

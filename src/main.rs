@@ -59,6 +59,9 @@ mod debugger;
 /// Architecture-independent devices
 mod devices;
 
+/// Deferred kernel resource teardown that requires a live clean lock token.
+mod deferred;
+
 /// Event handling
 mod event;
 

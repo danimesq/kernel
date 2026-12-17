@@ -152,3 +152,34 @@ authoritative validation for the cleaned-up branch.
 
 Do not describe these remaining scenarios as covered until their corresponding
 live-kernel tests exist and pass.
+
+
+## Deferred final-owner cleanup follow-up
+
+The final-owner paths no longer manufacture a second `CleanLockToken` from
+`UserInner::drop` or `AddrSpace::drop`. Those destructors transfer their
+owned state into the lock-free deferred-cleanup queue in `src/deferred.rs`.
+The queue is drained by `Drop for CleanLockToken`, while the caller's unique
+root token is still alive and all token-derived lock guards have already left
+scope.
+
+The queue accepts only `Send + 'static` cleanup closures and is intended for
+work that is safe to execute on any kernel CPU. It is not a general-purpose
+context-affine destructor queue. Tasks enqueued by a running task are drained
+in the same drain pass. Explicit `UserInner::into_drop` and
+`AddrSpaceWrapper::into_drop` remain synchronous and continue to use the
+token already supplied by their caller.
+
+A direct regression test now calls the actual `SchemeList::remove` path with
+an in-flight strong reference, performs a real `UserInner::fevent` operation,
+and observes cleanup once that final owner is released. The queue itself has
+a nested-enqueue regression.
+
+The `cfg(test)` `AlignedBox<[T], ALIGN]` allocator now uses a layout with the
+requested alignment, matching production. Non-empty allocations are released
+with the same layout; empty slices use a non-null aligned dangling pointer and
+skip deallocation. Tests verify 64-, 128-, and 256-byte alignment, as well as
+length, initialization, writes, and empty slices.
+
+The wakeup-versus-unmap protocol and a live-address-space grant-reclamation
+test remain separate acceptance criteria.

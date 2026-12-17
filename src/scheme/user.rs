@@ -1391,19 +1391,33 @@ impl UserInner {
         }
         self.cleanup_done = true;
 
+        // The exclusive &mut self lets us take both resources without
+        // acquiring another lock level.
+        let todo = unsafe { ManuallyDrop::take(&mut self.todo) };
+        let states = mem::replace(&mut self.states, Mutex::new(Slab::new())).into_inner();
+        Self::cleanup_parts(self.context.clone(), todo, states, token);
+    }
+
+    fn cleanup_parts(
+        context: Weak<ContextLock>,
+        todo: WaitQueue<Sqe>,
+        mut states: Slab<State>,
+        token: &mut CleanLockToken,
+    ) {
         // Keep the handler address space alive while releasing callee-owned
         // spans. Its grant registry remains the owner if munmap rejects one.
-        let handler_addr_space = self.handler_addr_space(token);
+        let handler_addr_space = context.upgrade().and_then(|context| {
+            context
+                .read(token.token())
+                .addr_space()
+                .ok()
+                .map(Arc::clone)
+        });
 
-        // Take the wait queue exactly once. Its WaitCondition must be
-        // explicitly consumed with this token instead of running Drop.
-        // SAFETY: cleanup_done is set above and prevents a second take.
-        let todo = unsafe { ManuallyDrop::take(&mut self.todo) };
+        // WaitCondition must be explicitly consumed with this token instead
+        // of running its fallback Drop implementation.
         todo.condition.into_drop(token);
 
-        // The exclusive &mut self lets us take the state table without
-        // acquiring another lock level.
-        let mut states = mem::replace(&mut self.states, Mutex::new(Slab::new())).into_inner();
         while let Some(index) = states.iter().next().map(|(index, _)| index) {
             match states.remove(index) {
                 State::Waiting {
@@ -1447,12 +1461,17 @@ impl Drop for UserInner {
             return;
         }
 
-        // SchemeList::remove may lose the race to an in-flight Arc and skip
-        // explicit into_drop. The last in-flight owner still has to close
-        // every descriptor and leave callee-owned grants with their address
-        // space owner.
-        let mut token = unsafe { CleanLockToken::new() };
-        self.inner_drop(&mut token);
+        // Drop has no way to receive the caller's CleanLockToken. Move the
+        // owned resources into the lock-free deferred queue instead of
+        // manufacturing a second root token while the caller's token exists.
+        self.cleanup_done = true;
+        let todo = unsafe { ManuallyDrop::take(&mut self.todo) };
+        let states = mem::replace(&mut self.states, Mutex::new(Slab::new())).into_inner();
+        let context = self.context.clone();
+
+        crate::deferred::defer(move |token| {
+            UserInner::cleanup_parts(context, todo, states, token);
+        });
     }
 }
 
@@ -2286,7 +2305,8 @@ fn current_uid_gid(token: &mut CleanLockToken) -> [u32; 2] {
 #[cfg(test)]
 mod fd_metadata_tests {
     use super::{
-        metadata_to_usize, parse_scheme_socket_call, Response, SchemeSocketCall, State, UserInner,
+        metadata_to_usize, parse_scheme_socket_call, EventFlags, Response, SchemeSocketCall, State,
+        UserInner,
     };
     use crate::{
         context::{
@@ -2602,6 +2622,69 @@ mod fd_metadata_tests {
     }
 
     #[test]
+    fn scheme_list_remove_defers_cleanup_until_inflight_operation_releases_arc() {
+        use std::sync::{Arc as StdArc, Barrier};
+
+        close_observer::install_mock_percpu();
+        let mut token = unsafe { CleanLockToken::new() };
+        let description = time_description(&mut token);
+        let _observer = close_observer::watch(&description);
+        let scheme_list = super::super::SchemeList;
+        let scheme_id = scheme_list
+            .insert(alloc::sync::Weak::new(), &mut token)
+            .expect("register a real UserScheme handle");
+
+        {
+            let inner = scheme_list
+                .get_user_inner(scheme_id.get(), &mut token)
+                .expect("registered handle must resolve");
+            let mut states = inner.states.lock(token.token());
+            states.insert(State::Waiting {
+                context: alloc::sync::Weak::new(),
+                fds: alloc::vec![Arc::clone(&description)],
+                callee_responsible: PageSpan::empty(),
+                canceling: false,
+            });
+        }
+
+        let ready = StdArc::new(Barrier::new(2));
+        let release = StdArc::new(Barrier::new(2));
+        let ready_for_worker = StdArc::clone(&ready);
+        let release_for_worker = StdArc::clone(&release);
+        let worker = std::thread::spawn(move || {
+            close_observer::install_mock_percpu();
+            let mut worker_token = unsafe { CleanLockToken::new() };
+            let inner = scheme_list
+                .get_user_inner(scheme_id.get(), &mut worker_token)
+                .expect("worker must acquire the real registered UserInner");
+            ready_for_worker.wait();
+            release_for_worker.wait();
+
+            // Exercise a real UserInner operation while SchemeList::remove runs.
+            inner
+                .fevent(EventFlags::EVENT_READ, &mut worker_token)
+                .expect("in-flight fevent must complete");
+            // Dropping this last Arc queues cleanup; dropping worker_token drains it.
+        });
+
+        ready.wait();
+        scheme_list.remove(scheme_id.get(), &mut token);
+        release.wait();
+        worker.join().expect("in-flight UserScheme operation must finish");
+
+        assert_eq!(
+            close_observer::snapshot(),
+            (1, 1, 1, 2, 0, 0),
+            "the final UserInner owner must close its waiting descriptor exactly once"
+        );
+
+        FileDescriptor { description }
+            .close(&mut token)
+            .expect("close the final descriptor owner");
+        assert_eq!(close_observer::snapshot(), (2, 2, 2, 1, 1, 1));
+    }
+
+    #[test]
     fn dropping_last_userscheme_arc_closes_waiting_and_responded_descriptors() {
         close_observer::install_mock_percpu();
         let mut token = unsafe { CleanLockToken::new() };
@@ -2634,6 +2717,7 @@ mod fd_metadata_tests {
         let in_flight = Arc::clone(&inner);
         assert!(Arc::into_inner(inner).is_none());
         drop(in_flight);
+        crate::deferred::drain(&mut token);
         assert_eq!(close_observer::snapshot(), (4, 4, 4, 2, 0, 0));
 
         FileDescriptor { description }

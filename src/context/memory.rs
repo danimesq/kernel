@@ -244,8 +244,11 @@ impl AddrSpaceWrapper {
 
 #[derive(Debug)]
 pub struct AddrSpace {
-    pub table: Table,
-    pub grants: UserGrants,
+    // Final-owner destruction needs a CleanLockToken, which Drop cannot
+    // receive. Keep these fields manual so Drop can move them into deferred
+    // teardown without running their ordinary destructors first.
+    pub table: ManuallyDrop<Table>,
+    pub grants: ManuallyDrop<UserGrants>,
     /// Lowest offset for mmap invocations where the user has not already specified the offset
     /// (using MAP_FIXED/MAP_FIXED_NOREPLACE). Cf. Linux's `/proc/sys/vm/mmap_min_addr`, but with
     /// the exception that we have a memory safe kernel which doesn't have to protect itself
@@ -544,8 +547,8 @@ impl AddrSpace {
         };
 
         Ok(Self {
-            grants: UserGrants::new(),
-            table: Table { utable },
+            grants: ManuallyDrop::new(UserGrants::new()),
+            table: ManuallyDrop::new(Table { utable }),
             mmap_min: MMAP_MIN_DEFAULT,
         })
     }
@@ -929,17 +932,26 @@ impl AddrSpace {
         let mut this = ManuallyDrop::new(self);
         this.inner_drop(token);
         unsafe {
-            core::ptr::drop_in_place(&mut this.grants);
+            ManuallyDrop::drop(&mut this.grants);
             // The final address-space owner has now been consumed and its grants
             // returned. Emit this before Table::drop returns the page-table frame.
             #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
             println!("ARMV7: ADDRESS SPACE FINAL OWNER RELEASED; GRANTS CLEANED");
-            core::ptr::drop_in_place(&mut this.table);
+            ManuallyDrop::drop(&mut this.table);
         }
     }
 
     fn inner_drop(&mut self, token: &mut CleanLockToken) {
-        for mut grant in core::mem::take(&mut self.grants).into_iter() {
+        let grants = core::mem::take(&mut *self.grants);
+        Self::inner_drop_parts(grants, &mut *self.table, token);
+    }
+
+    fn inner_drop_parts(
+        grants: UserGrants,
+        table: &mut Table,
+        token: &mut CleanLockToken,
+    ) {
+        for mut grant in grants.into_iter() {
             // Unpinning the grant is allowed, because pinning only occurs in UserScheme calls to
             // prevent unmapping the mapped range twice (which would corrupt only the scheme
             // provider), but it won't be able to double free any range after this address space
@@ -950,7 +962,7 @@ impl AddrSpace {
             // longer arc-rwlock wrapped, it cannot be referenced `External`ly by borrowing grants,
             // so it should suffice to iterate over PageInfos and decrement and maybe deallocate
             // the underlying pages (and send some funmaps).
-            let res = { grant.unmap(&mut self.table.utable, &mut NopFlusher) };
+            let res = { grant.unmap(&mut table.utable, &mut NopFlusher) };
 
             let _ = res.unmap(token);
         }
@@ -2532,12 +2544,21 @@ pub struct Table {
 
 impl Drop for AddrSpace {
     fn drop(&mut self) {
-        let mut token = unsafe { CleanLockToken::new() };
-        self.inner_drop(&mut token);
-        // AddrSpace is owned by AddrSpaceWrapper's inner lock. Reaching this
-        // destructor proves the wrapper's final Arc owner has gone away.
-        #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
-        println!("ARMV7: ADDRESS SPACE FINAL OWNER RELEASED; GRANTS CLEANED");
+        // AddrSpace is owned by AddrSpaceWrapper's inner lock. Drop cannot
+        // receive a CleanLockToken, so transfer the manually-owned resources
+        // to the deferred queue. The queue drains only with a valid caller token.
+        let grants = unsafe { ManuallyDrop::take(&mut self.grants) };
+        let table = unsafe { ManuallyDrop::take(&mut self.table) };
+
+        crate::deferred::defer(move |token| {
+            let mut table = table;
+            Self::inner_drop_parts(grants, &mut table, token);
+            // Emit this before Table::drop returns the page-table frame.
+            #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+            println!("ARMV7: ADDRESS SPACE FINAL OWNER RELEASED; GRANTS CLEANED");
+            drop(table);
+        });
+
         #[cfg(feature = "drop_panic")]
         {
             panic!("AddrSpace dropped");
