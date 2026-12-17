@@ -2548,8 +2548,22 @@ mod fd_metadata_tests {
                 std::thread::spawn(move || {
                     close_observer::install_mock_percpu();
                     let _token = unsafe { CleanLockToken::new() };
+                    let mut caller = caller;
                     start.wait();
-                    drop(caller);
+
+                    // Arc::try_unwrap makes the Weak un-upgradeable at the
+                    // race point. Return the ContextLock so its kernel frame
+                    // resources are dropped by the test thread that created
+                    // the mock CPU, not by this worker thread.
+                    loop {
+                        match Arc::try_unwrap(caller) {
+                            Ok(context) => break context,
+                            Err(shared) => {
+                                caller = shared;
+                                core::hint::spin_loop();
+                            }
+                        }
+                    }
                 })
             };
             let response = {
@@ -2569,9 +2583,10 @@ mod fd_metadata_tests {
                 .join()
                 .expect("response worker must finish")
                 .expect("one response must complete regardless of caller liveness");
-            caller_drop
+            let caller_context = caller_drop
                 .join()
                 .expect("caller-drop worker must release its final Arc");
+            drop(caller_context);
 
             {
                 let states = inner.states.lock(token.token());
