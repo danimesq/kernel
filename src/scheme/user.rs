@@ -43,7 +43,7 @@ pub struct UserInner {
     root_id: SchemeId,
     pub scheme_id: SchemeId,
     context: Weak<ContextLock>,
-    todo: WaitQueue<Sqe>,
+    todo: ManuallyDrop<WaitQueue<Sqe>>,
 
     // TODO: custom packed radix tree data structure
     states: Mutex<L1, Slab<State>>,
@@ -202,7 +202,7 @@ impl UserInner {
             root_id,
             scheme_id,
             context,
-            todo: WaitQueue::new(),
+            todo: ManuallyDrop::new(WaitQueue::new()),
             states: Mutex::new(Slab::with_capacity(32)),
             cleanup_done: false,
         }
@@ -1395,10 +1395,13 @@ impl UserInner {
         // spans. Its grant registry remains the owner if munmap rejects one.
         let handler_addr_space = self.handler_addr_space(token);
 
-        // Consume the old wait condition with the caller's token. The
-        // replacement is empty and will be harmlessly dropped with self.
-        let todo = mem::replace(&mut self.todo, WaitQueue::new());
-        todo.condition.into_drop(token);
+        // Consume the old wait condition with the caller's token. ManuallyDrop
+        // prevents its Drop implementation from creating a second clean token.
+        let todo = mem::replace(
+            &mut self.todo,
+            ManuallyDrop::new(WaitQueue::new()),
+        );
+        ManuallyDrop::into_inner(todo).condition.into_drop(token);
 
         // The exclusive &mut self lets us take the state table without
         // acquiring another lock level.
