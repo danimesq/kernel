@@ -2800,7 +2800,8 @@ mod fd_metadata_tests {
         let worker = std::thread::spawn(move || {
             close_observer::install_mock_percpu();
             let mut worker_token = unsafe { CleanLockToken::new() };
-            let inner = scheme_list
+            let worker_scheme_list = super::super::SchemeList;
+            let inner = worker_scheme_list
                 .get_user_inner(scheme_id.get(), &mut worker_token)
                 .expect("worker must acquire the real registered UserInner");
             ready_for_worker.wait();
