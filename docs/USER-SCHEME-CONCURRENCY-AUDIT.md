@@ -225,15 +225,24 @@ when it claims `Waiting`, then carries that owner across the callee-side
 unmap. This preserves the original liveness guarantee while delaying response
 publication and wakeup until unmap succeeds.
 
-**Scenario E limitation:** both current teardown call sites pass
-`unpin = true` to `AddrSpace::munmap`. Consequently the existing preflight
-predicate accepts pinned grants in these paths; the `EBUSY` rejection test
-covers the distinct `unpin = false` contract. The new
+The previous `unpin = true` predicate incorrectly treated every
+pinned grant as releasable. `GrantInfo::can_extract` now limits that
+override to temporary `External` and `AllocatedShared` UserScheme borrow
+pins. A `FmapBorrowed` grant remains non-extractable while
+`pin_refcount > 0` and returns `EBUSY`, even when `unpin = true`.
+`munmap_cannot_force_unpin_a_fmap_grant_still_borrowed_elsewhere` verifies
+that the grant and file reference remain registered until the external
+borrower releases its pin.
+
+`failed_callee_unmap_preserves_request_for_retry` injects `EBUSY`
+through the response's unmap boundary and verifies that the original
+`Waiting` state, descriptors and `PageSpan` survive without waking the
+caller. It then retries the same request successfully. The separate
 `failed_callee_unmap_does_not_publish_or_consume_the_response` regression
-uses a missing handler address space and observes `ESRCH` before
-`AddrSpace::munmap` is called. It does not claim to inject a failure from
-`munmap_inner`. A live address-space test that observes grant/page
-reclamation and file notifications is still required.
+continues to cover the missing-handler `ESRCH` case.
+
+A live address-space test that observes page-table mutation, final frame
+reclamation and exactly-once scheme notifications is still required.
 
 `CaptureGuard::Drop` and `BorrowedHtBuf::Drop` no longer manufacture
 `CleanLockToken` instances. Both transfer their cleanup to
