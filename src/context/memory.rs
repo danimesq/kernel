@@ -1832,9 +1832,7 @@ impl Grant {
             }
 
             if let Provider::FmapBorrowed { pin_refcount, .. } = &src_grant.provider {
-                pin_refcount
-                    .checked_add(1)
-                    .ok_or(Error::new(ENOMEM))?;
+                pin_refcount.checked_add(1).ok_or(Error::new(ENOMEM))?;
             }
         }
 
@@ -3465,7 +3463,7 @@ mod page_flags_width_tests {
     fn munmap_cannot_force_unpin_a_fmap_grant_still_borrowed_elsewhere() {
         use crate::{
             context::file::{FileDescription, InternalFlags, KernelSchemeRef},
-            sync::{L6, RwLock},
+            sync::{RwLock, L6},
         };
 
         let mut grants = UserGrants::new();
@@ -3510,7 +3508,9 @@ mod page_flags_width_tests {
         assert!(!info.is_pinned());
         assert!(info.can_extract(true));
 
-        let released = grants.remove_containing(base).expect("unpin permits removal");
+        let released = grants
+            .remove_containing(base)
+            .expect("unpin permits removal");
         drop(released);
         assert!(grants.is_empty());
         assert_eq!(

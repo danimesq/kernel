@@ -2436,8 +2436,8 @@ fn current_uid_gid(token: &mut CleanLockToken) -> [u32; 2] {
 #[cfg(test)]
 mod fd_metadata_tests {
     use super::{
-        metadata_to_usize, parse_scheme_socket_call, BorrowedHtBuf, EventFlags, Response,
-        Error, SchemeSocketCall, State, UnmapVec, UserInner, DANGLING,
+        metadata_to_usize, parse_scheme_socket_call, BorrowedHtBuf, Error, EventFlags, Response,
+        SchemeSocketCall, State, UnmapVec, UserInner, DANGLING,
     };
     use crate::{
         context::{
@@ -3023,12 +3023,10 @@ mod fd_metadata_tests {
             )
             .expect("retry after the grant becomes releasable");
 
-        assert!(
-            matches!(
-                caller.read(token.token()).status,
-                crate::context::Status::Runnable
-            )
-        );
+        assert!(matches!(
+            caller.read(token.token()).status,
+            crate::context::Status::Runnable
+        ));
         assert!(matches!(
             inner.states.lock(token.token()).get(tag as usize),
             Some(State::Responded(Response::Regular(Ok(84), 0, false)))
