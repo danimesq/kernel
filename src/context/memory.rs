@@ -143,9 +143,11 @@ fn rollback_eager_borrow_pages<T: Copy>(
     // non-allocator physical frames.
     perform(EagerBorrowRollbackAction::ReleaseFrame(failed_frame));
 
-    // Remove every earlier PTE installed by this borrow. Lazy source pages and
-    // source pages skipped after a failed shared-ref increment have no PTE.
-    for page_index in 0..failed_page_index {
+    // Remove every earlier PTE installed by this borrow, then visit the failed
+    // page too so unmap_phys can prune empty tables left by a partial allocation.
+    // Lazy source pages and pages skipped after a failed shared-ref increment
+    // have no leaf mapping and are simply ignored.
+    for page_index in 0..=failed_page_index {
         if let Some(frame) = perform(EagerBorrowRollbackAction::UnmapPage(page_index)) {
             perform(EagerBorrowRollbackAction::ReleaseFrame(frame));
         }
@@ -3465,6 +3467,7 @@ mod page_flags_width_tests {
                     0 => Some(10),
                     1 => None, // This source page was not present in the eager map.
                     2 => Some(12),
+                    3 => None, // The failed leaf may still have empty page-table ancestors.
                     _ => unreachable!(),
                 }
             }
@@ -3489,6 +3492,7 @@ mod page_flags_width_tests {
             "unmap:1",
             "unmap:2",
             "release:12",
+            "unmap:3",
             "flush",
             "unpin-source",
         ]
