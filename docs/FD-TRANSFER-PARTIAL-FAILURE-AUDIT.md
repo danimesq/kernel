@@ -806,3 +806,17 @@ This confirms the **Redox-RT metadata transition bug** for the lower-to-upper Mo
 It is **not yet an end-to-end runtime reproduction**: the host test does not instantiate a live `FdGuard`, invoke `FdGuard::to_upper()`, issue the real Proc filetable Move syscall, or call the public `fcntl(F_GETFD)` wrapper. The test-only host build exposes Redox-gated auxv constants using `RUSTFLAGS='-Aexplicit_builtin_cfgs_in_flags --cfg target_os="redox"'`; it is not a Redox OS execution environment.
 
 No CLOEXEC fix has been made. Keep step 2 open until a Redox runtime/integration test exercises the real `FdGuard::to_upper()` and kernel `FileTableVerb::Move` path. Do not proceed to step 3 or implement a fix on the basis of this metadata-only result alone.
+
+
+### Live Redox integration follow-up (2026-12-18)
+
+The metadata-only host reproduction above is now accompanied by target-gated runtime tests in `danimesq/relibc`:
+
+- Runtime-test source commit: `ca4020744b1261059397dacf2e68157b8b0bf851`.
+- CI/Redoxer job commit: `66b3871c48b96e25467548aa6906f73186b6b857`.
+- Branch: `audit/cloexec-move-regression-20261218`.
+- Workflow run: [#50413606808](https://github.com/danimesq/relibc/actions/runs/50413606808).
+
+These tests run only for the actual `x86_64-unknown-redox` target. They open `/scheme/sys/uname` as a lower/POSIX descriptor, exercise `F_SETFD` where applicable, invoke the real `FdGuard::to_upper()`, and inspect both `F_GETFD` and the live Redox-RT table iterator. The CI uses Redoxer to execute the test binary in a Redox VM. The host job in workflow run #50413606808 completed successfully: the clear-bit control and rollback unit test passed, and the set-bit metadata regression failed with the exact expected `0` versus `O_CLOEXEC` assertion.
+
+At the time this checkpoint was written, the separate Redox VM job was still installing Redoxer; no live-kernel test result is claimed yet. Step 2 remains open until that job completes and its logs confirm the real `FdGuard::to_upper()` outcome. No fix has been made.
