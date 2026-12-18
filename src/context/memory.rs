@@ -127,16 +127,16 @@ pub type UnmapVec = SmallVec<[UnmapResult; 16]>;
 /// destination mapping failed. Source pins are released only after the caller
 /// has completed the destination TLB shootdown and frame-reference release.
 enum EagerBorrowRollbackAction<T> {
+    UnmapPage(usize),
     ReleaseFrame(T),
     Flush,
+    UnpinSource,
 }
 
 fn rollback_eager_borrow_pages<T: Copy>(
     failed_page_index: usize,
     failed_frame: T,
-    mut unmap_page: impl FnMut(usize) -> Option<T>,
-    mut perform: impl FnMut(EagerBorrowRollbackAction<T>),
-    unpin_source: impl FnOnce(),
+    mut perform: impl FnMut(EagerBorrowRollbackAction<T>) -> Option<T>,
 ) {
     // map_phys failed after the source frame reference for this page was
     // acquired when the frame is allocator-managed. Release is a no-op for
@@ -146,7 +146,7 @@ fn rollback_eager_borrow_pages<T: Copy>(
     // Remove every earlier PTE installed by this borrow. Lazy source pages and
     // source pages skipped after a failed shared-ref increment have no PTE.
     for page_index in 0..failed_page_index {
-        if let Some(frame) = unmap_page(page_index) {
+        if let Some(frame) = perform(EagerBorrowRollbackAction::UnmapPage(page_index)) {
             perform(EagerBorrowRollbackAction::ReleaseFrame(frame));
         }
     }
@@ -154,7 +154,7 @@ fn rollback_eager_borrow_pages<T: Copy>(
     // Do not release the source fmap pins until no destination CPU can retain
     // a translation to one of the partially installed pages.
     perform(EagerBorrowRollbackAction::Flush);
-    unpin_source();
+    perform(EagerBorrowRollbackAction::UnpinSource);
 }
 
 impl UnmapResult {
@@ -1932,25 +1932,33 @@ impl Grant {
                         rollback_eager_borrow_pages(
                             i,
                             Frame::containing(phys),
-                            |page_index| {
-                                // SAFETY: AddrSpace::mmap selected this entire
-                                // destination span as free and holds its write
-                                // lock for the duration of this mapping closure.
-                                let (mapped_phys, level, _, flush) = unsafe {
-                                    dst_mapper.unmap_phys(
-                                        dst_base.next_by(page_index).start_address(),
-                                    )?
-                                };
-                                debug_assert_eq!(level, 0);
-                                unsafe { flush.ignore() };
-                                Some(Frame::containing(mapped_phys))
-                            },
                             |action| match action {
-                                EagerBorrowRollbackAction::ReleaseFrame(frame) => dst_flusher
-                                    .queue(frame, None, TlbShootdownActions::FREE),
-                                EagerBorrowRollbackAction::Flush => dst_flusher.flush(),
+                                EagerBorrowRollbackAction::UnmapPage(page_index) => {
+                                    // SAFETY: AddrSpace::mmap selected this entire
+                                    // destination span as free and holds its write
+                                    // lock for the duration of this mapping closure.
+                                    let (mapped_phys, level, _, flush) = unsafe {
+                                        dst_mapper.unmap_phys(
+                                            dst_base.next_by(page_index).start_address(),
+                                        )?
+                                    };
+                                    debug_assert_eq!(level, 0);
+                                    unsafe { flush.ignore() };
+                                    Some(Frame::containing(mapped_phys))
+                                }
+                                EagerBorrowRollbackAction::ReleaseFrame(frame) => {
+                                    dst_flusher.queue(frame, None, TlbShootdownActions::FREE);
+                                    None
+                                }
+                                EagerBorrowRollbackAction::Flush => {
+                                    dst_flusher.flush();
+                                    None
+                                }
+                                EagerBorrowRollbackAction::UnpinSource => {
+                                    src_address_space.grants.unpin_fmap_borrowed(src_span);
+                                    None
+                                }
                             },
-                            || src_address_space.grants.unpin_fmap_borrowed(src_span),
                         );
                         return Err(Error::new(ENOMEM));
                     };
@@ -3450,10 +3458,8 @@ mod page_flags_width_tests {
     fn eager_borrow_rollback_flushes_before_releasing_source_pins() {
         let mut events = alloc::vec::Vec::new();
 
-        rollback_eager_borrow_pages(
-            3,
-            99usize,
-            |index| {
+        rollback_eager_borrow_pages(3, 99usize, |action| match action {
+            EagerBorrowRollbackAction::UnmapPage(index) => {
                 events.push(alloc::format!("unmap:{index}"));
                 match index {
                     0 => Some(10),
@@ -3461,17 +3467,20 @@ mod page_flags_width_tests {
                     2 => Some(12),
                     _ => unreachable!(),
                 }
-            },
-            |action| match action {
-                EagerBorrowRollbackAction::ReleaseFrame(frame) => {
-                    events.push(alloc::format!("release:{frame}"));
-                }
-                EagerBorrowRollbackAction::Flush => {
-                    events.push(alloc::string::String::from("flush"));
-                }
-            },
-            || events.push(alloc::string::String::from("unpin-source")),
-        );
+            }
+            EagerBorrowRollbackAction::ReleaseFrame(frame) => {
+                events.push(alloc::format!("release:{frame}"));
+                None
+            }
+            EagerBorrowRollbackAction::Flush => {
+                events.push(alloc::string::String::from("flush"));
+                None
+            }
+            EagerBorrowRollbackAction::UnpinSource => {
+                events.push(alloc::string::String::from("unpin-source"));
+                None
+            }
+        });
 
         let expected: alloc::vec::Vec<alloc::string::String> = alloc::vec![
             "release:99",
