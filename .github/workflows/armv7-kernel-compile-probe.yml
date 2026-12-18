@@ -93,7 +93,7 @@ jobs:
         id: rmm_tests
         run: |
           set -o pipefail
-          cargo test --manifest-path rmm/Cargo.toml --lib 2>&1 | tee rmm-tests.log
+          cargo test --manifest-path rmm/Cargo.toml --lib --features std 2>&1 | tee rmm-tests.log
 
       - name: Install NASM for kernel host tests
         if: always()
