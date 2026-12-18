@@ -17,7 +17,7 @@ use syscall::{
 use crate::{
     context::{
         self,
-        context::{bulk_insert_fds, close_descriptions, HardBlockedReason},
+        context::{accept_exclusive_fd_batch, bulk_insert_fds, close_descriptions, HardBlockedReason},
         file::{FileDescriptor, InternalFlags, LockedFileDescription},
         memory::{
             handle_notify_files, AddrSpace, AddrSpaceWrapper, BorrowedFmapSource, Grant,
@@ -1462,7 +1462,7 @@ impl UserInner {
         &self,
         payload: UserSliceRw,
         request_id: usize,
-        _flags: FobtainFdFlags,
+        flags: FobtainFdFlags,
         token: &mut CleanLockToken,
     ) -> Result<usize> {
         let descriptions = match self
@@ -1473,6 +1473,12 @@ impl UserInner {
         {
             &mut State::Waiting { ref mut fds, .. } => mem::take(fds),
             _ => return Err(Error::new(ENOENT)),
+        };
+
+        let descriptions = if flags.contains(FobtainFdFlags::EXCLUSIVE) {
+            accept_exclusive_fd_batch(descriptions, token)?
+        } else {
+            descriptions
         };
 
         let num_fds = bulk_insert_fds(descriptions, payload, token)?;
@@ -2377,6 +2383,11 @@ impl KernelScheme for UserScheme {
         };
 
         let num_fds = if let Some(descriptions) = descriptions_opt {
+            let descriptions = if flags.contains(CallFlags::FD_EXCLUSIVE) {
+                accept_exclusive_fd_batch(descriptions, token)?
+            } else {
+                descriptions
+            };
             bulk_insert_fds(descriptions, payload, token)?
         } else {
             0

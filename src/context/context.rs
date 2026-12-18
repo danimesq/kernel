@@ -27,7 +27,7 @@ use crate::{
     syscall::usercopy::UserSliceRw,
 };
 
-use crate::syscall::error::{Error, Result, EAGAIN, EBADF, EEXIST, EINVAL, EMFILE, ENOMEM, ESRCH};
+use crate::syscall::error::{Error, Result, EAGAIN, EBADF, EBUSY, EEXIST, EINVAL, EMFILE, ENOMEM, ESRCH};
 
 use super::{
     empty_cr3,
@@ -1155,6 +1155,23 @@ pub fn close_descriptions(
     for description in descriptions {
         let _ = (FileDescriptor { description }).close(token);
     }
+}
+
+/// Accept an FD batch only when each description has a single outstanding owner.
+/// On rejection, dispose of the transferred references before returning EBUSY.
+pub fn accept_exclusive_fd_batch(
+    descriptions: Vec<Arc<LockedFileDescription>>,
+    token: &mut CleanLockToken,
+) -> Result<Vec<Arc<LockedFileDescription>>> {
+    if descriptions
+        .iter()
+        .any(|description| Arc::strong_count(description) > 1)
+    {
+        close_descriptions(descriptions, token);
+        return Err(Error::new(EBUSY));
+    }
+
+    Ok(descriptions)
 }
 
 #[cfg(target_pointer_width = "64")]

@@ -10,7 +10,7 @@ use hashbrown::{hash_map::DefaultHashBuilder, HashMap};
 
 use crate::{
     context::{
-        context::{bulk_insert_fds, close_descriptions},
+        context::{accept_exclusive_fd_batch, bulk_insert_fds, close_descriptions},
         file::{InternalFlags, LockedFileDescription},
     },
     event,
@@ -529,6 +529,11 @@ impl KernelScheme for PipeScheme {
                 drop(lock_token);
 
                 if flags.contains(CallFlags::FD_UPPER) {
+                    let fds_to_transfer = if flags.contains(CallFlags::FD_EXCLUSIVE) {
+                        accept_exclusive_fd_batch(fds_to_transfer, token)?
+                    } else {
+                        fds_to_transfer
+                    };
                     bulk_insert_fds(fds_to_transfer, payload, token)?;
                 } else {
                     close_descriptions(fds_to_transfer, token);
