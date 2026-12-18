@@ -336,8 +336,10 @@ impl<A: Arch> Machine<A> {
                         // Page
                         let page = (i4 << 39) | (i3 << 30) | (i2 << 21) | (i1 << 12);
                         //println!("map 0x{:X} to 0x{:X}, 0x{:X}", page, a, f);
-                        self.map
-                            .insert(VirtualAddress::new(page), PageEntry::from_data(e));
+                        // SAFETY: this descriptor was read from the page-table
+                        // hierarchy after its present bit was checked above.
+                        let entry = unsafe { PageEntry::from_data(e) };
+                        self.map.insert(VirtualAddress::new(page), entry);
                     }
                 }
             }
