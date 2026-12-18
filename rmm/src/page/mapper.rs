@@ -332,7 +332,7 @@ unsafe fn unmap_phys_inner<A: Arch>(
 mod tests {
     use super::*;
     use crate::{
-        arch::emulate::EmulateArch, FrameUsage,
+        arch::emulate::EmulateArch, FrameCount, FrameUsage,
     };
     use std::vec::Vec;
 
