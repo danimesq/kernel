@@ -1,3 +1,7 @@
+<p align="center">
+  <img alt="Rdux Kernel" width="534" src="https://raw.githubusercontent.com/danimesq/RduxOS.github.io/feat/rdux-kernel-logo/assets/RduxKernel_logo.svg">
+</p>
+
 # Kernel
 
 Redox OS Microkernel.
