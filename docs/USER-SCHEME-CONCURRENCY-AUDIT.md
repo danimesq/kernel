@@ -149,8 +149,11 @@ authoritative validation for the cleaned-up branch.
    exercises the real `GrantInfo`/`UserGrants` preflight and ownership:
    a pinned `FmapBorrowed` grant rejects even `unpin = true`, remains in the
    registry, and becomes removable only after the borrower releases its pin.
-   A full live page-table test that observes final frame reclamation and
-   exactly-once scheme notifications remains outstanding.
+   The RMM regression `unmap_prunes_empty_tables_after_deep_mapping_failure`
+   now injects a page-table allocation failure in the emulated architecture
+   and verifies that partially created empty tables are freed. A combined
+   kernel `Grant::borrow`/live-`AddrSpace` test that observes frame refcounts
+   and exactly-once scheme notifications remains outstanding.
 3. **Hardware concurrency:** the races use host `std::thread` instances
    contending on the actual kernel state lock and response method. They are
    not a multi-CPU kernel scheduler test.
@@ -296,14 +299,18 @@ frame references (including the reference acquired for the page that failed),
 completes the destination TLB shootdown, and only then releases the source
 fmap pins.
 
-`eager_borrow_rollback_flushes_before_releasing_source_pins` verifies that
-rollback ordering and covers skipped lazy source pages. It tests the cleanup
-protocol through injected callbacks, not a live `PageMapper` allocation
-failure; live page-table fault injection remains outstanding. The matching
-external-unmap path uses the same `UserGrants` helper to release one pin per
-overlapping fmap grant. The grant-registry regression verifies that a rejected
-unmap keeps the grant and file reference registered until the borrower
-releases its pin.
+`eager_borrow_rollback_flushes_before_releasing_source_pins` verifies the
+kernel cleanup ordering and covers skipped lazy source pages through injected
+callbacks. The RMM test
+`unmap_prunes_empty_tables_after_deep_mapping_failure` separately exercises
+the real `PageMapper` using an emulated architecture and an allocator that
+fails after creating intermediate tables; it verifies that the empty table
+frames are reclaimed. A combined kernel test that drives this allocation
+failure through `Grant::borrow` and observes the resulting address-space
+frame references is still outstanding. The matching external-unmap path uses
+the same `UserGrants` helper to release one pin per overlapping fmap grant.
+The grant-registry regression verifies that a rejected unmap keeps the grant
+and file reference registered until the borrower releases its pin.
 
 ## Response interleaving and retry coverage
 
