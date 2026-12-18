@@ -80,13 +80,20 @@ timeout --signal=TERM --kill-after=2s "${BOOT_TIMEOUT}s" \
 qemu_status=${PIPESTATUS[0]}
 set -e
 
-# Exit 124 is expected: the guest deliberately remains in WFI after success.
-if [[ "$qemu_status" -ne 0 && "$qemu_status" -ne 124 ]]; then
-    die "QEMU exited unexpectedly (exit $qemu_status); inspect $BOOT_LOG"
-fi
-
+# The guest deliberately remains in WFI after success. GNU timeout first
+# sends TERM and then KILL after --kill-after, which may surface as 137 rather
+# than 124 when QEMU does not exit on TERM. Validate both guest markers before
+# accepting either timeout status so an early boot failure cannot be masked.
 grep -Fq "$EXPECTED_MARKER" "$BOOT_LOG" || die "the expected serial marker was not observed; inspect $BOOT_LOG"
 grep -Fq "ARMv7 QEMU smoke: BSS + .data OK" "$BOOT_LOG" || die "BSS/.data validation marker was not observed"
+
+case "$qemu_status" in
+    0|124|137)
+        ;;
+    *)
+        die "QEMU exited unexpectedly (exit $qemu_status); inspect $BOOT_LOG"
+        ;;
+esac
 
 log "PASS: AArch32 entry, BSS/.data, QEMU FDT, and PL011 serial are working."
 log "Build log: $BUILD_LOG"

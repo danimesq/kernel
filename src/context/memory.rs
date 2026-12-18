@@ -1931,10 +1931,8 @@ impl Grant {
                         flags.write(flags.has_write() && writable),
                         0,
                     ) else {
-                        rollback_eager_borrow_pages(
-                            i,
-                            Frame::containing(phys),
-                            |action| match action {
+                        rollback_eager_borrow_pages(i, Frame::containing(phys), |action| {
+                            match action {
                                 EagerBorrowRollbackAction::UnmapPage(page_index) => {
                                     // SAFETY: AddrSpace::mmap selected this entire
                                     // destination span as free and holds its write
@@ -1960,8 +1958,8 @@ impl Grant {
                                     src_address_space.grants.unpin_fmap_borrowed(src_span);
                                     None
                                 }
-                            },
-                        );
+                            }
+                        });
                         return Err(Error::new(ENOMEM));
                     };
                     flush.ignore();
