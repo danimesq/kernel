@@ -27,7 +27,9 @@ use crate::{
     syscall::usercopy::UserSliceRw,
 };
 
-use crate::syscall::error::{Error, Result, EAGAIN, EBADF, EBUSY, EEXIST, EINVAL, EMFILE, ENOMEM, ESRCH};
+use crate::syscall::error::{
+    Error, Result, EAGAIN, EBADF, EBUSY, EEXIST, EINVAL, EMFILE, ENOMEM, ESRCH,
+};
 
 use super::{
     empty_cr3,
