@@ -123,6 +123,35 @@ pub struct UnmapResult {
 }
 pub type UnmapVec = SmallVec<[UnmapResult; 16]>;
 
+/// Undo the portion of an eager external borrow installed before a later
+/// destination mapping failed. Source pins are released only after the caller
+/// has completed the destination TLB shootdown and frame-reference release.
+fn rollback_eager_borrow_pages<T: Copy>(
+    failed_page_index: usize,
+    failed_frame: T,
+    mut unmap_page: impl FnMut(usize) -> Option<T>,
+    mut release_frame: impl FnMut(T),
+    flush: impl FnOnce(),
+    unpin_source: impl FnOnce(),
+) {
+    // map_phys failed after the source frame reference for this page was
+    // acquired, even though the destination PTE was not installed.
+    release_frame(failed_frame);
+
+    // Remove every earlier PTE installed by this borrow. Lazy source pages and
+    // source pages skipped after a failed shared-ref increment have no PTE.
+    for page_index in 0..failed_page_index {
+        if let Some(frame) = unmap_page(page_index) {
+            release_frame(frame);
+        }
+    }
+
+    // Do not release the source fmap pins until no destination CPU can retain
+    // a translation to one of the partially installed pages.
+    flush();
+    unpin_source();
+}
+
 impl UnmapResult {
     pub fn is_empty(&self) -> bool {
         self.file_desc.is_none() && self.external_unpin.is_none()
@@ -1847,11 +1876,10 @@ impl Grant {
         }
 
         // All range, permission and pin-overflow checks have passed. Acquire
-        // fmap pins before eager mapping: if the mapper runs out of page-table
-        // memory after installing some entries, retaining the source reference
-        // is safer than allowing those partial mappings to outlive their source.
-        // TODO: roll back partially installed eager mappings on ENOMEM so these
-        // pins can also be released on that failure path.
+        // fmap pins before eager mapping so the source cannot be unmapped while
+        // destination PTEs are being installed. If a later page-table allocation
+        // fails, the partial destination mappings and frame refs are rolled back
+        // before those pins are released.
         for (_, src_grant) in src_address_space.grants.conflicts_mut(src_span) {
             if let Provider::FmapBorrowed {
                 ref mut pin_refcount,
@@ -1890,14 +1918,36 @@ impl Grant {
                 };
 
                 unsafe {
-                    let flush = dst_mapper
-                        .map_phys(
-                            dst_base.next_by(i).start_address(),
-                            phys,
-                            flags.write(flags.has_write() && writable),
-                            0,
-                        )
-                        .ok_or(Error::new(ENOMEM))?;
+                    let Some(flush) = dst_mapper.map_phys(
+                        dst_base.next_by(i).start_address(),
+                        phys,
+                        flags.write(flags.has_write() && writable),
+                        0,
+                    ) else {
+                        rollback_eager_borrow_pages(
+                            i,
+                            Frame::containing(phys),
+                            |page_index| {
+                                // SAFETY: AddrSpace::mmap selected this entire
+                                // destination span as free and holds its write
+                                // lock for the duration of this mapping closure.
+                                let (mapped_phys, level, _, flush) = unsafe {
+                                    dst_mapper.unmap_phys(
+                                        dst_base.next_by(page_index).start_address(),
+                                    )?
+                                };
+                                debug_assert_eq!(level, 0);
+                                unsafe { flush.ignore() };
+                                Some(Frame::containing(mapped_phys))
+                            },
+                            |frame| {
+                                dst_flusher.queue(frame, None, TlbShootdownActions::FREE)
+                            },
+                            || dst_flusher.flush(),
+                            || src_address_space.grants.unpin_fmap_borrowed(src_span),
+                        );
+                        return Err(Error::new(ENOMEM));
+                    };
                     flush.ignore();
 
                     dst_flusher.queue(
@@ -3388,6 +3438,43 @@ impl TlbShootdownActions {
 
 #[cfg(test)]
 mod page_flags_width_tests {
+    use super::*;
+
+    #[test]
+    fn eager_borrow_rollback_flushes_before_releasing_source_pins() {
+        let mut events = alloc::vec::Vec::new();
+
+        rollback_eager_borrow_pages(
+            3,
+            99usize,
+            |index| {
+                events.push(alloc::format!("unmap:{index}"));
+                match index {
+                    0 => Some(10),
+                    1 => None, // This source page was not present in the eager map.
+                    2 => Some(12),
+                    _ => unreachable!(),
+                }
+            },
+            |frame| events.push(alloc::format!("release:{frame}")),
+            || events.push("flush".to_string()),
+            || events.push("unpin-source".to_string()),
+        );
+
+        assert_eq!(
+            events,
+            [
+                "release:99",
+                "unmap:0",
+                "release:10",
+                "unmap:1",
+                "unmap:2",
+                "release:12",
+                "flush",
+                "unpin-source",
+            ]
+        );
+    }
     use super::*;
 
     fn test_grant(base: Page, info: GrantInfo) -> Grant {
