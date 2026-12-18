@@ -331,9 +331,7 @@ unsafe fn unmap_phys_inner<A: Arch>(
 #[cfg(all(test, feature = "std", target_pointer_width = "64"))]
 mod tests {
     use super::*;
-    use crate::{
-        arch::emulate::EmulateArch, FrameCount, FrameUsage,
-    };
+    use crate::{arch::emulate::EmulateArch, FrameCount, FrameUsage};
     use std::vec::Vec;
 
     struct FailingAllocator {
@@ -410,7 +408,10 @@ mod tests {
         assert!(unsafe { mapper.unmap_phys(virt) }.is_none());
         assert_eq!(
             mapper.allocator().freed,
-            [PhysicalAddress::new(6 * EmulateArch::PAGE_SIZE), PhysicalAddress::new(5 * EmulateArch::PAGE_SIZE)],
+            [
+                PhysicalAddress::new(6 * EmulateArch::PAGE_SIZE),
+                PhysicalAddress::new(5 * EmulateArch::PAGE_SIZE),
+            ],
         );
     }
 }
