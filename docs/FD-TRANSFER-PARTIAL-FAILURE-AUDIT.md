@@ -598,3 +598,128 @@ This is a history/content reconciliation only. It does not constitute a new form
 - The production QEMU scenario validates the ARMv7 loader/kernel handoff and ProcScheme create/OPENAT rollback. It does not itself exercise UserScheme FD transfer, PipeScheme FDWRITE, or the FD_EXCLUSIVE/CONSUME syscall paths.
 - The production QEMU target is the single-core Cortex-A7 environment; it is not SMP or physical-board validation.
 - Repository-wide `cargo fmt --all -- --check` reports formatting drift in unrelated files already present on the merged tree. The CI formatting gate therefore checks the eight Rust files changed by this follow-up, and those checks pass.
+
+
+## Initial CLOEXEC architecture audit (2026-12-18)
+
+### Scope and pinned source versions
+
+This is an initial source-level audit, not a completed CLOEXEC correctness review. No implementation change or runtime test is claimed here.
+
+The kernel findings below refer to this audit branch at its pre-documentation HEAD:
+- Kernel branch: `audit/fd-transfer-error-cleanup-20261216`
+- Kernel source HEAD inspected: `314313d4608527c27f8110901f7d5038d3b0e335`
+- Kernel `syscall/src/flag.rs` blob: `096de7ab64ad46fe37c82111af83a707dde412cd`
+- Kernel `src/syscall/fs.rs` blob: `29154610a84fd51df59773bd29fbbe0bebd74200`
+- Kernel `src/context/context.rs` blob: `09bffb250692044306e976302fee41c5e204582f`
+- Kernel `src/scheme/proc.rs` blob: `d95fbb4fab6dcc3fc80ec6b515891766a88275d9`
+
+The relibc/Redox-RT source was inspected at upstream `redox-os/relibc` commit:
+- `b719574625daa894b4467a947c45fc4b3bd2d1f1` (master at inspection time, 2026-12-18)
+- `redox-rt/src/sys.rs` blob: `eb7531e6b1405231d6ba0aa97947e058b32ee499`
+- `redox-rt/src/proc.rs` blob: `3fb375f3e16e347479a88b5aa09153cf9b01ea17`
+- `redox-rt/src/signal.rs` blob: `dec340a5c75a2102f1153799373b2eae7d4555c1`
+- `src/platform/redox/exec.rs` blob: `6935405dc46ba63419e61376a0fda6fd14208b4a`
+- `src/platform/redox/mod.rs` blob: `beb74a0e08cc10d2abbbc2e70d5712c118c52c80`
+
+Re-fetch these sources before implementation. The relibc repository is separate from this kernel repository; this entry records observations and follow-up work, not changes to relibc.
+
+### Confirmed architecture observations
+
+#### 1. CLOEXEC is userspace descriptor metadata, not kernel FileDescription state
+
+- Kernel `FileDescription` stores open/status `flags`; `openat_into` initializes those with `flags as u32`. A FileDescription can be shared by multiple descriptor entries, so this is not a suitable authoritative location for per-descriptor CLOEXEC.
+- The kernel's `fcntl` implementation handles `F_GETFL`, `F_SETFL`, and `F_GET_SCHEMEID` locally after scheme delegation. `F_GETFD`, `F_SETFD`, and `F_DUPFD_CLOEXEC` are not implemented there as per-descriptor kernel operations.
+- The kernel ABI defines `FobtainFdFlags::CLOEXEC`, `RecvFdFlags::CLOEXEC`, and `CallFlags::FD_CLOEXEC`. The source comment beside `FobtainFdFlags::CLOEXEC` explicitly says CLOEXEC is intended to remain outside the kernel when the stable ABI moves to relibc.
+- Redox-RT owns a process-global `FILETABLE` (`static FILETABLE: FdTbl`). Its `FdTblInner` combines a POSIX descriptor table and an upper/internal descriptor table.
+- POSIX entries store `OCCUPIED`, `CLOEXEC`, and `CLOFORK`; upper entries also carry flag bits. `get_fd_flags`, `set_fd_flags`, and iteration expose CLOEXEC for both tables.
+- Redox-RT intercepts `F_GETFD`, `F_SETFD`, `F_DUPFD`, and `F_DUPFD_CLOEXEC` in its `fcntl` wrapper. The public relibc `FD_CLOEXEC` and `O_CLOEXEC` values are both `0x0100_0000` on this Redox target.
+
+**Security implication:** a program that bypasses Redox-RT and directly issues descriptor syscalls does not participate in the CLOEXEC metadata protocol. The kernel's FileDescription flags may contain the open bit, but the inspected kernel has no independent per-FD flag or exec-time close mechanism to enforce it. This is an architectural gap for direct-syscall callers, not merely a libc API quirk. A dedicated syscall-level reproduction is still required.
+
+#### 2. Open paths register metadata before the kernel open
+
+- `openat_into_posix` disables signal delivery for the current thread, reserves a POSIX entry via `add_posix(flags, ...)`, then calls `syscall::openat_into`. If the syscall returns an error, it removes the reserved metadata entry.
+- `openat_into_upper` follows the same reservation-then-syscall shape using `insert_upper(flags, ...)`.
+- This makes ordinary relibc opens record O_CLOEXEC in Redox-RT. It is not one atomic operation spanning metadata reservation and kernel descriptor creation: the metadata lock is released before the syscall.
+- The rollback handles a synchronous open error. It does not, by itself, prove safety against a sibling thread running exec/close while the slot is reserved.
+
+#### 3. Descriptor transfer has distinct metadata paths
+
+- In Redox-RT's `sys_call_ro`, incoming FDs are registered with `bulk_insert`; `CallFlags::FD_CLOEXEC` selects `O_CLOEXEC` for the new metadata entries. A failed raw call removes the provisional entries.
+- In `sys_call_wo`, outgoing FDs are removed from the sender's Redox-RT metadata after a successful non-clone transfer.
+- Kernel `ProcScheme::kfdwrite` currently names its CallFlags argument `_flags` and does not consume it when installing a descriptor into a target Proc file table. Consequently, do not assume `CallFlags::FD_CLOEXEC` is automatically preserved by every scheme-to-scheme transfer path. Trace the receive contract per scheme and test it.
+- Kernel `FobtainFdFlags` and `RecvFdFlags` CLOEXEC bits must be examined separately from `CallFlags::FD_CLOEXEC`; these are distinct interfaces and must not be treated as interchangeable.
+
+#### 4. A lower-to-upper Move appears to discard CLOEXEC metadata
+
+In Redox-RT `fdcntl`:
+- The target slot is installed via `override_at(target_fd, ...)`, which initializes the target entry with zero descriptor flags.
+- The saved `old_flags` are the target slot's previous flags, for rollback; they are not the source descriptor's flags.
+- On successful `FileTableVerb::Move`, the source entry is then removed.
+- `FdGuard::to_upper` uses `FileTableVerb::Move` when converting a lower/POSIX FD to the upper table.
+- Upper-table iteration does report stored CLOEXEC bits, and exec's close pass examines that iteration.
+
+**Finding:** the observed successful lower-to-upper Move path does not transfer the source CLOEXEC bit to the upper entry. This is a concrete metadata-loss code path and a high-priority candidate bug. Confirm with a focused runtime regression before changing it. Do not conflate this internal Move with POSIX `dup2`, whose destination CLOEXEC behavior is different.
+
+#### 5. The current exec close pass is a multi-step userspace transaction
+
+In `redox-rt/src/proc.rs::fexec_impl`:
+- The loader prepares the new image and writes the address-space selection before collecting descriptors to close.
+- For same-process exec, it snapshots the current Redox-RT table and selects entries marked O_CLOEXEC, plus the image FD; it excludes the address-space-selection FD.
+- It releases the Redox-RT table mutex, sends a separate Proc filetable `Close` request, ignores that request's result, then removes the same numeric FDs from the Redox-RT metadata table.
+- Only afterward does it deactivate the TCB, take/drop the runtime's filetable handle, and drop the address-space-selection FD to trigger the switch.
+- The source explicitly comments that this approach does not work in multithreaded scenarios and suggests switching the active file table as a possible alternative.
+
+The Redox-RT filetable mutex does serialize individual metadata operations. However, `tmp_disable_signals()` is not a process-wide or cross-thread exclusion primitive: it inhibits signal delivery for the current thread, with depth in the current TCB. The table lock is released between snapshot, kernel close, and metadata removal.
+
+**Risk requiring reproduction:** a sibling thread can change the shared process filetable during that gap. Numeric-slot reuse can make a stale close list refer to a different descriptor; an in-flight open can expose a reserved metadata slot before the kernel FD exists. The kernel Proc `FileTableVerb::Close` path uses `bulk_remove_files`, which validates the whole batch before removing entries. If any listed handle is already absent, the batch can fail before closing the remaining descriptors. Since the caller ignores the close result and still removes metadata for every listed slot, a failed batch can leave kernel descriptors open while their Redox-RT metadata is erased. This is a strong race hypothesis from the current code paths, not yet a runtime-proven exploit.
+
+#### 6. POSIX spawn performs a separate CLOEXEC pass
+
+- `posix_spawn` builds a new child filetable and applies file actions to that table.
+- It then enumerates CLOEXEC descriptors from `redox_rt::current_filetable()` (the spawning process's metadata table), adds the executable and a temporary filetable handle, and sends a `FileTableVerb::Close` request to the child table.
+- That close request's result is ignored.
+- It passes `same_process: false` to `fexec_impl`, so the same-process CLOEXEC close block in `fexec_impl` is not used for this path.
+
+**Open question / candidate bug:** file-action Open descriptors are first opened in the spawning process and then transferred into the child filetable. Successful `sys_call_wo` removes the sender-side metadata. The child close list is built by enumerating the sender's metadata afterward, while Proc `kfdwrite` ignores its CallFlags argument. Establish whether an `addopen` action using O_CLOEXEC is therefore omitted from the child close list. Also test interaction with file-action Dup2/Close and upper descriptors. Do not mark spawn CLOEXEC correct until the child-visible result is tested.
+
+#### 7. Exec, fexecve, and shebang behavior remain incompletely specified
+
+- The relibc exec path deliberately opens the image without O_CLOEXEC because it must read/parse/load the image before the close pass.
+- The script/shebang parser reads the original file and may replace the image FD with an interpreter FD. This needs end-to-end coverage for both path-based exec and fexecve.
+- The current same-process close list includes the image FD unconditionally, not only when that entry has CLOEXEC. Verify whether this is correct for caller-supplied fexecve descriptors and distinguish caller-owned descriptors from temporary image FDs created by path-based exec.
+- The close pass occurs after substantial image preparation. Determine the exact commit point for exec and whether any fallible operation after descriptor closure can return an error while leaving the old image running. In particular, inspect `deactivate_tcb` and the address-space handoff failure semantics before making claims about failed-exec descriptor preservation.
+
+### Initial severity and confidence classification
+
+| Item | Initial status | Priority |
+|---|---|---|
+| Kernel does not provide authoritative per-FD CLOEXEC for direct syscalls | Confirmed architectural limitation from inspected paths | High |
+| Lower-to-upper Move drops source CLOEXEC metadata | Concrete code-path finding; runtime test pending | High |
+| Exec snapshot/close/remove sequence is not sibling-thread atomic | Explicitly acknowledged limitation; race consequences need deterministic reproduction | Critical |
+| Ignored result from exec/spawn batch close | Confirmed error handling weakness; impact depends on failing close batch | High |
+| POSIX spawn Open + O_CLOEXEC transfer/close-list behavior | Candidate bug; reproduce before classification | High |
+| fexecve caller-FD lifetime and unconditional image-FD close | Semantic question; POSIX-facing test required | Medium |
+| Shebang/interpreter descriptor lifetime and failed-exec rollback | Unverified edge cases | Medium |
+| CLOEXEC propagation through every obtain/receive/scheme transfer API | Incomplete trace | High |
+
+### Next steps, in required order
+
+1. **Pin and trace the ABI contract.** Re-fetch current kernel and relibc sources. Trace every consumer of `FobtainFdFlags::CLOEXEC`, `RecvFdFlags::CLOEXEC`, and `CallFlags::FD_CLOEXEC`; map send, obtain, receive, clone, move, and scheme rejection separately.
+2. **Reproduce Move flag loss.** Add a focused Redox-RT test for lower POSIX FD with CLOEXEC -> `to_upper` -> `F_GETFD`/iteration. Test both initially set and clear flags and failure rollback.
+3. **Reproduce direct-syscall behavior.** Open a descriptor with O_CLOEXEC using raw syscall ABI, then exec a helper that reports whether it survived. Compare with the relibc open path. Also exercise raw `fcntl(F_GETFD/F_SETFD)`.
+4. **Audit exec failure commit semantics.** Enumerate every fallible operation before and after the close pass. Inspect `deactivate_tcb`, filetable detach, address-space selection, and error propagation. Verify that failed exec leaves the prior process image and descriptor table intact, or document the exact irreversible point.
+5. **Build deterministic multithread regressions.** Coordinate two threads around: open reservation vs exec snapshot; close vs slot reuse; descriptor transfer vs exec; and a stale/missing element in the batch passed to Proc `FileTableVerb::Close`. Assert both kernel-visible descriptors and Redox-RT metadata after each interleaving.
+6. **Audit POSIX spawn after file actions.** Test `addopen(O_CLOEXEC)`, `addopen` without it, Dup2, Close, combinations, and upper/lower descriptors. Inspect the child filetable immediately before it starts and from the child image after start.
+7. **Test fexecve and shebang separately.** Include caller descriptors with CLOEXEC set/clear, path-based exec, interpreter-open failures, malformed shebangs, and successful interpreter handoff. Check caller-visible FD identity and survival on both success and failure.
+8. **Exercise transfer flags end to end.** Cover ProcScheme, UserScheme, PipeScheme, obtain-FD, receive-FD, FD_CLONE, FD_CLOEXEC, and explicit destination slots. Verify which side owns each descriptor after success and every rejection path.
+9. **Only after evidence, design the smallest sound fix.** Evaluate atomic metadata+kernel operations, a kernel-assisted close-on-exec transition, or constructing/switching to a prepared child filetable. Do not add CLOEXEC to shared FileDescription flags. Do not treat signal inhibition as a lock.
+10. **Commit tests and fixes separately, then update this report.** Preserve the distinction between host, ARMv7, QEMU single-core, SMP, and physical-board evidence.
+
+### Current checkpoint after this first pass
+
+- No source code was modified in kernel or relibc during this investigation.
+- No CLOEXEC implementation or runtime regression has yet been added.
+- The observations above are now documented as source-level findings, with unproven race and spawn behavior explicitly labeled.
+- The immediate next action is step 1 followed by the Move regression; no fix should precede those reproductions.
