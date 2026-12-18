@@ -17,7 +17,9 @@ use syscall::{
 use crate::{
     context::{
         self,
-        context::{accept_exclusive_fd_batch, bulk_insert_fds, close_descriptions, HardBlockedReason},
+        context::{
+            accept_exclusive_fd_batch, bulk_insert_fds, close_descriptions, HardBlockedReason,
+        },
         file::{FileDescriptor, InternalFlags, LockedFileDescription},
         memory::{
             handle_notify_files, AddrSpace, AddrSpaceWrapper, BorrowedFmapSource, Grant,
