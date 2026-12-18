@@ -287,15 +287,23 @@ which `Grant::extract` asserted that the same grant was still pinned. The
 new predicate rejects this case with `EBUSY` before the grant registry is
 mutated.
 
-`Grant::borrow` now validates the complete contiguous range,
+`Grant::borrow` validates the complete contiguous range,
 permissions and pin-count overflow before acquiring fmap pins. It acquires
-those pins before eager mapping, so an out-of-memory failure after partial PTE
-installation cannot free the source underneath those mappings. Rolling back
-partially installed eager mappings and releasing the pins on that OOM path
-remains a separate TODO. The matching external-unmap path uses the same
-`UserGrants` helper to release one pin per overlapping fmap grant. The
-regression verifies that a rejected unmap keeps the grant and its file
-reference registered, then allows removal after the borrower releases its pin.
+those pins before eager mapping, so the source cannot be unmapped while
+destination PTEs are being installed. If a later eager map fails, the rollback
+removes every earlier PTE installed by the borrow, queues release of the extra
+frame references (including the reference acquired for the page that failed),
+completes the destination TLB shootdown, and only then releases the source
+fmap pins.
+
+`eager_borrow_rollback_flushes_before_releasing_source_pins` verifies that
+rollback ordering and covers skipped lazy source pages. It tests the cleanup
+protocol through injected callbacks, not a live `PageMapper` allocation
+failure; live page-table fault injection remains outstanding. The matching
+external-unmap path uses the same `UserGrants` helper to release one pin per
+overlapping fmap grant. The grant-registry regression verifies that a rejected
+unmap keeps the grant and file reference registered until the borrower
+releases its pin.
 
 ## Response interleaving and retry coverage
 
