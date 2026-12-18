@@ -758,3 +758,51 @@ Work only on step 2 after completing the step-1 source revalidation: reproduce t
 - The architecture findings and ordered ten-step plan are documented.
 - The lower-to-upper Move issue remains a source-level finding pending a focused runtime regression.
 - No new CLOEXEC implementation change is authorized or recorded by this checkpoint.
+
+
+## CLOEXEC Move metadata regression — first reproduction (2026-12-18)
+
+### Revalidated source path
+
+The current fork source was re-fetched from `danimesq/relibc` at base commit `b719574625daa894b4467a947c45fc4b3bd2d1f1`. The test-only branch is `audit/cloexec-move-regression-20261218`.
+
+The relevant production path remains:
+
+1. `FdGuard<false>::to_upper()` calls `fdcntl(fd, None, FileTableVerb::Move, UPPER_FDTBL_TAG)`.
+2. `fdcntl()` validates the source entry and selects a free upper-table slot.
+3. `override_at(target_fd, ...)` reserves that upper entry with flags zero.
+4. After a successful kernel Move, `fdcntl()` removes the lower source entry.
+5. No source flags are copied to the upper destination.
+
+The upper-table flag lookup and iterator expose the destination's stored flag. The exec CLOEXEC enumeration uses that iterator. This makes a lost bit observable in both the metadata lookup used by F_GETFD and the enumeration used by the exec close pass.
+
+### Focused test and CI evidence
+
+The test-only work is isolated in:
+
+- Repository: `danimesq/relibc`
+- Branch: `audit/cloexec-move-regression-20261218`
+- Regression/testability commit: `8d610c0294a3293a2a69cf69ff70a7fdd0bae387`
+- CI workflow commit: `3a04ff7f52618dfdb0b1ff077af3d3ceb611df3d`
+- Workflow run: [#50413140866](https://github.com/danimesq/relibc/actions/runs/50413140866)
+- Workflow result: **success**, with the CLOEXEC-set test failing by design and the workflow verifying the exact expected assertion.
+
+The workflow executed three focused tests:
+
+| Case | Observed result |
+|---|---|
+| Source initially has CLOEXEC clear | Passed; upper destination remains clear |
+| Simulated kernel Move rejection | Passed; source retains CLOEXEC and provisional destination is removed |
+| Source initially has CLOEXEC set; simulated successful Move | Regression reproduced: assertion observed `left: 0`, `right: 16777216` (`O_CLOEXEC`) |
+
+The third test is an expected-failure regression gate. The CI job only succeeds when the test fails specifically because the destination has `0` rather than `O_CLOEXEC`; unrelated compilation or test failures are not accepted as reproduction.
+
+The tests run the same extracted metadata preparation, rollback, and commit helpers now called by production `fdcntl()`. They inspect `FdTblInner::get_fd_flags()` and `FdTblInner::iter()`. The kernel syscall result is simulated at the call boundary.
+
+### Evidence boundary
+
+This confirms the **Redox-RT metadata transition bug** for the lower-to-upper Move success path, with a clear-flag control and a failed-operation rollback control. It is stronger than source inspection alone.
+
+It is **not yet an end-to-end runtime reproduction**: the host test does not instantiate a live `FdGuard`, invoke `FdGuard::to_upper()`, issue the real Proc filetable Move syscall, or call the public `fcntl(F_GETFD)` wrapper. The test-only host build exposes Redox-gated auxv constants using `RUSTFLAGS='-Aexplicit_builtin_cfgs_in_flags --cfg target_os="redox"'`; it is not a Redox OS execution environment.
+
+No CLOEXEC fix has been made. Keep step 2 open until a Redox runtime/integration test exercises the real `FdGuard::to_upper()` and kernel `FileTableVerb::Move` path. Do not proceed to step 3 or implement a fix on the basis of this metadata-only result alone.
