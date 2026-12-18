@@ -126,29 +126,34 @@ pub type UnmapVec = SmallVec<[UnmapResult; 16]>;
 /// Undo the portion of an eager external borrow installed before a later
 /// destination mapping failed. Source pins are released only after the caller
 /// has completed the destination TLB shootdown and frame-reference release.
+enum EagerBorrowRollbackAction<T> {
+    ReleaseFrame(T),
+    Flush,
+}
+
 fn rollback_eager_borrow_pages<T: Copy>(
     failed_page_index: usize,
     failed_frame: T,
     mut unmap_page: impl FnMut(usize) -> Option<T>,
-    mut release_frame: impl FnMut(T),
-    flush: impl FnOnce(),
+    mut perform: impl FnMut(EagerBorrowRollbackAction<T>),
     unpin_source: impl FnOnce(),
 ) {
     // map_phys failed after the source frame reference for this page was
-    // acquired, even though the destination PTE was not installed.
-    release_frame(failed_frame);
+    // acquired when the frame is allocator-managed. Release is a no-op for
+    // non-allocator physical frames.
+    perform(EagerBorrowRollbackAction::ReleaseFrame(failed_frame));
 
     // Remove every earlier PTE installed by this borrow. Lazy source pages and
     // source pages skipped after a failed shared-ref increment have no PTE.
     for page_index in 0..failed_page_index {
         if let Some(frame) = unmap_page(page_index) {
-            release_frame(frame);
+            perform(EagerBorrowRollbackAction::ReleaseFrame(frame));
         }
     }
 
     // Do not release the source fmap pins until no destination CPU can retain
     // a translation to one of the partially installed pages.
-    flush();
+    perform(EagerBorrowRollbackAction::Flush);
     unpin_source();
 }
 
@@ -1940,10 +1945,11 @@ impl Grant {
                                 unsafe { flush.ignore() };
                                 Some(Frame::containing(mapped_phys))
                             },
-                            |frame| {
-                                dst_flusher.queue(frame, None, TlbShootdownActions::FREE)
+                            |action| match action {
+                                EagerBorrowRollbackAction::ReleaseFrame(frame) => dst_flusher
+                                    .queue(frame, None, TlbShootdownActions::FREE),
+                                EagerBorrowRollbackAction::Flush => dst_flusher.flush(),
                             },
-                            || dst_flusher.flush(),
                             || src_address_space.grants.unpin_fmap_borrowed(src_span),
                         );
                         return Err(Error::new(ENOMEM));
@@ -3456,8 +3462,14 @@ mod page_flags_width_tests {
                     _ => unreachable!(),
                 }
             },
-            |frame| events.push(alloc::format!("release:{frame}")),
-            || events.push(alloc::string::String::from("flush")),
+            |action| match action {
+                EagerBorrowRollbackAction::ReleaseFrame(frame) => {
+                    events.push(alloc::format!("release:{frame}"));
+                }
+                EagerBorrowRollbackAction::Flush => {
+                    events.push(alloc::string::String::from("flush"));
+                }
+            },
             || events.push(alloc::string::String::from("unpin-source")),
         );
 
