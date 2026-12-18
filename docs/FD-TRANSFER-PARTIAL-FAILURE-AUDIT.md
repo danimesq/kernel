@@ -723,3 +723,38 @@ The Redox-RT filetable mutex does serialize individual metadata operations. Howe
 - No CLOEXEC implementation or runtime regression has yet been added.
 - The observations above are now documented as source-level findings, with unproven race and spawn behavior explicitly labeled.
 - The immediate next action is step 1 followed by the Move regression; no fix should precede those reproductions.
+
+## CLOEXEC audit execution checkpoint — 2026-12-18 13:08 BRT
+
+This section makes the next work sequence explicit. It supplements the detailed findings and ten-step plan above; it does not mark any pending behavior as reproduced or fixed.
+
+### Current guardrails
+
+- Keep this work on `audit/fd-transfer-error-cleanup-20261216`.
+- Do not modify kernel or Redox-RT implementation code until the relevant behavior has a focused, repeatable regression demonstrating it.
+- Preserve the distinction between source-level observations, hypotheses, and runtime-confirmed results.
+- Record exact test commands, target/configuration, commit SHA, and results. A compile or unrelated green workflow is not evidence for a CLOEXEC runtime property.
+- Do not move CLOEXEC into shared `FileDescription` state: it is descriptor-local metadata.
+
+### Ordered execution plan
+
+1. **Revalidate transfer-flag contracts.** Inspect the current kernel and Redox-RT sources and trace `FobtainFdFlags::CLOEXEC`, `RecvFdFlags::CLOEXEC`, and `CallFlags::FD_CLOEXEC` independently. Map send, move, clone, obtain, receive, and rejection paths, including which component owns each descriptor after success and failure.
+2. **Reproduce `FileTableVerb::Move` CLOEXEC loss.** This is the immediate task. Create the smallest focused regression for a lower/POSIX-table descriptor whose CLOEXEC bit is set, move it through `FdGuard::to_upper` / `FileTableVerb::Move`, and inspect the resulting upper-table flags using the appropriate iteration and `F_GETFD` interfaces. Include the initially-clear control case and verify failure rollback. Capture the observed before/after state and make the test fail against the current behavior before proposing a fix.
+3. **Reproduce direct-syscall behavior.** Compare raw syscall opens using O_CLOEXEC with the ordinary relibc open path. Verify descriptor flags through raw `fcntl(F_GETFD/F_SETFD)` and an exec helper that reports whether the descriptor survived.
+4. **Audit exec failure commit semantics.** Trace every fallible operation around the exec close pass, including image preparation, `deactivate_tcb`, filetable detach, address-space selection, and error propagation. Establish which failures must preserve the old image and descriptors.
+5. **Reproduce multithreaded races deterministically.** Coordinate sibling threads around open-slot reservation versus exec snapshot, close versus numeric-slot reuse, transfer versus exec, and a stale/missing descriptor in the batch sent to `FileTableVerb::Close`. Check kernel-visible descriptors and Redox-RT metadata after each interleaving.
+6. **Verify POSIX spawn file actions.** Test `addopen` with and without O_CLOEXEC, Dup2, Close, combinations, and upper/lower descriptors. Inspect the child filetable before start and descriptor survival from the child image.
+7. **Verify fexecve and shebang independently.** Cover caller-provided descriptors with CLOEXEC set and clear, path-based exec, successful interpreter handoff, malformed shebangs, interpreter-open failures, and descriptor identity/survival on success and failure.
+8. **Exercise transfer APIs end to end.** Cover ProcScheme, UserScheme, PipeScheme, obtain-FD, receive-FD, FD_CLONE, FD_CLOEXEC, and explicit destination slots. Assert ownership and CLOEXEC state after success and every rejection path.
+9. **Only after reproductions, design the smallest sound correction.** Compare atomic metadata/kernel operations, a kernel-assisted close-on-exec transition, and prepared-filetable construction/switching. Do not treat signal inhibition as cross-thread synchronization, and do not conflate descriptor flags with shared open-file-description flags.
+10. **Separate tests, fixes, and evidence.** Commit regression tests independently from implementation fixes. Update this report with the reproduction, chosen semantics, exact validation evidence, and remaining limitations. Keep host, ARMv7, single-core QEMU, SMP, and physical-board results distinct.
+
+### Immediate next action
+
+Work only on step 2 after completing the step-1 source revalidation: reproduce the lower-to-upper `FileTableVerb::Move` flag loss. No implementation patch is authorized by this checkpoint. If the behavior cannot be reproduced, revise the finding and document the evidence rather than forcing the test to match the hypothesis.
+
+### Status at this checkpoint
+
+- The architecture findings and ordered ten-step plan are documented.
+- The lower-to-upper Move issue remains a source-level finding pending a focused runtime regression.
+- No new CLOEXEC implementation change is authorized or recorded by this checkpoint.
