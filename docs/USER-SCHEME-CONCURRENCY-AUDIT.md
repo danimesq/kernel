@@ -133,25 +133,33 @@ corrected in a subsequent commit, and `src/common/aligned_box.rs` was added
 to the workflow's formatting file list. The follow-up CI run is the
 authoritative validation for the cleaned-up branch.
 
-## Explicitly unclosed coverage
+## Remaining integration limits
 
-1. **Wakeup versus callee-owned unmap:** the actual `respond` ordering wakes
-   the caller before attempting the handler-side unmap. The host concurrency
-   tests do not simulate a real scheduled kernel caller racing a live
-   address-space unmap.
-2. **Unmap failure and final reclamation:** transactional preflight is tested,
-   and address-space ownership is established from the implementation, but
-   an end-to-end live address-space test with injected failure and observed
-   reclamation is still missing.
-3. **Hardware concurrency:** the new races use host `std::thread` instances
+1. **Live scheduler/address-space interleaving:** `caller_stays_blocked_until_callee_unmap_commits`
+   uses deterministic barriers around the real response state transition and
+   a real `ContextLock`. It proves the caller stays blocked while the
+   unmap operation is pending and becomes runnable only after publication.
+   The unmap callback is injected, however; this is not a multi-CPU scheduler
+   test and does not create a live `AddrSpaceWrapper` mapping.
+2. **Transactional unmap failure and retry:** `failed_callee_unmap_preserves_request_for_retry`
+   injects `EBUSY` at the response's unmap boundary, confirms the original
+   `Waiting` state, descriptor vector and `PageSpan` survive, and retries
+   successfully. Separately,
+   `munmap_cannot_force_unpin_a_fmap_grant_still_borrowed_elsewhere`
+   exercises the real `GrantInfo`/`UserGrants` preflight and ownership:
+   a pinned `FmapBorrowed` grant rejects even `unpin = true`, remains in the
+   registry, and becomes removable only after the borrower releases its pin.
+   A full live page-table test that observes final frame reclamation and
+   exactly-once scheme notifications remains outstanding.
+3. **Hardware concurrency:** the races use host `std::thread` instances
    contending on the actual kernel state lock and response method. They are
    not a multi-CPU kernel scheduler test.
 4. **QEMU scope:** the ARMv7 run is a boot smoke test for entry, memory
    initialization, FDT, and serial output. It does not exercise UserScheme FD
    transfers in QEMU.
 
-Do not describe these remaining scenarios as covered until their corresponding
-live-kernel tests exist and pass.
+Do not describe the remaining live-scheduler and live-page-table scenarios as
+covered until those corresponding tests exist and pass.
 
 
 ## Deferred final-owner cleanup follow-up
@@ -183,8 +191,10 @@ with the same layout; empty slices use a non-null aligned dangling pointer and
 skip deallocation. Tests verify 64-, 128-, and 256-byte alignment, as well as
 length, initialization, writes, and empty slices.
 
-The wakeup-versus-unmap protocol and a live-address-space grant-reclamation
-test remain separate acceptance criteria.
+The response-state machine now has deterministic barrier coverage, and the
+fmap pin/preflight path has real grant-registry coverage. The live kernel
+scheduler plus page-table reclamation/notification integration remains an
+acceptance criterion.
 
 ## Wakeup/unmap protocol correction
 
@@ -255,3 +265,35 @@ The new `context_owned_tasks_wait_for_their_originating_context` regression
 verifies that another context cannot execute a context-owned task and that
 the originating context can drain it. The MPSC producer tests continue to
 cover the context-independent queue path.
+
+
+## Fmap borrow pinning correction
+
+The `munmap(unpin = true)` flag releases only temporary UserScheme pins on
+`External` and `AllocatedShared` grants. It must not override a
+`FmapBorrowed` pin: that count represents live references from other address
+spaces, and those borrowers must release their external grants first. The
+previous generic predicate could accept such a grant during preflight, after
+which `Grant::extract` asserted that the same grant was still pinned. The
+new predicate rejects this case with `EBUSY` before the grant registry is
+mutated.
+
+`Grant::borrow` now validates the complete contiguous range,
+permissions and pin-count overflow before acquiring fmap pins. It acquires
+those pins before eager mapping, so an out-of-memory failure after partial PTE
+installation cannot free the source underneath those mappings. Rolling back
+partially installed eager mappings and releasing the pins on that OOM path
+remains a separate TODO. The matching external-unmap path uses the same
+`UserGrants` helper to release one pin per overlapping fmap grant. The
+regression verifies that a rejected unmap keeps the grant and its file
+reference registered, then allows removal after the borrower releases its pin.
+
+## Response interleaving and retry coverage
+
+`respond_with_unmap` is the shared implementation used by the production
+`respond` entry point. Its injected operation seam lets host tests pause
+between `Waiting -> Responding` and response publication without sleeps.
+The barrier test observes the caller's real context status while unmap is
+pending. The retry test injects a recoverable unmap error, checks that the
+request's original ownership is restored without waking the caller, and then
+completes the same request successfully.

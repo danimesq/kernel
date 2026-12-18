@@ -123,6 +123,12 @@ jobs:
           timeout 60s cargo test --bin kernel --no-default-features capture_and_borrowed_buffer_drops_restore_syscall_frames_with_owner_token -- --nocapture 2>&1 | tee -a fd-close-observer.log
           echo "=== failed callee unmap does not publish or consume the response ===" | tee -a fd-close-observer.log
           timeout 60s cargo test --bin kernel --no-default-features failed_callee_unmap_does_not_publish_or_consume_the_response -- --nocapture 2>&1 | tee -a fd-close-observer.log
+          echo "=== caller stays blocked until callee unmap commits ===" | tee -a fd-close-observer.log
+          timeout 60s cargo test --bin kernel --no-default-features caller_stays_blocked_until_callee_unmap_commits -- --nocapture 2>&1 | tee -a fd-close-observer.log
+          echo "=== failed callee unmap preserves request for retry ===" | tee -a fd-close-observer.log
+          timeout 60s cargo test --bin kernel --no-default-features failed_callee_unmap_preserves_request_for_retry -- --nocapture 2>&1 | tee -a fd-close-observer.log
+          echo "=== fmap grants cannot be forcibly unpinned by UserScheme munmap ===" | tee -a fd-close-observer.log
+          timeout 60s cargo test --bin kernel --no-default-features munmap_cannot_force_unpin_a_fmap_grant_still_borrowed_elsewhere -- --nocapture 2>&1 | tee -a fd-close-observer.log
           echo "=== real SchemeList removal with an in-flight UserScheme operation ===" | tee -a fd-close-observer.log
           timeout 60s cargo test --bin kernel --no-default-features scheme_list_remove_defers_cleanup_until_inflight_operation_releases_arc -- --nocapture 2>&1 | tee -a fd-close-observer.log
           echo "=== final UserInner Arc drop closes pending descriptors ===" | tee -a fd-close-observer.log

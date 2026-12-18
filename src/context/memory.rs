@@ -132,17 +132,7 @@ impl UnmapResult {
         if let Some((address_space, span)) = self.external_unpin.take() {
             let mut guard = address_space.acquire_write(token.downgrade());
 
-            for (_, grant) in guard.grants.conflicts_mut(span) {
-                if let Provider::FmapBorrowed {
-                    ref mut pin_refcount,
-                    ..
-                } = grant.provider
-                {
-                    *pin_refcount = pin_refcount
-                        .checked_sub(1)
-                        .expect("fmap pinning code is wrong");
-                }
-            }
+            guard.grants.unpin_fmap_borrowed(span);
         }
 
         let Some(GrantFileRef {
@@ -752,11 +742,8 @@ impl AddrSpace {
         unpin: bool,
     ) -> Result<()> {
         for (_, info) in this_grants.conflicts(requested_span) {
-            if info.is_pinned() && !unpin {
-                return Err(Error::new(EBUSY));
-            }
             if !info.can_extract(unpin) {
-                return Err(Error::new(EINVAL));
+                return Err(Error::new(if info.is_pinned() { EBUSY } else { EINVAL }));
             }
         }
         Ok(())
@@ -780,10 +767,8 @@ impl AddrSpace {
             grants
                 .conflicts(span)
                 .map(|(base, info)| {
-                    if info.is_pinned() && !unpin {
-                        Err(Error::new(EBUSY))
-                    } else if !info.can_extract(unpin) {
-                        Err(Error::new(EINVAL))
+                    if !info.can_extract(unpin) {
+                        Err(Error::new(if info.is_pinned() { EBUSY } else { EINVAL }))
                     } else {
                         Ok(PageSpan::new(base, info.page_count))
                     }
@@ -1179,6 +1164,25 @@ impl UserGrants {
             .range_mut(start_span.base..)
             .take_while(move |(base, info)| PageSpan::new(**base, info.page_count).intersects(span))
             .map(|(base, info)| (*base, info))
+    }
+
+    /// Release one external borrow from each overlapping fmap-backed grant.
+    ///
+    /// A FmapBorrowed grant cannot be forcibly unpinned by munmap: other address
+    /// spaces may still hold External grants that depend on it. Their unmap
+    /// notifications call this method when those borrowers relinquish the span.
+    fn unpin_fmap_borrowed(&mut self, span: PageSpan) {
+        for (_, grant) in self.conflicts_mut(span) {
+            if let Provider::FmapBorrowed {
+                ref mut pin_refcount,
+                ..
+            } = grant.provider
+            {
+                *pin_refcount = pin_refcount
+                    .checked_sub(1)
+                    .expect("fmap pinning code is wrong");
+            }
+        }
     }
     /// Return a free region with the specified size
     // TODO: Alignment (x86_64: 4 KiB, 2 MiB, or 1 GiB).
@@ -1827,12 +1831,10 @@ impl Grant {
                 return Err(Error::new(EPERM));
             }
 
-            if let Provider::FmapBorrowed {
-                ref mut pin_refcount,
-                ..
-            } = src_grant.provider
-            {
-                *pin_refcount += 1;
+            if let Provider::FmapBorrowed { pin_refcount, .. } = &src_grant.provider {
+                pin_refcount
+                    .checked_add(1)
+                    .ok_or(Error::new(ENOMEM))?;
             }
         }
 
@@ -1845,6 +1847,25 @@ impl Grant {
             warn!("Requested end page too far away from last grant");
             return Err(Error::new(EINVAL));
         }
+
+        // All range, permission and pin-overflow checks have passed. Acquire
+        // fmap pins before eager mapping: if the mapper runs out of page-table
+        // memory after installing some entries, retaining the source reference
+        // is safer than allowing those partial mappings to outlive their source.
+        // TODO: roll back partially installed eager mappings on ENOMEM so these
+        // pins can also be released on that failure path.
+        for (_, src_grant) in src_address_space.grants.conflicts_mut(src_span) {
+            if let Provider::FmapBorrowed {
+                ref mut pin_refcount,
+                ..
+            } = src_grant.provider
+            {
+                *pin_refcount = pin_refcount
+                    .checked_add(1)
+                    .expect("fmap pin count was validated before commit");
+            }
+        }
+
         if eager {
             for (i, page) in PageSpan::new(src_base, page_count)
                 .pages()
@@ -2404,14 +2425,20 @@ impl GrantInfo {
         )
     }
     pub fn can_extract(&self, unpin: bool) -> bool {
-        (!self.is_pinned() || unpin)
-            | matches!(
-                self.provider,
-                Provider::Allocated {
-                    phys_contiguous: true,
-                    ..
-                }
-            )
+        match &self.provider {
+            // A fmap-backed grant may be borrowed by other address spaces.
+            // The owner cannot ignore those references, even during final
+            // UserScheme munmap. Each borrower must first release its grant.
+            Provider::FmapBorrowed { pin_refcount, .. } => *pin_refcount == 0,
+            Provider::External {
+                is_pinned_userscheme_borrow,
+                ..
+            }
+            | Provider::AllocatedShared {
+                is_pinned_userscheme_borrow,
+            } => !*is_pinned_userscheme_borrow || unpin,
+            Provider::Allocated { .. } | Provider::PhysBorrowed { .. } => true,
+        }
     }
     pub fn unpin(&mut self) {
         if let Provider::External {
@@ -3432,6 +3459,65 @@ mod page_flags_width_tests {
 
         assert!(AddrSpace::validate_munmap_span(&grants, PageSpan::new(base, 1), true).is_ok());
         assert_eq!(grants.inner.len(), 1);
+    }
+
+    #[test]
+    fn munmap_cannot_force_unpin_a_fmap_grant_still_borrowed_elsewhere() {
+        use crate::{
+            context::file::{FileDescription, InternalFlags, KernelSchemeRef},
+            sync::{L6, RwLock},
+        };
+
+        let mut grants = UserGrants::new();
+        let base = Page::containing_address(VirtualAddress::new(PAGE_SIZE * 8));
+        let span = PageSpan::new(base, 1);
+        let description = Arc::new(RwLock::<L6, _>::new(FileDescription {
+            offset: 0,
+            scheme_ref: KernelSchemeRef::Global(syscall::data::GlobalSchemes::Time),
+            number: 0,
+            flags: 0,
+            internal_flags: InternalFlags::empty(),
+        }));
+        grants.insert(test_grant(
+            base,
+            GrantInfo {
+                page_count: 1,
+                flags: PageFlags::<RmmA>::new(),
+                mapped: false,
+                provider: Provider::FmapBorrowed {
+                    file_ref: GrantFileRef {
+                        description: Arc::clone(&description),
+                        base_offset: 0,
+                    },
+                    pin_refcount: 1,
+                },
+            },
+        ));
+
+        // UserScheme teardown uses unpin=true for its own temporary grants,
+        // but it must not override a real cross-address-space fmap borrow.
+        assert_eq!(
+            AddrSpace::validate_munmap_span(&grants, span, true).unwrap_err(),
+            Error::new(EBUSY)
+        );
+        assert!(grants.contains(base).is_some());
+        assert_eq!(Arc::strong_count(&description), 2);
+
+        // The external borrower releases its reference. The same grant can
+        // now be removed without violating the pin invariant.
+        grants.unpin_fmap_borrowed(span);
+        let (_, info) = grants.contains(base).expect("grant remains registered");
+        assert!(!info.is_pinned());
+        assert!(info.can_extract(true));
+
+        let released = grants.remove_containing(base).expect("unpin permits removal");
+        drop(released);
+        assert!(grants.is_empty());
+        assert_eq!(
+            Arc::strong_count(&description),
+            1,
+            "the grant registry owns the fmap description until successful removal"
+        );
     }
 
     fn allocated_grant_info(flags: PageFlags<RmmA>) -> GrantInfo {

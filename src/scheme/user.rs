@@ -2809,6 +2809,224 @@ mod fd_metadata_tests {
     }
 
     #[test]
+    fn caller_stays_blocked_until_callee_unmap_commits() {
+        use std::sync::{Arc as StdArc, Barrier};
+
+        close_observer::install_mock_percpu();
+        let mut token = unsafe { CleanLockToken::new() };
+        let caller = Arc::new(crate::context::ContextLock::new(
+            crate::context::context::Context::new_test_context(),
+        ));
+        unsafe {
+            caller.write_arc().status = crate::context::Status::Blocked;
+        }
+
+        let scheme_id = GlobalSchemes::Time.scheme_id();
+        let inner = Arc::new(UserInner::new(
+            scheme_id,
+            scheme_id,
+            alloc::sync::Weak::new(),
+        ));
+        let expected_span = PageSpan::new(
+            crate::memory::Page::containing_address(crate::memory::VirtualAddress::new(
+                crate::memory::PAGE_SIZE * 3,
+            )),
+            1,
+        );
+        let tag = {
+            let mut states = inner.states.lock(token.token());
+            let tag = states.insert(State::Waiting {
+                context: Arc::downgrade(&caller),
+                fds: Vec::new(),
+                callee_responsible: expected_span,
+                canceling: false,
+            });
+            u32::try_from(tag).expect("request tag fits the UserScheme ABI")
+        };
+
+        let unmap_entered = StdArc::new(Barrier::new(2));
+        let allow_unmap_commit = StdArc::new(Barrier::new(2));
+        let worker_inner = Arc::clone(&inner);
+        let worker_entered = StdArc::clone(&unmap_entered);
+        let worker_commit = StdArc::clone(&allow_unmap_commit);
+        let worker = std::thread::spawn(move || {
+            close_observer::install_mock_percpu();
+            let mut worker_token = unsafe { CleanLockToken::new() };
+
+            worker_inner.respond_with_unmap(
+                tag,
+                Response::Regular(Ok(42), 0, false),
+                &mut worker_token,
+                move |span, _token| {
+                    assert_eq!(span.base, expected_span.base);
+                    assert_eq!(span.count, expected_span.count);
+                    worker_entered.wait();
+                    worker_commit.wait();
+                    Ok(UnmapVec::new())
+                },
+            )
+        });
+
+        // The responder has claimed the request and entered its unmap phase.
+        // This barrier makes the otherwise narrow publication window stable.
+        unmap_entered.wait();
+        {
+            let states = inner.states.lock(token.token());
+            assert!(
+                matches!(
+                    states.get(tag as usize),
+                    Some(State::Responding { callee_responsible, .. })
+                        if callee_responsible.base == expected_span.base
+                            && callee_responsible.count == expected_span.count
+                ),
+                "the request must remain Responding throughout callee unmap"
+            );
+        }
+        assert!(
+            matches!(
+                caller.read(token.token()).status,
+                crate::context::Status::Blocked
+            ),
+            "the caller must not be made runnable before unmap commits"
+        );
+
+        allow_unmap_commit.wait();
+        worker
+            .join()
+            .expect("response worker must complete")
+            .expect("successful unmap must publish the response");
+
+        assert!(
+            matches!(
+                caller.read(token.token()).status,
+                crate::context::Status::Runnable
+            ),
+            "the caller becomes runnable only after the response is published"
+        );
+        {
+            let states = inner.states.lock(token.token());
+            assert!(matches!(
+                states.get(tag as usize),
+                Some(State::Responded(Response::Regular(Ok(42), 0, false)))
+            ));
+        }
+
+        match Arc::try_unwrap(inner) {
+            Ok(inner) => inner.into_drop(&mut token),
+            Err(_) => panic!("test must own the final UserInner reference"),
+        }
+        drop(caller);
+    }
+
+    #[test]
+    fn failed_callee_unmap_preserves_request_for_retry() {
+        close_observer::install_mock_percpu();
+        let mut token = unsafe { CleanLockToken::new() };
+        let description = time_description(&mut token);
+        let _observer = close_observer::watch(&description);
+        let caller = Arc::new(crate::context::ContextLock::new(
+            crate::context::context::Context::new_test_context(),
+        ));
+        unsafe {
+            caller.write_arc().status = crate::context::Status::Blocked;
+        }
+
+        let scheme_id = GlobalSchemes::Time.scheme_id();
+        let inner = UserInner::new(scheme_id, scheme_id, alloc::sync::Weak::new());
+        let expected_span = PageSpan::new(
+            crate::memory::Page::containing_address(crate::memory::VirtualAddress::new(
+                crate::memory::PAGE_SIZE * 5,
+            )),
+            1,
+        );
+        let tag = {
+            let mut states = inner.states.lock(token.token());
+            let tag = states.insert(State::Waiting {
+                context: Arc::downgrade(&caller),
+                fds: alloc::vec![Arc::clone(&description)],
+                callee_responsible: expected_span,
+                canceling: false,
+            });
+            u32::try_from(tag).expect("request tag fits the UserScheme ABI")
+        };
+
+        let error = inner.respond_with_unmap(
+            tag,
+            Response::Regular(Err(Error::new(syscall::EBUSY)), 0, false),
+            &mut token,
+            |span, _token| {
+                assert_eq!(span.base, expected_span.base);
+                assert_eq!(span.count, expected_span.count);
+                Err(Error::new(syscall::EBUSY))
+            },
+        );
+        assert_eq!(error, Err(Error::new(syscall::EBUSY)));
+
+        {
+            let states = inner.states.lock(token.token());
+            match states.get(tag as usize) {
+                Some(State::Waiting {
+                    fds,
+                    callee_responsible,
+                    canceling: false,
+                    ..
+                }) => {
+                    assert_eq!(fds.len(), 1, "the original descriptors stay owned");
+                    assert_eq!(Arc::as_ptr(&fds[0]), Arc::as_ptr(&description));
+                    assert_eq!(callee_responsible.base, expected_span.base);
+                    assert_eq!(callee_responsible.count, expected_span.count);
+                }
+                _ => panic!("failed unmap must restore the original Waiting state"),
+            }
+        }
+        assert!(
+            matches!(
+                caller.read(token.token()).status,
+                crate::context::Status::Blocked
+            ),
+            "failed unmap must not wake the caller"
+        );
+        assert_eq!(
+            close_observer::snapshot(),
+            (0, 0, 0, 0, 0, 0),
+            "a regular rejected response must not consume the waiting descriptor"
+        );
+
+        // Once the backing grant becomes unpinned, the same request can retry.
+        inner
+            .respond_with_unmap(
+                tag,
+                Response::Regular(Ok(84), 0, false),
+                &mut token,
+                |span, _token| {
+                    assert_eq!(span.base, expected_span.base);
+                    assert_eq!(span.count, expected_span.count);
+                    Ok(UnmapVec::new())
+                },
+            )
+            .expect("retry after the grant becomes releasable");
+
+        assert!(
+            matches!(
+                caller.read(token.token()).status,
+                crate::context::Status::Runnable
+            )
+        );
+        assert!(matches!(
+            inner.states.lock(token.token()).get(tag as usize),
+            Some(State::Responded(Response::Regular(Ok(84), 0, false)))
+        ));
+        assert_eq!(close_observer::snapshot(), (1, 1, 1, 2, 0, 0));
+
+        inner.into_drop(&mut token);
+        drop(caller);
+        FileDescriptor { description }
+            .close(&mut token)
+            .expect("close the final descriptor owner");
+        assert_eq!(close_observer::snapshot(), (2, 2, 2, 1, 1, 1));
+    }
+
+    #[test]
     fn scheme_list_remove_defers_cleanup_until_inflight_operation_releases_arc() {
         use std::sync::{Arc as StdArc, Barrier};
 
