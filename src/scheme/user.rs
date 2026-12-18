@@ -1012,7 +1012,27 @@ impl UserInner {
         }
         Ok(())
     }
-    fn respond(&self, tag: u32, mut response: Response, token: &mut CleanLockToken) -> Result<()> {
+    fn respond(&self, tag: u32, response: Response, token: &mut CleanLockToken) -> Result<()> {
+        self.respond_with_unmap(tag, response, token, |span, token| {
+            match self.handler_addr_space(token) {
+                Some(addr_space) => addr_space.munmap(span, true, token),
+                None => Err(Error::new(ESRCH)),
+            }
+        })
+    }
+
+    /// Runs a UserScheme response with an injectable callee-unmap operation.
+    ///
+    /// Production callers use `respond`, which supplies the real address-space
+    /// unmap. Keeping the operation injectable lets host tests control the
+    /// commit window and deterministically exercise failure/retry behavior.
+    fn respond_with_unmap(
+        &self,
+        tag: u32,
+        mut response: Response,
+        token: &mut CleanLockToken,
+        unmap: impl FnOnce(PageSpan, &mut CleanLockToken) -> Result<UnmapVec>,
+    ) -> Result<()> {
         // Upgrade before beginning the unmap phase, matching the previous
         // liveness contract: a live caller remains strongly owned until the
         // response is either published or rejected.
@@ -1079,10 +1099,7 @@ impl UserInner {
         // mappings have been successfully removed. The Responding state keeps
         // the request claimed while the state-table lock is released.
         if !callee_responsible.is_empty() {
-            let unmap_result = match self.handler_addr_space(token) {
-                Some(addr_space) => addr_space.munmap(callee_responsible, true, token),
-                None => Err(Error::new(ESRCH)),
-            };
+            let unmap_result = unmap(callee_responsible, token);
 
             match unmap_result {
                 Ok(unmapped) => handle_notify_files(unmapped, token),
@@ -2420,7 +2437,7 @@ fn current_uid_gid(token: &mut CleanLockToken) -> [u32; 2] {
 mod fd_metadata_tests {
     use super::{
         metadata_to_usize, parse_scheme_socket_call, BorrowedHtBuf, EventFlags, Response,
-        SchemeSocketCall, State, UserInner, DANGLING,
+        Error, SchemeSocketCall, State, UnmapVec, UserInner, DANGLING,
     };
     use crate::{
         context::{
