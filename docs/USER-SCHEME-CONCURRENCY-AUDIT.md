@@ -102,6 +102,30 @@ hypothesis: consuming a `PageSpan` does not consume grant ownership. The
 remaining missing evidence is a live address-space test that coordinates
 caller wakeup, an injected unmap failure, and final address-space reclamation.
 
+## Exclusive descriptor reception
+
+The outbound syscall path already checked `CallFlags::FD_EXCLUSIVE`. The
+receive side was asymmetric: legacy UserScheme `ObtainFd` translated the
+flag into `FobtainFdFlags::EXCLUSIVE` but ignored it; UserScheme v2
+`Recvfd` and Pipe `fdread` also inserted returned descriptors without a
+kernel-side ownership check.
+
+`context::context::accept_exclusive_fd_batch` now centralizes the predicate:
+every description must have exactly one strong owner at the transfer boundary.
+A shared batch is consumed, each transferred reference is closed, and the
+operation returns `EBUSY`. The check is applied to legacy `ObtainFd`,
+UserScheme v2 `Recvfd`, and Pipe `fdread` when inserting into the upper
+descriptor table. Non-exclusive receive paths are unchanged.
+
+The syscall-level regressions exercise this shared helper through its wrapper:
+one verifies that a shared batch is rejected and all transferred references
+are disposed of; another verifies that a uniquely owned descriptor is accepted.
+These are helper/ownership tests, not full user-process protocol tests for each
+scheme receive path.
+
+The other legacy `FobtainFdFlags` (`MANUAL_FD`, `UPPER_TBL`, and
+`CLOEXEC`) were not altered and still need a separate ABI/ownership review.
+
 ## Validation coverage
 
 The CI workflow

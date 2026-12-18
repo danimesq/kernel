@@ -276,16 +276,7 @@ fn accept_exclusive_fd_batch(
     descriptions: Vec<Arc<LockedFileDescription>>,
     token: &mut CleanLockToken,
 ) -> Result<Vec<Arc<LockedFileDescription>>> {
-    if descriptions
-        .iter()
-        .any(|description| Arc::strong_count(description) > 1)
-    {
-        // The batch has already been moved or cloned into this call. An
-        // exclusive-send rejection must dispose of every submitted reference.
-        context::context::close_descriptions(descriptions, token);
-        return Err(Error::new(EBUSY));
-    }
-    Ok(descriptions)
+    context::context::accept_exclusive_fd_batch(descriptions, token)
 }
 
 fn call_normal(
@@ -725,6 +716,23 @@ mod fd_ownership_tests {
             .close(&mut token)
             .expect("close final descriptor owner");
         assert_eq!(close_observer::snapshot(), (3, 3, 3, 1, 1, 1));
+    }
+
+    #[test]
+    fn fd_exclusive_accepts_a_uniquely_owned_descriptor() {
+        close_observer::install_mock_percpu();
+        let mut token = unsafe { CleanLockToken::new() };
+        let description = time_description(&mut token);
+
+        let accepted = accept_exclusive_fd_batch(alloc::vec![description], &mut token)
+            .expect("uniquely-owned descriptor batch must satisfy FD_EXCLUSIVE");
+        assert_eq!(accepted.len(), 1);
+
+        FileDescriptor {
+            description: accepted.into_iter().next().unwrap(),
+        }
+        .close(&mut token)
+        .expect("close accepted descriptor");
     }
 
     #[test]
