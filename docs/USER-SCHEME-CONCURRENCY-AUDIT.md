@@ -154,8 +154,26 @@ produced these results:
 The overall workflow gate on that run failed only because `rustfmt`
 requested a line wrap in the new scheme-removal test. That formatting was
 corrected in a subsequent commit, and `src/common/aligned_box.rs` was added
-to the workflow's formatting file list. The follow-up CI run is the
-authoritative validation for the cleaned-up branch.
+to the workflow's formatting file list.
+
+The authoritative follow-up is run `50218689912` (CI #215), on commit
+`95b467387bac713e38f04f21f1d099e320553ee5`. The complete workflow passed:
+
+- RMM host suite: 15 passed, including
+  `unmap_prunes_empty_tables_after_deep_mapping_failure`.
+- Focused FD ownership regressions: 3 passed; PipeScheme focused tests: 5
+  passed.
+- Kernel host suite: 48 passed, 0 failed, 1 isolated work-stealing test
+  filtered out. This includes the eager-borrow rollback and fmap pin
+  regressions.
+- Formatting, AArch32 syscall ABI, RMM target check/build, complete kernel
+  check, ELF link/metadata, and the final AArch32 gate all passed.
+- Cortex-A7 QEMU smoke observed both serial success markers, validated BSS
+  and `.data`, FDT and PL011, and exited only through the expected timeout
+  after remaining in WFI.
+
+This run validates the exact source commit above. A later docs-only commit
+must be checked separately if it changes the branch tip.
 
 ## Remaining integration limits
 
