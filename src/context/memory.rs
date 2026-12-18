@@ -3457,25 +3457,25 @@ mod page_flags_width_tests {
                 }
             },
             |frame| events.push(alloc::format!("release:{frame}")),
-            || events.push("flush".to_string()),
-            || events.push("unpin-source".to_string()),
+            || events.push(alloc::string::String::from("flush")),
+            || events.push(alloc::string::String::from("unpin-source")),
         );
 
-        assert_eq!(
-            events,
-            [
-                "release:99",
-                "unmap:0",
-                "release:10",
-                "unmap:1",
-                "unmap:2",
-                "release:12",
-                "flush",
-                "unpin-source",
-            ]
-        );
+        let expected: alloc::vec::Vec<alloc::string::String> = alloc::vec![
+            "release:99",
+            "unmap:0",
+            "release:10",
+            "unmap:1",
+            "unmap:2",
+            "release:12",
+            "flush",
+            "unpin-source",
+        ]
+        .into_iter()
+        .map(alloc::string::String::from)
+        .collect();
+        assert_eq!(events, expected);
     }
-    use super::*;
 
     fn test_grant(base: Page, info: GrantInfo) -> Grant {
         Grant { base, info }
