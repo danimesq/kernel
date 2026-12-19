@@ -1577,6 +1577,14 @@ mod tests {
         let mut waiting_context = Context::new_test_context();
         waiting_context.status = Status::Blocked;
         waiting_context.userspace = true;
+        // The close-observer mock CPU is thread-local, not registered in
+        // ALL_PERCPU_BLOCKS, so LogicalCpuSet::all() would be empty here.
+        let cpu_id = percpu.cpu_id;
+        waiting_context.sched_affinity = spin::Lazy::new(move || {
+            let affinity = crate::cpu_set::LogicalCpuSet::empty();
+            affinity.atomic_set(cpu_id);
+            affinity
+        });
         waiting_context.set_addr_space(Some(Arc::clone(&address_space)), token.downgrade());
         let waiting = Arc::new(ContextLock::new(waiting_context));
         let context_ref = ContextRef(Arc::clone(&waiting));
@@ -1621,9 +1629,7 @@ mod tests {
         // scheduler is available before candidate selection.
         {
             let mut probe_token = unsafe { CleanLockToken::new() };
-            let address_space_guard = address_space
-                .inner
-                .try_read(probe_token.token());
+            let address_space_guard = address_space.inner.try_read(probe_token.token());
             assert!(
                 address_space_guard.is_some(),
                 "the waiter's address-space lock must be readable before selection"
@@ -1660,10 +1666,8 @@ mod tests {
                 drop(guard);
             }
             NextContextResult::Other(guard, None) => {
-                let selected_waiter = Arc::ptr_eq(
-                    &waiting,
-                    ArcContextLockWriteGuard::rwlock(&guard),
-                );
+                let selected_waiter =
+                    Arc::ptr_eq(&waiting, ArcContextLockWriteGuard::rwlock(&guard));
                 panic!(
                     "scheduler selected Other(waiter={selected_waiter}) without an AddrSpace guard"
                 );
