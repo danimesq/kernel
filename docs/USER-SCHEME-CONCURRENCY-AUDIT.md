@@ -181,39 +181,38 @@ must be checked separately if it changes the branch tip.
 
 ## Remaining integration limits
 
-1. **Live scheduler/address-space interleaving:** `caller_stays_blocked_until_callee_unmap_commits`
-   uses deterministic barriers around the real response state transition and
-   a real `ContextLock`. It proves the caller stays blocked while the
-   unmap operation is pending and becomes runnable only after publication.
-   The unmap callback is injected, however; this is not a multi-CPU scheduler
-   test and does not create a live `AddrSpaceWrapper` mapping.
+1. **Scheduler/address-space handoff:** `caller_stays_blocked_until_callee_unmap_commits`
+   still uses deterministic barriers around the real response state transition
+   and a real `ContextLock`; its unmap callback is injected. The new
+   `wakeup_is_enqueued_and_selected_with_its_real_address_space` test exercises
+   `unblock_context`, the production wakeup-queue drain, the real scheduler
+   candidate-selection path, and acquisition of the selected context's live
+   `AddrSpaceWrapper`. This is a single-CPU host scheduler test: it does not
+   execute the architecture context switch or claim multi-CPU hardware coverage.
 2. **Transactional unmap failure and retry:** `failed_callee_unmap_preserves_request_for_retry`
-   injects `EBUSY` at the response's unmap boundary, confirms the original
-   `Waiting` state, descriptor vector and `PageSpan` survive, and retries
-   successfully. Separately,
-   `munmap_cannot_force_unpin_a_fmap_grant_still_borrowed_elsewhere`
-   exercises the real `GrantInfo`/`UserGrants` preflight and ownership:
-   a pinned `FmapBorrowed` grant rejects even `unpin = true`, remains in the
-   registry, and becomes removable only after the borrower releases its pin.
-   The RMM regression `unmap_prunes_empty_tables_after_deep_mapping_failure`
-   now injects a page-table allocation failure in the emulated architecture
-   and verifies that partially created empty tables are freed. The new
-   `live_addrspace_fmap_borrow_rejects_unmap_until_borrower_releases_frame`
-   test now drives a successful `Grant::borrow` through real host-emulated
-   address spaces, observes the physical frame refcounts, and checks that the
-   external-unpin and kfunmap dispatch counters each advance exactly once.
-   It does not yet inject a page-table allocation failure through
-   `Grant::borrow`; the combined eager-map rollback integration remains
-   outstanding.
+   verifies the response state machine's injected `EBUSY` retry boundary.
+   Separately, `live_addrspace_fmap_borrow_rejects_unmap_until_borrower_releases_frame`
+   now creates real source, callee and borrower address spaces. It verifies
+   that a live fmap pin makes the callee's real `munmap` return `EBUSY`
+   without removing the grant, PTE or frame reference; releasing the borrower
+   clears that pin once, after which the same callee unmap succeeds.
+   The same test injects a real `PageMapper` allocation failure through
+   `TheFrameAllocator` while `Grant::borrow` is installing page tables. It
+   checks that the failed destination grant and PTE are absent, the acquired
+   frame reference and fmap pin are released, and intermediate page-table
+   frames return to the allocator. The successful retry then verifies
+   exactly-once external-unpin and successful kfunmap callback delivery.
 3. **Hardware concurrency:** the races use host `std::thread` instances
-   contending on the actual kernel state lock and response method. They are
-   not a multi-CPU kernel scheduler test.
+   contending on the actual kernel state lock and response method. The new
+   scheduler test covers real queue selection on the host, not a multi-CPU
+   kernel scheduler run.
 4. **QEMU scope:** the ARMv7 run is a boot smoke test for entry, memory
    initialization, FDT, and serial output. It does not exercise UserScheme FD
    transfers in QEMU.
 
-Do not describe the remaining live-scheduler and live-page-table scenarios as
-covered until those corresponding tests exist and pass.
+The host tests now cover the real page-table rollback and scheduler-selection
+paths. Do not describe them as an end-to-end multi-CPU context switch: that
+hardware-level integration remains outside this test coverage.
 
 
 ## Deferred final-owner cleanup follow-up
@@ -300,11 +299,12 @@ now observes real page-table installation/removal, frame refcounts
 `One -> Shared(2) -> Shared(3) -> Shared(2) -> One -> reclaimed`, and
 restoration of the free-frame count to its pre-test value. The real external
 unpin result is consumed exactly once, and the callee's `UnmapResult` invokes
-kfunmap exactly once. That test uses `GlobalSchemes::Memory`, whose default
-kfunmap implementation returns `EOPNOTSUPP`; it proves exactly-once dispatch,
-not a successful scheme-specific funmap implementation. The address-space
-and page-table paths are real kernel code backed by the host `EmulateArch`
-backend; hardware scheduler interleaving is not covered.
+kfunmap exactly once. The test scheme used here returns success and records
+the file number, offset, size and `NEEDS_SYNC` flag, so it covers the complete
+callback path rather than only dispatch into the default `EOPNOTSUPP`
+implementation. The address-space and page-table paths are real kernel code
+backed by the host `EmulateArch` backend; scheduler selection is covered by
+a separate single-CPU host test, not by a hardware context switch.
 
 `CaptureGuard::Drop` and `BorrowedHtBuf::Drop` no longer manufacture
 `CleanLockToken` instances. Both transfer their cleanup to
@@ -364,12 +364,15 @@ callbacks. The RMM test
 `unmap_prunes_empty_tables_after_deep_mapping_failure` separately exercises
 the real `PageMapper` using an emulated architecture and an allocator that
 fails after creating intermediate tables; it verifies that the empty table
-frames are reclaimed. A combined kernel test that drives this allocation
-failure through `Grant::borrow` and observes the resulting address-space
-frame references is still outstanding. The matching external-unmap path uses
-the same `UserGrants` helper to release one pin per overlapping fmap grant.
-The grant-registry regression verifies that a rejected unmap keeps the grant
-and file reference registered until the borrower releases its pin.
+frames are reclaimed. The live address-space integration now drives this same failure through
+`Grant::borrow` using a thread-local failure point in the kernel's actual
+`TheFrameAllocator`. The test allows intermediate page-table allocations,
+fails a later request, and verifies destination PTE/grant rollback, restored
+source pin count, restored physical-frame reference count and reclaimed
+page-table frames. The matching external-unmap path uses the same
+`UserGrants` helper to release one pin per overlapping fmap grant. The
+grant-registry regression verifies that a rejected unmap keeps the grant and
+file reference registered until the borrower releases its pin.
 
 ## Response interleaving and retry coverage
 
@@ -409,15 +412,31 @@ The exercised ownership sequence is:
    carries the external-unpin operation back to the callee. Consuming that
    result clears the pin exactly once and reduces the frame count to
    `Shared(2)`.
-6. Retrying the callee unmap now succeeds. Its PTE is removed, the borrower
-   PTE is absent, the source mapping remains, and the frame count returns to
-   `One`. The associated `UnmapResult` invokes kfunmap once. The test uses
-   `GlobalSchemes::Memory`, whose default kfunmap returns `EOPNOTSUPP`;
-   the test asserts that result and the single dispatch rather than implying
-   that a scheme-specific funmap callback succeeded.
-7. The source then unmaps its final grant. The frame's `PageInfo` disappears,
-   all three address spaces are explicitly destroyed, and the allocator's
-   free-frame count returns to the value observed before setup.
+6. Before the successful borrow, the same test injects a page-table allocation
+   failure after intermediate tables have been allocated. The failed
+   `Grant::borrow` leaves no destination PTE or grant, releases the acquired
+   source frame reference and fmap pin, and returns the page-table frames.
+7. The callee again attempts `munmap(..., unpin = true)` while the external
+   borrower still holds the pin. The real preflight returns `EBUSY`; the
+   callee grant and PTE remain intact, and the frame count remains
+   `Shared(3)`.
+8. The borrower unmaps its real `External` grant. Its `UnmapResult` carries
+   the external-unpin operation back to the callee. Consuming that result
+   clears the pin exactly once and reduces the frame count to `Shared(2)`.
+9. Retrying the callee unmap succeeds. Its PTE is removed, the borrower PTE
+   is absent, the source mapping remains, and the frame count returns to
+   `One`. The associated `UnmapResult` invokes a successful kfunmap callback
+   exactly once and verifies its file number, byte offset, size and
+   `NEEDS_SYNC` flag.
+10. The source then unmaps its final grant. The frame's `PageInfo` disappears,
+    all three address spaces are explicitly destroyed, and the allocator's
+    free-frame count returns to the value observed before setup.
+
+The scheduler regression separately uses a real waiting `ContextLock` and
+`AddrSpaceWrapper`: `unblock_context` publishes it into the local wakeup list,
+the production queue-drain code pushes it onto the scheduler run queue, and
+`select_next_context` selects it while acquiring its address-space read
+guard. The test does not call the architecture context-switch assembly.
 
 CI run [#222](https://github.com/danimesq/kernel/actions/runs/50516799588)
 validated implementation commit
