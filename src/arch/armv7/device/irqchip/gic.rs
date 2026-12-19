@@ -264,18 +264,31 @@ impl InterruptController for GicV2 {
         write32(distributor, GICD_CTLR, 0x3);
 
         let start = *irq_idx;
-        let count = irq_count as usize;
-        for hwirq in 0..count {
-            if start + hwirq >= irq_desc.len() {
-                break;
-            }
-            irq_desc[start + hwirq].basic.ic_idx = ic_idx;
-            irq_desc[start + hwirq].basic.ic_irq = hwirq as u32;
-            irq_desc[start + hwirq].basic.used = true;
+        if start > irq_desc.len() {
+            return Err(Error::new(EINVAL));
         }
-        self.irq_range = (start, (start + count).min(irq_desc.len()));
+
+        // Clip the hardware range to the remaining virtual descriptors before
+        // computing any index. This keeps even a corrupted starting index from
+        // overflowing or indexing outside the descriptor table.
+        let count = (irq_count as usize).min(irq_desc.len() - start);
+        let end = start
+            .checked_add(count)
+            .ok_or_else(|| Error::new(EINVAL))?;
+        for hwirq in 0..count {
+            let virq = start
+                .checked_add(hwirq)
+                .ok_or_else(|| Error::new(EINVAL))?;
+            let desc = irq_desc
+                .get_mut(virq)
+                .ok_or_else(|| Error::new(EINVAL))?;
+            desc.basic.ic_idx = ic_idx;
+            desc.basic.ic_irq = hwirq as u32;
+            desc.basic.used = true;
+        }
+        self.irq_range = (start, end);
         IRQ_BASE.store(start, Ordering::Release);
-        *irq_idx = self.irq_range.1;
+        *irq_idx = end;
 
         init_current_cpu()?;
         info!(
@@ -330,6 +343,9 @@ impl InterruptController for GicV2 {
             _ => return Err(Error::new(EINVAL)),
         };
         let distributor = GICD_BASE.load(Ordering::Acquire);
+        if distributor == 0 {
+            return Err(Error::new(EINVAL));
+        }
         let offset = GICD_ICFGR + (hwirq / 16) * 4;
         let shift = (hwirq % 16) * 2;
         let mut value = read32(distributor, offset);
@@ -351,13 +367,22 @@ impl InterruptController for GicV2 {
         if hwirq >= IRQ_COUNT.load(Ordering::Acquire) as u32 {
             return Err(Error::new(EINVAL));
         }
-        Ok(self.irq_range.0 + hwirq as usize)
+        self.irq_range
+            .0
+            .checked_add(hwirq as usize)
+            .filter(|virq| *virq < self.irq_range.1)
+            .ok_or_else(|| Error::new(EINVAL))
     }
 
     fn irq_to_virq(&self, hwirq: u32) -> Option<usize> {
         let hwirq = hwirq & 0x3FF;
-        (hwirq < IRQ_COUNT.load(Ordering::Acquire) as u32)
-            .then_some(self.irq_range.0 + hwirq as usize)
+        if hwirq >= IRQ_COUNT.load(Ordering::Acquire) as u32 {
+            return None;
+        }
+        self.irq_range
+            .0
+            .checked_add(hwirq as usize)
+            .filter(|virq| *virq < self.irq_range.1)
     }
 }
 
