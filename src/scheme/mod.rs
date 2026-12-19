@@ -483,7 +483,7 @@ impl KernelScheme for SchemeList {
 
 #[cfg(test)]
 #[derive(Debug)]
-pub(crate) struct TestKfunmapScheme {
+pub struct TestKfunmapScheme {
     calls: AtomicUsize,
     number: AtomicUsize,
     offset: AtomicUsize,
