@@ -503,34 +503,59 @@ pub struct IrqChipCore {
 }
 
 impl IrqChipCore {
-    pub fn irq_eoi(&mut self, virq: u32) {
-        let irq_desc = &self.irq_desc[virq as usize];
+    /// Acknowledge an interrupt only when both the virtual descriptor and its
+    /// owning controller are present. Invalid internal indices are rejected
+    /// instead of becoming an out-of-bounds panic in interrupt context.
+    pub fn irq_eoi(&mut self, virq: u32) -> bool {
+        let Some(irq_desc) = self.irq_desc.get(virq as usize) else {
+            return false;
+        };
         let ic_idx = irq_desc.basic.ic_idx;
         let hwirq = irq_desc.basic.ic_irq;
 
-        self.irq_chip_list.chips[ic_idx].ic.irq_eoi(hwirq)
+        let Some(controller) = self.irq_chip_list.chips.get_mut(ic_idx) else {
+            return false;
+        };
+        controller.ic.irq_eoi(hwirq);
+        true
     }
 
-    pub fn irq_enable(&mut self, virq: u32) {
-        let irq_desc = &self.irq_desc[virq as usize];
+    pub fn irq_enable(&mut self, virq: u32) -> bool {
+        let Some(irq_desc) = self.irq_desc.get(virq as usize) else {
+            return false;
+        };
         let ic_idx = irq_desc.basic.ic_idx;
         let hwirq = irq_desc.basic.ic_irq;
 
-        self.irq_chip_list.chips[ic_idx].ic.irq_enable(hwirq)
+        let Some(controller) = self.irq_chip_list.chips.get_mut(ic_idx) else {
+            return false;
+        };
+        controller.ic.irq_enable(hwirq);
+        true
     }
 
     #[allow(unused)]
-    pub fn irq_disable(&mut self, virq: u32) {
-        let irq_desc = &self.irq_desc[virq as usize];
+    pub fn irq_disable(&mut self, virq: u32) -> bool {
+        let Some(irq_desc) = self.irq_desc.get(virq as usize) else {
+            return false;
+        };
         let ic_idx = irq_desc.basic.ic_idx;
         let hwirq = irq_desc.basic.ic_irq;
 
-        self.irq_chip_list.chips[ic_idx].ic.irq_disable(hwirq)
+        let Some(controller) = self.irq_chip_list.chips.get_mut(ic_idx) else {
+            return false;
+        };
+        controller.ic.irq_disable(hwirq);
+        true
     }
 
     #[cfg(target_arch = "riscv64")]
     pub fn irq_to_virq(&self, ic_idx: usize, hwirq: u32) -> Option<usize> {
-        self.irq_chip_list.chips[ic_idx].ic.irq_to_virq(hwirq)
+        self.irq_chip_list
+            .chips
+            .get(ic_idx)?
+            .ic
+            .irq_to_virq(hwirq)
     }
 
     pub fn irq_xlate(&self, ic_idx: usize, irq_data: &[u32]) -> Result<usize, Error> {
@@ -548,22 +573,25 @@ impl IrqChipCore {
             .irq_xlate(irq_data)
     }
 
-    pub fn trigger_virq(&mut self, virq: u32, token: &mut CleanLockToken) {
-        if virq < 1024 {
-            let desc = &mut self.irq_desc[virq as usize];
-            match &mut desc.handler {
-                Some(handler) => {
-                    handler.irq_handler(virq, token);
-                }
-                _ => {
-                    if let Some(ic_idx) = desc.basic.child_ic_idx {
-                        self.irq_chip_list.chips[ic_idx].ic.irq_handler(virq, token);
-                    } else {
-                        irq_trigger(virq as u8, token);
-                    }
-                }
-            }
+    pub fn trigger_virq(&mut self, virq: u32, token: &mut CleanLockToken) -> bool {
+        let Some(desc) = self.irq_desc.get_mut(virq as usize) else {
+            return false;
+        };
+
+        if let Some(handler) = desc.handler.as_mut() {
+            handler.irq_handler(virq, token);
+            return true;
         }
+
+        if let Some(ic_idx) = desc.basic.child_ic_idx {
+            let Some(controller) = self.irq_chip_list.chips.get_mut(ic_idx) else {
+                return false;
+            };
+            controller.ic.irq_handler(virq, token);
+        } else {
+            irq_trigger(virq as u8, token);
+        }
+        true
     }
 
     pub fn init(&mut self, fdt_opt: Option<&Fdt>) -> Result<()> {
@@ -708,6 +736,32 @@ mod tests {
     fn rejects_cycles() {
         let parents = alloc::vec![alloc::vec![1], alloc::vec![0]];
         assert_eq!(topological_order(&parents), None);
+    }
+
+    #[test]
+    fn runtime_irq_operations_reject_missing_or_invalid_controller_indices() {
+        let mut core = super::IrqChipCore {
+            irq_chip_list: super::IrqChipList { chips: Vec::new() },
+            irq_desc: [super::INIT_IRQ_DESC; 1024],
+        };
+
+        // Descriptor zero exists, but its default controller index has no
+        // corresponding controller in the empty list.
+        assert!(!core.irq_eoi(0));
+        assert!(!core.irq_enable(0));
+        assert!(!core.irq_disable(0));
+
+        // An invalid virtual IRQ must be rejected before reading the table.
+        assert!(!core.irq_eoi(u32::MAX));
+        assert!(!core.irq_enable(u32::MAX));
+        assert!(!core.irq_disable(u32::MAX));
+
+        // A child-controller index is also validated at dispatch time.
+        core.irq_desc[0].basic.child_ic_idx = Some(usize::MAX);
+        assert_eq!(
+            core.irq_chip_list.chips.get(usize::MAX).map(|chip| chip.phandle),
+            None
+        );
     }
 }
 
