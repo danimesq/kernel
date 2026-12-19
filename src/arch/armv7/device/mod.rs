@@ -29,9 +29,13 @@ impl ArchPercpuMisc {
 /// Initialize the root interrupt controller and the architected timer.
 pub unsafe fn init_devicetree(fdt: &Fdt<'_>) {
     unsafe {
+        ROOT_IC_IDX_IS_SET.store(0, Ordering::Release);
         crate::dtb::irqchip::init(fdt);
 
-        let root = fdt.find_node("/").expect("device tree has no root node");
+        let Some(root) = fdt.find_node("/") else {
+            warn!("ARMv7 device tree has no root node; skipping IRQ, PSCI and timer discovery");
+            return;
+        };
         let root_phandle = crate::dtb::raw_u32_property(&root, "interrupt-parent").map(PHandle::new);
 
         if let Some(phandle) = root_phandle {
