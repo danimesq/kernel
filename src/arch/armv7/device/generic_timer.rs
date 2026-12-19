@@ -58,9 +58,15 @@ pub unsafe fn init(fdt: &Fdt<'_>) {
         error!("failed to find the ARM timer interrupt parent");
         return;
     };
-    let Ok(virq) = (unsafe {
-        IRQ_CHIP.irq_chip_list.chips[ic_index].ic.irq_xlate(interrupt)
-    }) else {
+    let virq_result = unsafe {
+        IRQ_CHIP
+            .irq_chip_list
+            .chips
+            .get(ic_index)
+            .ok_or_else(|| Error::new(EINVAL))
+            .and_then(|controller| controller.ic.irq_xlate(interrupt))
+    };
+    let Ok(virq) = virq_result else {
         error!("failed to translate ARM architected timer interrupt");
         return;
     };
