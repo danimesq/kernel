@@ -20,9 +20,8 @@ pub enum IrqCell {
 }
 
 pub trait InterruptController: InterruptHandler {
-    // TODO: replace this legacy Panic-mode FDT hook with a FallibleFdt-based
-    // contract before claiming the complete controller-initialization path is
-    // non-panicking. The graph discovery pass above is already NoPanic.
+    /// Legacy controller initialization hook retained for non-ARM backends.
+    /// ARMv7 dispatches through `irq_init_fallible` instead.
     fn irq_init(
         &mut self,
         fdt_opt: Option<&Fdt>,
@@ -30,6 +29,20 @@ pub trait InterruptController: InterruptHandler {
         ic_idx: usize,
         irq_idx: &mut usize,
     ) -> Result<()>;
+
+    /// Initialize a controller using the NoPanic parser contract.
+    ///
+    /// Backends must override this before they can participate in the ARMv7
+    /// device-tree initialization path.
+    fn irq_init_fallible(
+        &mut self,
+        _fdt_opt: Option<&FallibleFdt>,
+        _irq_desc: &mut [IrqDesc; 1024],
+        _ic_idx: usize,
+        _irq_idx: &mut usize,
+    ) -> Result<()> {
+        Err(Error::new(EINVAL))
+    }
     fn irq_ack(&mut self) -> u32;
     fn irq_eoi(&mut self, irq_num: u32);
     fn irq_enable(&mut self, irq_num: u32);
@@ -454,6 +467,7 @@ impl IrqChipList {
     fn init_inner3(
         &mut self,
         fdt_opt: Option<&Fdt>,
+        fallible_fdt_opt: Option<&FallibleFdt>,
         irq_desc: &mut [IrqDesc; 1024],
         order: Vec<usize>,
     ) -> Result<()> {
@@ -465,10 +479,19 @@ impl IrqChipList {
                     .chips
                     .get_mut(current_index)
                     .ok_or_else(|| irq_graph_error("topological IRQ order contains an invalid index"))?;
+
+                #[cfg(target_arch = "arm")]
+                current
+                    .ic
+                    .irq_init_fallible(fallible_fdt_opt, irq_desc, current_index, &mut irq_idx)
+                    .map_err(|_| irq_graph_error("fallible interrupt controller initialization failed"))?;
+
+                #[cfg(not(target_arch = "arm"))]
                 current
                     .ic
                     .irq_init(fdt_opt, irq_desc, current_index, &mut irq_idx)
                     .map_err(|_| irq_graph_error("interrupt controller initialization failed"))?;
+
                 current
                     .parents
                     .iter()
@@ -613,20 +636,27 @@ impl IrqChipCore {
         for (i, desc) in self.irq_desc.iter_mut().enumerate() {
             desc.basic.idx = i;
         }
-        if let Some(fdt) = fdt_opt {
-            let fallible_fdt = crate::dtb::fallible_global_dtb()
-                .ok_or_else(|| irq_graph_error("global FDT is unavailable"))?
-                .map_err(|_| irq_graph_error("global FDT header is malformed"))?;
-            self.irq_chip_list.init_inner1(&fallible_fdt)?;
 
-            // The graph discovery pass is NoPanic, but the legacy backend
-            // hook below still accepts the Panic-mode Fdt alias. Do not treat
-            // this walk as proof that backend initialization is fully safe.
-            let _ = fdt;
+        // Keep one NoPanic view of the immutable boot DTB for graph discovery
+        // and every ARMv7 controller backend. The legacy view is retained only
+        // for non-ARM architectures until their backends are migrated.
+        let fallible_fdt = if fdt_opt.is_some() {
+            Some(
+                crate::dtb::fallible_global_dtb()
+                    .ok_or_else(|| irq_graph_error("global FDT is unavailable"))?
+                    .map_err(|_| irq_graph_error("global FDT header is malformed"))?,
+            )
+        } else {
+            None
+        };
+
+        if let Some(fdt) = fallible_fdt.as_ref() {
+            self.irq_chip_list.init_inner1(fdt)?;
         }
+
         let order = self.irq_chip_list.init_inner2()?;
         self.irq_chip_list
-            .init_inner3(fdt_opt, &mut self.irq_desc, order)
+            .init_inner3(fdt_opt, fallible_fdt.as_ref(), &mut self.irq_desc, order)
     }
 
     pub fn phandle_to_ic_idx(&self, phandle: PHandle) -> Option<usize> {
