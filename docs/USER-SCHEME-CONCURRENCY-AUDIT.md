@@ -490,6 +490,29 @@ CI #232 predates the combined response/munmap/scheduler interleaving below.
 The later CI run for the integration commit must be used as the authoritative
 validation of that new test and its workflow wiring.
 
+CI run [#240](https://github.com/danimesq/kernel/actions/runs/50552575011)
+validated implementation/test commit
+`e774e2ab9d17152dfdedfc572469feb2b5585977` on 2026-12-19:
+
+- Rustfmt, the AArch32 syscall ABI check, RMM AArch32 check/build, full
+  AArch32 kernel check, ELF link/metadata validation, and Cortex-A7 QEMU smoke
+  boot all passed; the final workflow gate passed.
+- RMM host tests: 15 passed.
+- The focused UserScheme/FD ownership group passed, including the new combined
+  response + real callee munmap + scheduler handoff test (1 passed).
+- Live UserScheme fmap borrow/unmap integration passed.
+- PipeScheme focused tests: 5 passed.
+- Kernel host suite: 50 passed, 0 failed, with only the known isolated
+  `context::switch::tests::test_work_stealing` test filtered out.
+- QEMU printed the AArch32 entry, FDT + PL011, and BSS + .data success markers.
+
+CI #235 initially failed only because Rustfmt requested formatting changes in
+the new integration test/helper. Those exact formatting changes were committed
+in `a39bb9a0ddadde77b463d06f4181c50efa2f91ca` and
+`e774e2ab9d17152dfdedfc572469feb2b5585977`; CI #240 then passed on the
+corrected implementation commit above.
+
+
 **PR #13 is an incremental PR, not the final audit PR.** It merged the
 `audit/grant-borrow-rollback-wakeup-20261219` work into
 `audit/userscheme-concurrency-20261216` on 2026-12-19. It added real
