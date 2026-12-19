@@ -253,6 +253,7 @@ fn enqueue_woken_contexts(
     schedule_time: u128,
     prev_context_ptr: *const ContextLock,
     cur_context_ptr: *const ContextLock,
+    cur_context_guard: &mut Option<ArcContextLockWriteGuard>,
     token: &mut CleanLockToken,
 ) {
     {
@@ -397,7 +398,6 @@ fn enqueue_woken_contexts(
             }
         }
     }
-
 }
 
 // There's a separation between the sched context and current context: the former context is the
@@ -446,6 +446,7 @@ fn schedule(
         schedule_time,
         prev_context_ptr,
         cur_context_ptr,
+        &mut cur_context_guard,
         token,
     );
 
@@ -1580,7 +1581,7 @@ mod tests {
         let mut waiting_context = Context::new_test_context();
         waiting_context.status = Status::Blocked;
         waiting_context.userspace = true;
-        waiting_context.addr_space = Some(Arc::clone(&address_space));
+        waiting_context.set_addr_space(Some(Arc::clone(&address_space)), token.downgrade());
         let waiting = Arc::new(ContextLock::new(waiting_context));
         let context_ref = ContextRef(Arc::clone(&waiting));
         crate::context::contexts_mut(token.downgrade()).insert(context_ref.clone());
@@ -1603,6 +1604,7 @@ mod tests {
             1,
             current_ptr,
             current_ptr,
+            &mut current_guard,
             &mut token,
         );
 
