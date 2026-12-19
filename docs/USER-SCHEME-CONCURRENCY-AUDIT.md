@@ -98,9 +98,13 @@ length, zero initialization, writable elements, and the zero-length case.
   normal address-space reclamation.
 
 The source-level ownership question is therefore narrower than the original
-hypothesis: consuming a `PageSpan` does not consume grant ownership. The
-remaining missing evidence is a live address-space test that coordinates
-caller wakeup, an injected unmap failure, and final address-space reclamation.
+hypothesis: consuming a `PageSpan` does not consume grant ownership. The real
+address-space lifecycle is now covered by
+`live_addrspace_fmap_borrow_rejects_unmap_until_borrower_releases_frame`: it
+uses real grants and `Grant::borrow`, observes the real pinned-grant `EBUSY`
+failure, consumes the borrower's real external-unpin result, and retries the
+callee unmap successfully. This host-emulated address-space test does not
+exercise caller wakeup or a multi-CPU scheduler.
 
 ## Exclusive descriptor reception
 
@@ -193,9 +197,14 @@ must be checked separately if it changes the branch tip.
    registry, and becomes removable only after the borrower releases its pin.
    The RMM regression `unmap_prunes_empty_tables_after_deep_mapping_failure`
    now injects a page-table allocation failure in the emulated architecture
-   and verifies that partially created empty tables are freed. A combined
-   kernel `Grant::borrow`/live-`AddrSpace` test that observes frame refcounts
-   and exactly-once scheme notifications remains outstanding.
+   and verifies that partially created empty tables are freed. The new
+   `live_addrspace_fmap_borrow_rejects_unmap_until_borrower_releases_frame`
+   test now drives a successful `Grant::borrow` through real host-emulated
+   address spaces, observes the physical frame refcounts, and checks that the
+   external-unpin and kfunmap dispatch counters each advance exactly once.
+   It does not yet inject a page-table allocation failure through
+   `Grant::borrow`; the combined eager-map rollback integration remains
+   outstanding.
 3. **Hardware concurrency:** the races use host `std::thread` instances
    contending on the actual kernel state lock and response method. They are
    not a multi-CPU kernel scheduler test.
@@ -286,8 +295,16 @@ caller. It then retries the same request successfully. The separate
 `failed_callee_unmap_does_not_publish_or_consume_the_response` regression
 continues to cover the missing-handler `ESRCH` case.
 
-A live address-space test that observes page-table mutation, final frame
-reclamation and exactly-once scheme notifications is still required.
+`live_addrspace_fmap_borrow_rejects_unmap_until_borrower_releases_frame`
+now observes real page-table installation/removal, frame refcounts
+`One -> Shared(2) -> Shared(3) -> Shared(2) -> One -> reclaimed`, and
+restoration of the free-frame count to its pre-test value. The real external
+unpin result is consumed exactly once, and the callee's `UnmapResult` invokes
+kfunmap exactly once. That test uses `GlobalSchemes::Memory`, whose default
+kfunmap implementation returns `EOPNOTSUPP`; it proves exactly-once dispatch,
+not a successful scheme-specific funmap implementation. The address-space
+and page-table paths are real kernel code backed by the host `EmulateArch`
+backend; hardware scheduler interleaving is not covered.
 
 `CaptureGuard::Drop` and `BorrowedHtBuf::Drop` no longer manufacture
 `CleanLockToken` instances. Both transfer their cleanup to
@@ -363,3 +380,61 @@ The barrier test observes the caller's real context status while unmap is
 pending. The retry test injects a recoverable unmap error, checks that the
 request's original ownership is restored without waking the caller, and then
 completes the same request successfully.
+
+ 
+## Live AddrSpace fmap-borrow and unmap integration
+
+`live_addrspace_fmap_borrow_rejects_unmap_until_borrower_releases_frame`
+constructs three real `AddrSpaceWrapper` instances using the kernel's
+`AddrSpace::new`, `PageMapper`, grant registry, and `munmap` implementation.
+The host-only x86_64 test backend is `rmm::emulate::EmulateArch`, with a
+64 MiB emulated physical window and a stable host direct-map backing. The
+test does not construct synthetic `GrantInfo` or `PageInfo` objects.
+
+The exercised ownership sequence is:
+
+1. The source address space maps a real zeroed physical grant. Its
+   `PageInfo` starts at `RefCount::One`.
+2. `Grant::borrow_fmap` installs a real `FmapBorrowed` grant in the callee.
+   Both page tables translate the corresponding virtual pages to the same
+   physical frame; the frame count becomes `Shared(2)`.
+3. `Grant::borrow` maps that grant into a third borrower address space and
+   pins the callee's fmap grant. All three translations resolve to the same
+   physical frame and its count becomes `Shared(3)`.
+4. The callee attempts `munmap(..., unpin = true)` while the external
+   borrower still holds the pin. The real preflight returns `EBUSY`; the
+   callee grant remains registered and pinned, its PTE remains present, and
+   the frame count remains `Shared(3)`.
+5. The borrower unmaps its real `External` grant. Its real `UnmapResult`
+   carries the external-unpin operation back to the callee. Consuming that
+   result clears the pin exactly once and reduces the frame count to
+   `Shared(2)`.
+6. Retrying the callee unmap now succeeds. Its PTE is removed, the borrower
+   PTE is absent, the source mapping remains, and the frame count returns to
+   `One`. The associated `UnmapResult` invokes kfunmap once. The test uses
+   `GlobalSchemes::Memory`, whose default kfunmap returns `EOPNOTSUPP`;
+   the test asserts that result and the single dispatch rather than implying
+   that a scheme-specific funmap callback succeeded.
+7. The source then unmaps its final grant. The frame's `PageInfo` disappears,
+   all three address spaces are explicitly destroyed, and the allocator's
+   free-frame count returns to the value observed before setup.
+
+CI run [#222](https://github.com/danimesq/kernel/actions/runs/50516799588)
+validated implementation commit
+`32e3a32b6c3c9a3694f403b0fc6c75c9b17eccbd`:
+
+- Rustfmt, syscall ABI check, RMM AArch32 check/build, and all 15 RMM host
+  tests passed.
+- Focused FD ownership regressions passed.
+- The new integrated test passed both as a focused test (1/1) and inside the
+  complete kernel host suite (49 passed, 0 failed, 1 isolated
+  work-stealing test filtered out).
+- The complete AArch32 kernel check, ELF link, and ELF metadata validation
+  passed.
+- The Cortex-A7 QEMU smoke printed the AArch32 entry, FDT + PL011, and
+  BSS + .data success markers.
+
+The QEMU run is a separate boot smoke test; it does not run this host
+`AddrSpace` test or exercise UserScheme transfers in the guest. CI #222
+covers the implementation commit above. This documentation-only update is
+not included in the workflow's path filters.
