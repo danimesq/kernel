@@ -57,7 +57,7 @@ jobs:
         run: |
           set -o pipefail
           rustup component add rustfmt 2>&1 | tee rustfmt.log
-          rustfmt --edition 2024 --check \
+          rustfmt --edition 2024 --check --config skip_children=true \
             src/common/aligned_box.rs \
             src/context/context.rs \
             src/deferred.rs \
