@@ -2446,6 +2446,90 @@ fn current_uid_gid(token: &mut CleanLockToken) -> [u32; 2] {
     [p.euid, p.egid]
 }
 
+/// Drive the production UserScheme response state machine against a real handler
+/// address space, pausing after the real munmap commits but before response
+/// publication. The scheduler integration test uses the pause to verify that
+/// the caller is still blocked at this exact boundary.
+#[cfg(test)]
+pub(crate) fn respond_with_real_unmap_for_scheduler_test(
+    handler: &Arc<ContextLock>,
+    caller: &Arc<ContextLock>,
+    span: PageSpan,
+    token: &mut CleanLockToken,
+    after_unmap_before_publish: impl FnOnce(),
+) -> Arc<UserInner> {
+    use crate::scheme::SchemeExt;
+    use syscall::data::GlobalSchemes;
+
+    let scheme_id = GlobalSchemes::Time.scheme_id();
+    let inner = Arc::new(UserInner::new(
+        scheme_id,
+        scheme_id,
+        Arc::downgrade(handler),
+    ));
+    let tag = {
+        let mut states = inner.states.lock(token.token());
+        let tag = states.insert(State::Waiting {
+            context: Arc::downgrade(caller),
+            fds: Vec::new(),
+            callee_responsible: span,
+            canceling: false,
+        });
+        u32::try_from(tag).expect("request tag fits the UserScheme ABI")
+    };
+
+    inner
+        .respond_with_unmap(
+            tag,
+            Response::Regular(Ok(42), 0, false),
+            token,
+            |span, token| {
+                let handler_addr_space = inner
+                    .handler_addr_space(token)
+                    .expect("the live handler must own an address space");
+                let unmapped = handler_addr_space.munmap(span, true, token)?;
+
+                // This is the important publication boundary: the actual
+                // address-space munmap has committed, but respond_with_unmap
+                // has not yet published Responded or called unblock_context.
+                {
+                    let states = inner.states.lock(token.token());
+                    assert!(
+                        matches!(
+                            states.get(tag as usize),
+                            Some(State::Responding { .. })
+                        ),
+                        "the request must remain Responding after munmap and before publication"
+                    );
+                }
+                assert!(
+                    matches!(
+                        caller.read(token.token()).status,
+                        Status::Blocked
+                    ),
+                    "the caller must remain blocked until the successful unmap is published"
+                );
+
+                after_unmap_before_publish();
+                Ok(unmapped)
+            },
+        )
+        .expect("the real handler munmap must publish the UserScheme response");
+
+    {
+        let states = inner.states.lock(token.token());
+        assert!(
+            matches!(
+                states.get(tag as usize),
+                Some(State::Responded(Response::Regular(Ok(42), 0, false)))
+            ),
+            "the response must be published after the real unmap completes"
+        );
+    }
+
+    inner
+}
+
 #[cfg(test)]
 mod fd_metadata_tests {
     use super::{
