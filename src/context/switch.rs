@@ -1599,6 +1599,7 @@ mod tests {
         );
 
         let current_ptr = Arc::as_ptr(&current);
+        let mut current_guard = None;
         enqueue_woken_contexts(
             percpu,
             1,
@@ -1628,7 +1629,6 @@ mod tests {
             .steal_counter
             .store(1, Ordering::Relaxed);
         let mut previous_guard = unsafe { current.write_arc() };
-        let mut current_guard = None;
         let selected = select_next_context(
             percpu,
             percpu.cpu_id,
