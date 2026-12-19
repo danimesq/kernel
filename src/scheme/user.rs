@@ -2495,18 +2495,12 @@ pub(crate) fn respond_with_real_unmap_for_scheduler_test(
                 {
                     let states = inner.states.lock(token.token());
                     assert!(
-                        matches!(
-                            states.get(tag as usize),
-                            Some(State::Responding { .. })
-                        ),
+                        matches!(states.get(tag as usize), Some(State::Responding { .. })),
                         "the request must remain Responding after munmap and before publication"
                     );
                 }
                 assert!(
-                    matches!(
-                        caller.read(token.token()).status,
-                        Status::Blocked
-                    ),
+                    matches!(caller.read(token.token()).status, Status::Blocked),
                     "the caller must remain blocked until the successful unmap is published"
                 );
 
