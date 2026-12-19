@@ -1655,7 +1655,7 @@ mod tests {
         );
 
         crate::context::contexts_mut(token.downgrade()).remove(&context_ref);
-        let write_token: crate::sync::LockToken<'_, L4> = token.downgrade();
+        let write_token: crate::sync::LockToken<'_, crate::sync::L0> = token.downgrade();
         let addr_space_token: crate::sync::LockToken<'_, L4> = token.downgrade();
         let detached_addr_space = {
             let mut waiting_guard = waiting.write(write_token);
