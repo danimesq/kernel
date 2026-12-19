@@ -62,6 +62,6 @@ pub unsafe fn init_devicetree(fdt: &Fdt<'_>) {
         }
 
         psci::init(fdt);
-        generic_timer::init(fdt);
+        generic_timer::init();
     }
 }
