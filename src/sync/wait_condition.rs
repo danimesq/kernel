@@ -12,13 +12,15 @@ use crate::{
 
 #[derive(Debug)]
 pub struct WaitCondition {
-    contexts: Mutex<L3, Vec<Weak<ContextLock>>>,
+    // Drop must wake waiters, but it cannot manufacture a CleanLockToken:
+    // the caller may still own the token whose scope caused this Drop.
+    contexts: ManuallyDrop<Mutex<L3, Vec<Weak<ContextLock>>>>,
 }
 
 impl WaitCondition {
     pub const fn new() -> WaitCondition {
         WaitCondition {
-            contexts: Mutex::new(Vec::new()),
+            contexts: ManuallyDrop::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -54,21 +56,16 @@ impl WaitCondition {
 
     /// Wait until notified. Unlocks guard when blocking is ready. Returns false if resumed by a signal or the notify_signal function.
     /// SAFETY: Caller MUST ensure the given token is coming from the guard. There is no compiler check to do it.
-    pub fn wait<'a, T>(
-        &self,
-        guard: T,
-        reason: &'static str,
-        token: &'a mut LockToken<'a, L1>,
-    ) -> bool {
+    pub fn wait<T>(&self, guard: T, reason: &'static str, token: &mut LockToken<'_, L1>) -> bool {
         let mut token = token.downgrade();
         self.wait_inner(guard, reason, &mut token)
     }
 
-    pub fn wait_inner<'a, T>(
+    pub fn wait_inner<T>(
         &self,
         guard: T,
         reason: &'static str,
-        token: &'a mut LockToken<'a, L2>,
+        token: &mut LockToken<'_, L2>,
     ) -> bool {
         let current_context_ptr = {
             let current_context_ref = context::current();
@@ -139,24 +136,30 @@ impl WaitCondition {
 
     pub fn into_drop_locked(self, token: LockToken<'_, L1>) {
         let mut this = ManuallyDrop::new(self);
-        this.inner_drop(token);
-        unsafe {
-            core::ptr::drop_in_place(&mut this.contexts);
-        }
+        // SAFETY: ManuallyDrop prevents the field from being dropped twice.
+        let contexts = unsafe { ManuallyDrop::take(&mut this.contexts) };
+        Self::inner_drop(contexts, token);
     }
 
-    fn inner_drop(&mut self, token: LockToken<'_, L1>) {
-        unsafe {
-            self.notify_signal(token);
+    fn inner_drop(contexts: Mutex<L3, Vec<Weak<ContextLock>>>, mut token: LockToken<'_, L1>) {
+        let mut contexts = contexts.into_inner();
+        let mut token = token.downgrade();
+        for context_weak in contexts.drain(..) {
+            if let Some(context_ref) = context_weak.upgrade() {
+                unblock_context(&context_ref, &mut token);
+            }
         }
     }
 }
 
 impl Drop for WaitCondition {
     fn drop(&mut self) {
-        // this drop should never be called
-        let mut token = unsafe { CleanLockToken::new() };
-        self.inner_drop(token.downgrade());
+        // SAFETY: Drop is the unique owner of this field. Transfer it to the
+        // deferred queue so a valid caller-owned token performs the wakeups.
+        let contexts = unsafe { ManuallyDrop::take(&mut self.contexts) };
+        crate::deferred::defer(move |token| {
+            Self::inner_drop(contexts, token.token().downgrade());
+        });
         #[cfg(feature = "drop_panic")]
         {
             panic!("WaitCondition dropped");

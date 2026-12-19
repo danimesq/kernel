@@ -1,5 +1,8 @@
 use alloc::{collections::VecDeque, sync::Arc, vec::Vec};
-use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use core::{
+    mem,
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+};
 
 use syscall::{data::GlobalSchemes, CallFlags};
 
@@ -7,14 +10,14 @@ use hashbrown::{hash_map::DefaultHashBuilder, HashMap};
 
 use crate::{
     context::{
-        context::bulk_insert_fds,
+        context::{accept_exclusive_fd_batch, bulk_insert_fds, close_descriptions},
         file::{InternalFlags, LockedFileDescription},
     },
     event,
     sync::{CleanLockToken, Mutex, RwLock, WaitCondition, L1},
     syscall::{
         data::Stat,
-        error::{Error, Result, EAGAIN, EBADF, EINTR, EINVAL, ENOENT, EPIPE},
+        error::{Error, Result, EAGAIN, EBADF, EINTR, EINVAL, EMFILE, ENOENT, EPIPE},
         flag::{EventFlags, EVENT_ERR, EVENT_HUP, EVENT_READ, EVENT_WRITE, MODE_FIFO, O_NONBLOCK},
         usercopy::{UserSliceRo, UserSliceRw, UserSliceWo},
     },
@@ -40,6 +43,22 @@ const MAX_QUEUE_SIZE: usize = 65536;
 // In almost all places where Rust (and LLVM) uses pointers, they are limited to nonnegative isize,
 // so this is fine.
 const WRITE_NOT_READ_BIT: usize = 1;
+
+// Pipe FD writes are all-or-nothing: SYS_FDWRITE reports the full submitted
+// count on success, so accepting only a prefix would silently lose the tail.
+fn fd_batch_fits(queue_len: usize, batch_len: usize) -> bool {
+    queue_len
+        .checked_add(batch_len)
+        .is_some_and(|new_len| new_len <= crate::context::CONTEXT_MAX_FILES)
+}
+
+fn close_interrupted_fdwrite_batch(
+    descriptions: Vec<Arc<LockedFileDescription>>,
+    token: &mut CleanLockToken,
+) -> Result<usize> {
+    close_descriptions(descriptions, token);
+    Err(Error::new(EINTR))
+}
 
 fn from_raw_id(id: usize) -> (bool, usize) {
     (id & WRITE_NOT_READ_BIT != 0, id & !WRITE_NOT_READ_BIT)
@@ -152,17 +171,18 @@ impl KernelScheme for PipeScheme {
         };
 
         if can_remove {
-            let handle = PIPES.write(token.token()).remove(&key);
-            if let Some(Handle::Pipe(pipe)) = handle
-                && let Some(pipe) = Arc::into_inner(pipe)
-            {
-                {
-                    pipe.read_condition.into_drop(token);
-                }
-                {
-                    pipe.write_condition.into_drop(token);
-                }
-            }
+            drop(PIPES.write(token.token()).remove(&key));
+
+            // Once both endpoints are closed, no new FDWRITE may enqueue
+            // descriptors: writers observe reader_is_alive=false under the
+            // same queue lock. Drain now, even if an in-flight operation still
+            // holds an Arc<Pipe>; waiting for Arc::into_inner would leak the
+            // queued descriptors when that last external Arc disappears.
+            let queued_descriptors = {
+                let mut queue = pipe.fd_queue.lock(token.token());
+                mem::take(&mut *queue)
+            };
+            close_descriptions(queued_descriptors.into(), token);
         }
 
         if let Some(pipe) = Arc::into_inner(pipe) {
@@ -409,55 +429,58 @@ impl KernelScheme for PipeScheme {
         let (is_write_not_read, key) = from_raw_id(id);
 
         if !is_write_not_read {
+            close_descriptions(descs, token);
             return Err(Error::new(EBADF));
         }
         let pipe = match Self::get_pipe(key, token) {
-            Ok(p) => p,
-            Err(e) => {
-                return Err(e);
+            Ok(pipe) => pipe,
+            Err(error) => {
+                close_descriptions(descs, token);
+                return Err(error);
             }
         };
 
+        if descs.len() > crate::context::CONTEXT_MAX_FILES {
+            close_descriptions(descs, token);
+            return Err(Error::new(EMFILE));
+        }
+
         loop {
-            let vec = pipe.fd_queue.lock(token.token());
-            let (mut vec, mut token) = vec.into_split();
+            let queue = pipe.fd_queue.lock(token.token());
+            let (mut queue, mut lock_token) = queue.into_split();
 
             if !pipe.reader_is_alive.load(Ordering::Relaxed) {
+                drop(queue);
+                drop(lock_token);
+                close_descriptions(descs, token);
                 return Err(Error::new(EPIPE));
             }
             if descs.is_empty() {
                 return Ok(0);
             }
 
-            let before_len = vec.len();
+            if fd_batch_fits(queue.len(), descs.len()) {
+                let fds_written = descs.len();
+                queue.extend(descs.drain(..));
 
-            for desc in descs.drain(..) {
-                if vec.len() < crate::context::CONTEXT_MAX_FILES {
-                    vec.push_back(desc);
-                } else {
-                    break;
-                }
-            }
-
-            let fds_written = vec.len() - before_len;
-
-            if fds_written > 0 {
                 event::trigger_locked(
                     GlobalSchemes::Pipe.scheme_id(),
                     key,
                     EVENT_READ,
-                    token.token(),
+                    lock_token.token(),
                 );
-                pipe.read_condition.notify_locked(token.token());
+                pipe.read_condition.notify_locked(lock_token.token());
 
                 return Ok(fds_written);
             }
 
-            if !pipe
-                .write_condition
-                .wait(vec, "PipeWrite::write", &mut token)
-            {
-                return Err(Error::new(EINTR));
+            let interrupted =
+                !pipe
+                    .write_condition
+                    .wait(queue, "PipeWrite::write", &mut lock_token);
+            if interrupted {
+                drop(lock_token);
+                return close_interrupted_fdwrite_batch(descs, token);
             }
         }
     }
@@ -487,7 +510,7 @@ impl KernelScheme for PipeScheme {
 
         loop {
             let vec = pipe.fd_queue.lock(token.token());
-            let (mut vec, mut token) = vec.into_split();
+            let (mut vec, mut lock_token) = vec.into_split();
 
             let fds_available = vec.len();
             let max_fds_read = payload.len() / size_of::<usize>();
@@ -500,12 +523,20 @@ impl KernelScheme for PipeScheme {
                     GlobalSchemes::Pipe.scheme_id(),
                     key | WRITE_NOT_READ_BIT,
                     EVENT_WRITE,
-                    token.token(),
+                    lock_token.token(),
                 );
-                pipe.write_condition.notify_locked(token.token());
+                pipe.write_condition.notify_locked(lock_token.token());
+                drop(lock_token);
 
                 if flags.contains(CallFlags::FD_UPPER) {
-                    bulk_insert_fds(fds_to_transfer, payload, &mut token)?;
+                    let fds_to_transfer = if flags.contains(CallFlags::FD_EXCLUSIVE) {
+                        accept_exclusive_fd_batch(fds_to_transfer, token)?
+                    } else {
+                        fds_to_transfer
+                    };
+                    bulk_insert_fds(fds_to_transfer, payload, token)?;
+                } else {
+                    close_descriptions(fds_to_transfer, token);
                 }
 
                 return Ok(fds_to_read);
@@ -513,7 +544,10 @@ impl KernelScheme for PipeScheme {
 
             if !pipe.writer_is_alive.load(Ordering::SeqCst) {
                 return Ok(0);
-            } else if !pipe.read_condition.wait(vec, "PipeRead::read", &mut token) {
+            } else if !pipe
+                .read_condition
+                .wait(vec, "PipeRead::read", &mut lock_token)
+            {
                 return Err(Error::new(EINTR));
             }
         }
@@ -528,4 +562,168 @@ pub struct Pipe {
     writer_is_alive: AtomicBool, // starts set, unset when writer closes
     has_run_dup: AtomicBool,
     fd_queue: Mutex<L1, VecDeque<Arc<LockedFileDescription>>>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{fd_batch_fits, pipe, PipeScheme};
+    use crate::{
+        context::file::{close_observer, FileDescription, InternalFlags, KernelSchemeRef},
+        scheme::{KernelScheme, KernelSchemes},
+        sync::{CleanLockToken, RwLock, L6},
+    };
+    use alloc::sync::Arc;
+    use syscall::{data::GlobalSchemes, CallFlags};
+
+    #[test]
+    fn final_pipe_endpoint_closes_queued_descriptors() {
+        close_observer::install_mock_percpu();
+        close_observer::install_mock_percpu();
+        let mut token = unsafe { CleanLockToken::new() };
+        let time = KernelSchemes::Global(GlobalSchemes::Time);
+        let number = time.scheme_root(&mut token).expect("Time root");
+
+        let description = Arc::new(RwLock::<L6, _>::new(FileDescription {
+            offset: 0,
+            scheme_ref: KernelSchemeRef::Global(GlobalSchemes::Time),
+            number,
+            flags: 0,
+            internal_flags: InternalFlags::NOTIFY_ON_NEXT_DETACH,
+        }));
+        let _observer = close_observer::watch(&description);
+        let queued_description = Arc::clone(&description);
+        drop(description);
+
+        let (reader, writer) = pipe(&mut token).expect("create pipe");
+        // Keep an in-flight operation's Arc alive across final endpoint close.
+        // The queued descriptors must be drained even when Arc::into_inner
+        // cannot take ownership of the Pipe yet.
+        let held_pipe = PipeScheme::get_pipe(reader, &mut token).expect("hold pipe Arc");
+        PipeScheme
+            .kfdwrite(
+                writer,
+                alloc::vec![queued_description],
+                CallFlags::empty(),
+                &[],
+                &mut token,
+            )
+            .expect("queue descriptor");
+
+        PipeScheme.close(reader, &mut token).expect("close reader");
+        assert_eq!(close_observer::snapshot(), (0, 0, 0, 0, 0, 0));
+
+        PipeScheme
+            .close(writer, &mut token)
+            .expect("close final writer");
+        assert_eq!(close_observer::snapshot(), (1, 1, 1, 1, 1, 1));
+        drop(held_pipe);
+    }
+
+    #[test]
+    fn fdwrite_to_closed_reader_closes_rejected_descriptors() {
+        close_observer::install_mock_percpu();
+        let mut token = unsafe { CleanLockToken::new() };
+        let time = KernelSchemes::Global(GlobalSchemes::Time);
+        let number = time.scheme_root(&mut token).expect("Time root");
+        let description = Arc::new(RwLock::<L6, _>::new(FileDescription {
+            offset: 0,
+            scheme_ref: KernelSchemeRef::Global(GlobalSchemes::Time),
+            number,
+            flags: 0,
+            internal_flags: InternalFlags::NOTIFY_ON_NEXT_DETACH,
+        }));
+        let _observer = close_observer::watch(&description);
+
+        let (reader, writer) = pipe(&mut token).expect("create pipe");
+        PipeScheme.close(reader, &mut token).expect("close reader");
+        assert!(PipeScheme
+            .kfdwrite(
+                writer,
+                alloc::vec![description],
+                CallFlags::empty(),
+                &[],
+                &mut token,
+            )
+            .is_err());
+        assert_eq!(close_observer::snapshot(), (1, 1, 1, 1, 1, 1));
+
+        PipeScheme
+            .close(writer, &mut token)
+            .expect("close final writer");
+    }
+
+    #[test]
+    fn oversized_fdwrite_batch_closes_every_submitted_descriptor() {
+        close_observer::install_mock_percpu();
+        let mut token = unsafe { CleanLockToken::new() };
+        let time = KernelSchemes::Global(GlobalSchemes::Time);
+        let number = time.scheme_root(&mut token).expect("Time scheme root");
+        let description = Arc::new(RwLock::<L6, _>::new(FileDescription {
+            offset: 0,
+            scheme_ref: KernelSchemeRef::Global(GlobalSchemes::Time),
+            number,
+            flags: 0,
+            internal_flags: InternalFlags::NOTIFY_ON_NEXT_DETACH,
+        }));
+        let _observer = close_observer::watch(&description);
+        let submitted =
+            alloc::vec![Arc::clone(&description); crate::context::CONTEXT_MAX_FILES + 1];
+
+        let (reader, writer) = pipe(&mut token).expect("create pipe");
+        assert_eq!(
+            PipeScheme
+                .kfdwrite(writer, submitted, CallFlags::empty(), &[], &mut token)
+                .unwrap_err()
+                .errno,
+            syscall::error::EMFILE
+        );
+        let count = crate::context::CONTEXT_MAX_FILES + 1;
+        assert_eq!(close_observer::snapshot(), (count, count, count, 2, 0, 0));
+
+        crate::context::file::FileDescriptor { description }
+            .close(&mut token)
+            .expect("close final descriptor owner");
+        assert_eq!(
+            close_observer::snapshot(),
+            (count + 1, count + 1, count + 1, 1, 1, 1)
+        );
+
+        PipeScheme.close(reader, &mut token).expect("close reader");
+        PipeScheme.close(writer, &mut token).expect("close writer");
+    }
+
+    #[test]
+    fn interrupted_fdwrite_wait_closes_the_unqueued_batch() {
+        close_observer::install_mock_percpu();
+        let mut token = unsafe { CleanLockToken::new() };
+        let time = KernelSchemes::Global(GlobalSchemes::Time);
+        let number = time.scheme_root(&mut token).expect("Time scheme root");
+        let description = Arc::new(RwLock::<L6, _>::new(FileDescription {
+            offset: 0,
+            scheme_ref: KernelSchemeRef::Global(GlobalSchemes::Time),
+            number,
+            flags: 0,
+            internal_flags: InternalFlags::NOTIFY_ON_NEXT_DETACH,
+        }));
+        let _observer = close_observer::watch(&description);
+
+        let error = super::close_interrupted_fdwrite_batch(alloc::vec![description], &mut token)
+            .unwrap_err();
+        assert_eq!(error.errno, syscall::error::EINTR);
+        assert_eq!(close_observer::snapshot(), (1, 1, 1, 1, 1, 1));
+    }
+
+    #[test]
+    fn fd_batch_capacity_is_checked_for_the_entire_batch() {
+        let max = crate::context::CONTEXT_MAX_FILES;
+
+        assert!(fd_batch_fits(0, 0));
+        assert!(fd_batch_fits(0, max));
+        assert!(fd_batch_fits(max - 1, 1));
+        assert!(fd_batch_fits(max - 2, 2));
+
+        assert!(!fd_batch_fits(max - 1, 2));
+        assert!(!fd_batch_fits(max, 1));
+        assert!(!fd_batch_fits(usize::MAX, 1));
+    }
 }

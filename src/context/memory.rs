@@ -34,6 +34,17 @@ use crate::{
 
 use super::context::HardBlockedReason;
 
+#[cfg(all(test, target_arch = "x86_64"))]
+fn ensure_kernel_test_memory() {
+    static INIT: std::sync::Once = std::sync::Once::new();
+
+    INIT.call_once(|| unsafe {
+        let areas = rmm::emulate::EmulateArch::init();
+        let mut allocator = rmm::BumpAllocator::<RmmA>::new(areas, 0);
+        let _ = crate::memory::init_mm(&mut allocator);
+    });
+}
+
 pub const MMAP_MIN_DEFAULT: usize = PAGE_SIZE;
 
 /// Remove dirty cache lines left by the kernel's cacheable linear-map alias
@@ -83,7 +94,8 @@ fn clean_invalidate_dma_linear_alias(base: Frame, page_count: usize) {
             for offset in (0..PAGE_SIZE).step_by(line_size) {
                 let address = page_alias
                     .checked_add(offset)
-                    .expect("DMA cache-maintenance address overflow") as u32;
+                    .expect("DMA cache-maintenance address overflow")
+                    as u32;
                 // DCCIMVAC: clean and invalidate by MVA to the point of coherency.
                 core::arch::asm!(
                     "mcr p15, 0, {address}, c7, c14, 1",
@@ -92,11 +104,7 @@ fn clean_invalidate_dma_linear_alias(base: Frame, page_count: usize) {
                 );
             }
         }
-        core::arch::asm!(
-            "dsb sy",
-            "isb",
-            options(nostack, preserves_flags)
-        );
+        core::arch::asm!("dsb sy", "isb", options(nostack, preserves_flags));
     }
 }
 
@@ -126,6 +134,42 @@ pub struct UnmapResult {
 }
 pub type UnmapVec = SmallVec<[UnmapResult; 16]>;
 
+/// Undo the portion of an eager external borrow installed before a later
+/// destination mapping failed. Source pins are released only after the caller
+/// has completed the destination TLB shootdown and frame-reference release.
+enum EagerBorrowRollbackAction<T> {
+    UnmapPage(usize),
+    ReleaseFrame(T),
+    Flush,
+    UnpinSource,
+}
+
+fn rollback_eager_borrow_pages<T: Copy>(
+    failed_page_index: usize,
+    failed_frame: T,
+    mut perform: impl FnMut(EagerBorrowRollbackAction<T>) -> Option<T>,
+) {
+    // map_phys failed after the source frame reference for this page was
+    // acquired when the frame is allocator-managed. Release is a no-op for
+    // non-allocator physical frames.
+    perform(EagerBorrowRollbackAction::ReleaseFrame(failed_frame));
+
+    // Remove every earlier PTE installed by this borrow, then visit the failed
+    // page too so unmap_phys can prune empty tables left by a partial allocation.
+    // Lazy source pages and pages skipped after a failed shared-ref increment
+    // have no leaf mapping and are simply ignored.
+    for page_index in 0..=failed_page_index {
+        if let Some(frame) = perform(EagerBorrowRollbackAction::UnmapPage(page_index)) {
+            perform(EagerBorrowRollbackAction::ReleaseFrame(frame));
+        }
+    }
+
+    // Do not release the source fmap pins until no destination CPU can retain
+    // a translation to one of the partially installed pages.
+    perform(EagerBorrowRollbackAction::Flush);
+    perform(EagerBorrowRollbackAction::UnpinSource);
+}
+
 impl UnmapResult {
     pub fn is_empty(&self) -> bool {
         self.file_desc.is_none() && self.external_unpin.is_none()
@@ -133,19 +177,12 @@ impl UnmapResult {
 
     pub fn unmap(mut self, token: &mut CleanLockToken) -> Result<()> {
         if let Some((address_space, span)) = self.external_unpin.take() {
+            #[cfg(test)]
+            crate::context::file::close_observer::record_external_unpin_dispatch();
+
             let mut guard = address_space.acquire_write(token.downgrade());
 
-            for (_, grant) in guard.grants.conflicts_mut(span) {
-                if let Provider::FmapBorrowed {
-                    ref mut pin_refcount,
-                    ..
-                } = grant.provider
-                {
-                    *pin_refcount = pin_refcount
-                        .checked_sub(1)
-                        .expect("fmap pinning code is wrong");
-                }
-            }
+            guard.grants.unpin_fmap_borrowed(span);
         }
 
         let Some(GrantFileRef {
@@ -164,11 +201,19 @@ impl UnmapResult {
             (desc.scheme_ref.upgrade(), desc.number)
         };
 
+        #[cfg(test)]
+        let description_ptr = Arc::as_ptr(&description) as usize;
+        #[cfg(test)]
+        crate::context::file::close_observer::record_funmap_dispatch(description_ptr);
+
         let funmap_result = scheme_res
             .and_then(|scheme| scheme.kfunmap(number, base_offset, self.size, self.flags, token));
-
         if let Ok(fd) = Arc::try_unwrap(description) {
-            fd.into_inner().try_close(token)?;
+            fd.into_inner().try_close(
+                token,
+                #[cfg(test)]
+                description_ptr,
+            )?;
         }
         funmap_result?;
 
@@ -184,6 +229,9 @@ pub struct AddrSpaceWrapper {
 }
 impl AddrSpaceWrapper {
     pub fn new() -> Result<Arc<Self>> {
+        #[cfg(all(test, target_arch = "x86_64"))]
+        ensure_kernel_test_memory();
+
         Ok(Arc::new(Self {
             inner: RwLock::new(AddrSpace::new()?),
             tlb_ack: AtomicU32::new(0),
@@ -241,8 +289,11 @@ impl AddrSpaceWrapper {
 
 #[derive(Debug)]
 pub struct AddrSpace {
-    pub table: Table,
-    pub grants: UserGrants,
+    // Final-owner destruction needs a CleanLockToken, which Drop cannot
+    // receive. Keep these fields manual so Drop can move them into deferred
+    // teardown without running their ordinary destructors first.
+    pub table: ManuallyDrop<Table>,
+    pub grants: ManuallyDrop<UserGrants>,
     /// Lowest offset for mmap invocations where the user has not already specified the offset
     /// (using MAP_FIXED/MAP_FIXED_NOREPLACE). Cf. Linux's `/proc/sys/vm/mmap_min_addr`, but with
     /// the exception that we have a memory safe kernel which doesn't have to protect itself
@@ -541,8 +592,8 @@ impl AddrSpace {
         };
 
         Ok(Self {
-            grants: UserGrants::new(),
-            table: Table { utable },
+            grants: ManuallyDrop::new(UserGrants::new()),
+            table: ManuallyDrop::new(Table { utable }),
             mmap_min: MMAP_MIN_DEFAULT,
         })
     }
@@ -733,6 +784,26 @@ impl AddrSpace {
         Ok(dst_base)
     }
 
+    /// Validate every overlapping grant before mutating the address space.
+    ///
+    /// Without this preflight, munmap could remove and unmap an earlier grant,
+    /// then fail on a later pinned/non-extractable grant. The caller would lose
+    /// the accumulated UnmapVec notifications on that error, leaving scheme
+    /// detach/unmap callbacks unobserved. Keeping validation separate makes
+    /// rejection transactional: no grant or mapping has changed yet.
+    fn validate_munmap_span(
+        this_grants: &UserGrants,
+        requested_span: PageSpan,
+        unpin: bool,
+    ) -> Result<()> {
+        for (_, info) in this_grants.conflicts(requested_span) {
+            if !info.can_extract(unpin) {
+                return Err(Error::new(if info.is_pinned() { EBUSY } else { EINVAL }));
+            }
+        }
+        Ok(())
+    }
+
     fn munmap_inner(
         this_grants: &mut UserGrants,
         this_mapper: &mut PageMapper,
@@ -740,16 +811,19 @@ impl AddrSpace {
         mut requested_span: PageSpan,
         unpin: bool,
     ) -> Result<UnmapVec> {
+        // Preflight the complete range before extracting its first grant.
+        // This prevents a later rejection from dropping notifications for
+        // grants that were already unmapped earlier in the same request.
+        Self::validate_munmap_span(this_grants, requested_span, unpin)?;
+
         let mut notify_files = UnmapVec::new();
 
         let next = |grants: &mut UserGrants, span: PageSpan| {
             grants
                 .conflicts(span)
                 .map(|(base, info)| {
-                    if info.is_pinned() && !unpin {
-                        Err(Error::new(EBUSY))
-                    } else if !info.can_extract(unpin) {
-                        Err(Error::new(EINVAL))
+                    if !info.can_extract(unpin) {
+                        Err(Error::new(if info.is_pinned() { EBUSY } else { EINVAL }))
                     } else {
                         Ok(PageSpan::new(base, info.page_count))
                     }
@@ -898,13 +972,22 @@ impl AddrSpace {
         let mut this = ManuallyDrop::new(self);
         this.inner_drop(token);
         unsafe {
-            core::ptr::drop_in_place(&mut this.grants);
-            core::ptr::drop_in_place(&mut this.table);
+            ManuallyDrop::drop(&mut this.grants);
+            // The final address-space owner has now been consumed and its grants
+            // returned. Emit this before Table::drop returns the page-table frame.
+            #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+            println!("ARMV7: ADDRESS SPACE FINAL OWNER RELEASED; GRANTS CLEANED");
+            ManuallyDrop::drop(&mut this.table);
         }
     }
 
     fn inner_drop(&mut self, token: &mut CleanLockToken) {
-        for mut grant in core::mem::take(&mut self.grants).into_iter() {
+        let grants = core::mem::take(&mut *self.grants);
+        Self::inner_drop_parts(grants, &mut *self.table, token);
+    }
+
+    fn inner_drop_parts(grants: UserGrants, table: &mut Table, token: &mut CleanLockToken) {
+        for mut grant in grants.into_iter() {
             // Unpinning the grant is allowed, because pinning only occurs in UserScheme calls to
             // prevent unmapping the mapped range twice (which would corrupt only the scheme
             // provider), but it won't be able to double free any range after this address space
@@ -915,7 +998,7 @@ impl AddrSpace {
             // longer arc-rwlock wrapped, it cannot be referenced `External`ly by borrowing grants,
             // so it should suffice to iterate over PageInfos and decrement and maybe deallocate
             // the underlying pages (and send some funmaps).
-            let res = { grant.unmap(&mut self.table.utable, &mut NopFlusher) };
+            let res = { grant.unmap(&mut table.utable, &mut NopFlusher) };
 
             let _ = res.unmap(token);
         }
@@ -1136,6 +1219,25 @@ impl UserGrants {
             .range_mut(start_span.base..)
             .take_while(move |(base, info)| PageSpan::new(**base, info.page_count).intersects(span))
             .map(|(base, info)| (*base, info))
+    }
+
+    /// Release one external borrow from each overlapping fmap-backed grant.
+    ///
+    /// A FmapBorrowed grant cannot be forcibly unpinned by munmap: other address
+    /// spaces may still hold External grants that depend on it. Their unmap
+    /// notifications call this method when those borrowers relinquish the span.
+    fn unpin_fmap_borrowed(&mut self, span: PageSpan) {
+        for (_, grant) in self.conflicts_mut(span) {
+            if let Provider::FmapBorrowed {
+                ref mut pin_refcount,
+                ..
+            } = grant.provider
+            {
+                *pin_refcount = pin_refcount
+                    .checked_sub(1)
+                    .expect("fmap pinning code is wrong");
+            }
+        }
     }
     /// Return a free region with the specified size
     // TODO: Alignment (x86_64: 4 KiB, 2 MiB, or 1 GiB).
@@ -1784,12 +1886,8 @@ impl Grant {
                 return Err(Error::new(EPERM));
             }
 
-            if let Provider::FmapBorrowed {
-                ref mut pin_refcount,
-                ..
-            } = src_grant.provider
-            {
-                *pin_refcount += 1;
+            if let Provider::FmapBorrowed { pin_refcount, .. } = &src_grant.provider {
+                pin_refcount.checked_add(1).ok_or(Error::new(ENOMEM))?;
             }
         }
 
@@ -1802,6 +1900,24 @@ impl Grant {
             warn!("Requested end page too far away from last grant");
             return Err(Error::new(EINVAL));
         }
+
+        // All range, permission and pin-overflow checks have passed. Acquire
+        // fmap pins before eager mapping so the source cannot be unmapped while
+        // destination PTEs are being installed. If a later page-table allocation
+        // fails, the partial destination mappings and frame refs are rolled back
+        // before those pins are released.
+        for (_, src_grant) in src_address_space.grants.conflicts_mut(src_span) {
+            if let Provider::FmapBorrowed {
+                ref mut pin_refcount,
+                ..
+            } = src_grant.provider
+            {
+                *pin_refcount = pin_refcount
+                    .checked_add(1)
+                    .expect("fmap pin count was validated before commit");
+            }
+        }
+
         if eager {
             for (i, page) in PageSpan::new(src_base, page_count)
                 .pages()
@@ -1828,14 +1944,43 @@ impl Grant {
                 };
 
                 unsafe {
-                    let flush = dst_mapper
-                        .map_phys(
-                            dst_base.next_by(i).start_address(),
-                            phys,
-                            flags.write(flags.has_write() && writable),
-                            0,
-                        )
-                        .ok_or(Error::new(ENOMEM))?;
+                    let Some(flush) = dst_mapper.map_phys(
+                        dst_base.next_by(i).start_address(),
+                        phys,
+                        flags.write(flags.has_write() && writable),
+                        0,
+                    ) else {
+                        rollback_eager_borrow_pages(i, Frame::containing(phys), |action| {
+                            match action {
+                                EagerBorrowRollbackAction::UnmapPage(page_index) => {
+                                    // SAFETY: AddrSpace::mmap selected this entire
+                                    // destination span as free and holds its write
+                                    // lock for the duration of this mapping closure.
+                                    let (mapped_phys, level, _, flush) = unsafe {
+                                        dst_mapper.unmap_phys(
+                                            dst_base.next_by(page_index).start_address(),
+                                        )?
+                                    };
+                                    debug_assert_eq!(level, 0);
+                                    unsafe { flush.ignore() };
+                                    Some(Frame::containing(mapped_phys))
+                                }
+                                EagerBorrowRollbackAction::ReleaseFrame(frame) => {
+                                    dst_flusher.queue(frame, None, TlbShootdownActions::FREE);
+                                    None
+                                }
+                                EagerBorrowRollbackAction::Flush => {
+                                    dst_flusher.flush();
+                                    None
+                                }
+                                EagerBorrowRollbackAction::UnpinSource => {
+                                    src_address_space.grants.unpin_fmap_borrowed(src_span);
+                                    None
+                                }
+                            }
+                        });
+                        return Err(Error::new(ENOMEM));
+                    };
                     flush.ignore();
 
                     dst_flusher.queue(
@@ -2361,14 +2506,20 @@ impl GrantInfo {
         )
     }
     pub fn can_extract(&self, unpin: bool) -> bool {
-        (!self.is_pinned() || unpin)
-            | matches!(
-                self.provider,
-                Provider::Allocated {
-                    phys_contiguous: true,
-                    ..
-                }
-            )
+        match &self.provider {
+            // A fmap-backed grant may be borrowed by other address spaces.
+            // The owner cannot ignore those references, even during final
+            // UserScheme munmap. Each borrower must first release its grant.
+            Provider::FmapBorrowed { pin_refcount, .. } => *pin_refcount == 0,
+            Provider::External {
+                is_pinned_userscheme_borrow,
+                ..
+            }
+            | Provider::AllocatedShared {
+                is_pinned_userscheme_borrow,
+            } => !*is_pinned_userscheme_borrow || unpin,
+            Provider::Allocated { .. } | Provider::PhysBorrowed { .. } => true,
+        }
     }
     pub fn unpin(&mut self) {
         if let Provider::External {
@@ -2402,7 +2553,7 @@ impl GrantInfo {
     }
 
     pub fn can_be_merged_if_adjacent(&self, with: &Self) -> bool {
-        if self.mapped != with.mapped || self.flags.data() != with.flags.data() {
+        if self.mapped != with.mapped || self.flags.data_u64() != with.flags.data_u64() {
             return false;
         }
 
@@ -2497,8 +2648,21 @@ pub struct Table {
 
 impl Drop for AddrSpace {
     fn drop(&mut self) {
-        let mut token = unsafe { CleanLockToken::new() };
-        self.inner_drop(&mut token);
+        // AddrSpace is owned by AddrSpaceWrapper's inner lock. Drop cannot
+        // receive a CleanLockToken, so transfer the manually-owned resources
+        // to the deferred queue. The queue drains only with a valid caller token.
+        let grants = unsafe { ManuallyDrop::take(&mut self.grants) };
+        let table = unsafe { ManuallyDrop::take(&mut self.table) };
+
+        crate::deferred::defer_current(move |token| {
+            let mut table = table;
+            Self::inner_drop_parts(grants, &mut table, token);
+            // Emit this before Table::drop returns the page-table frame.
+            #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+            println!("ARMV7: ADDRESS SPACE FINAL OWNER RELEASED; GRANTS CLEANED");
+            drop(table);
+        });
+
         #[cfg(feature = "drop_panic")]
         {
             panic!("AddrSpace dropped");
@@ -2520,6 +2684,10 @@ impl Drop for Table {
         unsafe {
             deallocate_frame(Frame::containing(self.utable.table().phys()));
         }
+        // This marker is emitted only after the page-table frame was returned
+        // to the physical-frame allocator.
+        #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+        println!("ARMV7: ADDRESS SPACE PAGE TABLE RETURNED TO ALLOCATOR");
     }
 }
 
@@ -3298,5 +3466,590 @@ impl TlbShootdownActions {
         this.set(Self::REVOKE_WRITE, old.has_write() && !new.has_write());
         this.set(Self::REVOKE_EXEC, old.has_execute() && !new.has_execute());
         this
+    }
+}
+
+#[cfg(test)]
+mod page_flags_width_tests {
+    use super::*;
+
+    #[test]
+    fn eager_borrow_rollback_flushes_before_releasing_source_pins() {
+        let mut events = alloc::vec::Vec::new();
+
+        rollback_eager_borrow_pages(3, 99usize, |action| match action {
+            EagerBorrowRollbackAction::UnmapPage(index) => {
+                events.push(alloc::format!("unmap:{index}"));
+                match index {
+                    0 => Some(10),
+                    1 => None, // This source page was not present in the eager map.
+                    2 => Some(12),
+                    3 => None, // The failed leaf may still have empty page-table ancestors.
+                    _ => unreachable!(),
+                }
+            }
+            EagerBorrowRollbackAction::ReleaseFrame(frame) => {
+                events.push(alloc::format!("release:{frame}"));
+                None
+            }
+            EagerBorrowRollbackAction::Flush => {
+                events.push(alloc::string::String::from("flush"));
+                None
+            }
+            EagerBorrowRollbackAction::UnpinSource => {
+                events.push(alloc::string::String::from("unpin-source"));
+                None
+            }
+        });
+
+        let expected: alloc::vec::Vec<alloc::string::String> = alloc::vec![
+            "release:99",
+            "unmap:0",
+            "release:10",
+            "unmap:1",
+            "unmap:2",
+            "release:12",
+            "unmap:3",
+            "flush",
+            "unpin-source",
+        ]
+        .into_iter()
+        .map(alloc::string::String::from)
+        .collect();
+        assert_eq!(events, expected);
+    }
+
+    fn test_grant(base: Page, info: GrantInfo) -> Grant {
+        Grant { base, info }
+    }
+
+    #[test]
+    fn munmap_preflight_rejects_later_pinned_grant_before_mutating_any_grant() {
+        let mut grants = UserGrants::new();
+        let first = Page::containing_address(VirtualAddress::new(PAGE_SIZE));
+        let second = first.next_by(1);
+        let flags = PageFlags::<RmmA>::new();
+
+        grants.insert(test_grant(
+            first,
+            GrantInfo {
+                page_count: 1,
+                flags,
+                mapped: false,
+                provider: Provider::Allocated {
+                    cow_file_ref: None,
+                    phys_contiguous: false,
+                },
+            },
+        ));
+        grants.insert(test_grant(
+            second,
+            GrantInfo {
+                page_count: 1,
+                flags,
+                mapped: false,
+                provider: Provider::AllocatedShared {
+                    is_pinned_userscheme_borrow: true,
+                },
+            },
+        ));
+
+        let requested = PageSpan::new(first, 2);
+        assert_eq!(grants.inner.len(), 2);
+        assert_eq!(
+            AddrSpace::validate_munmap_span(&grants, requested, false).unwrap_err(),
+            Error::new(EBUSY)
+        );
+        // The preflight only inspects grant metadata. Both original grants
+        // remain registered and available to their owning address space.
+        assert_eq!(grants.inner.len(), 2);
+        assert!(grants.contains(first).is_some());
+        assert!(grants.contains(second).is_some());
+    }
+
+    #[test]
+    fn munmap_preflight_accepts_pinned_grants_when_unpin_is_requested() {
+        let mut grants = UserGrants::new();
+        let base = Page::containing_address(VirtualAddress::new(PAGE_SIZE));
+        let flags = PageFlags::<RmmA>::new();
+        grants.insert(test_grant(
+            base,
+            GrantInfo {
+                page_count: 1,
+                flags,
+                mapped: false,
+                provider: Provider::AllocatedShared {
+                    is_pinned_userscheme_borrow: true,
+                },
+            },
+        ));
+
+        assert!(AddrSpace::validate_munmap_span(&grants, PageSpan::new(base, 1), true).is_ok());
+        assert_eq!(grants.inner.len(), 1);
+    }
+
+    #[test]
+    fn munmap_cannot_force_unpin_a_fmap_grant_still_borrowed_elsewhere() {
+        use crate::{
+            context::file::{FileDescription, InternalFlags, KernelSchemeRef},
+            sync::{RwLock, L6},
+        };
+
+        let mut grants = UserGrants::new();
+        let base = Page::containing_address(VirtualAddress::new(PAGE_SIZE * 8));
+        let span = PageSpan::new(base, 1);
+        let description = Arc::new(RwLock::<L6, _>::new(FileDescription {
+            offset: 0,
+            scheme_ref: KernelSchemeRef::Global(syscall::data::GlobalSchemes::Time),
+            number: 0,
+            flags: 0,
+            internal_flags: InternalFlags::empty(),
+        }));
+        grants.insert(test_grant(
+            base,
+            GrantInfo {
+                page_count: 1,
+                flags: PageFlags::<RmmA>::new(),
+                mapped: false,
+                provider: Provider::FmapBorrowed {
+                    file_ref: GrantFileRef {
+                        description: Arc::clone(&description),
+                        base_offset: 0,
+                    },
+                    pin_refcount: 1,
+                },
+            },
+        ));
+
+        // UserScheme teardown uses unpin=true for its own temporary grants,
+        // but it must not override a real cross-address-space fmap borrow.
+        assert_eq!(
+            AddrSpace::validate_munmap_span(&grants, span, true).unwrap_err(),
+            Error::new(EBUSY)
+        );
+        assert!(grants.contains(base).is_some());
+        assert_eq!(Arc::strong_count(&description), 2);
+
+        // The external borrower releases its reference. The same grant can
+        // now be removed without violating the pin invariant.
+        grants.unpin_fmap_borrowed(span);
+        let (_, info) = grants.contains(base).expect("grant remains registered");
+        assert!(!info.is_pinned());
+        assert!(info.can_extract(true));
+
+        let released = grants
+            .remove_containing(base)
+            .expect("unpin permits removal");
+        drop(released);
+        assert!(grants.is_empty());
+        assert_eq!(
+            Arc::strong_count(&description),
+            1,
+            "the grant registry owns the fmap description until successful removal"
+        );
+    }
+
+    fn test_addr_space() -> Arc<AddrSpaceWrapper> {
+        AddrSpaceWrapper::new().expect("create an emulated kernel address space")
+    }
+
+    fn translated_frame(
+        address_space: &Arc<AddrSpaceWrapper>,
+        page: Page,
+        token: &mut CleanLockToken,
+    ) -> Frame {
+        let guard = address_space.acquire_read(token.downgrade());
+        let (physical, _) = guard
+            .table
+            .utable
+            .translate(page.start_address())
+            .expect("the address-space page must be present");
+        Frame::containing(physical)
+    }
+
+    #[test]
+    fn live_addrspace_fmap_borrow_rejects_unmap_until_borrower_releases_frame() {
+        use crate::{
+            context::file::{close_observer, FileDescription, InternalFlags, KernelSchemeRef},
+            sync::{CleanLockToken, RwLock, L6},
+        };
+        use alloc::sync::Arc;
+        use core::num::NonZeroUsize;
+
+        ensure_kernel_test_memory();
+        close_observer::install_mock_percpu();
+        let mut token = unsafe { CleanLockToken::new() };
+        let free_frames_before = crate::memory::free_frames();
+
+        let source = test_addr_space();
+        let callee = test_addr_space();
+        let borrower = test_addr_space();
+        let map_flags = MapFlags::PROT_READ | MapFlags::PROT_WRITE;
+
+        // Allocate and map one genuine frame through the kernel allocator and
+        // PageMapper, rather than manufacturing a PageInfo or GrantInfo.
+        let source_base = {
+            let mut source_guard = source.acquire_write(token.downgrade());
+            source_guard
+                .mmap_anywhere(
+                    &source,
+                    NonZeroUsize::new(1).unwrap(),
+                    map_flags,
+                    |base, flags, mapper, flusher| {
+                        Grant::zeroed_phys_contiguous(
+                            PageSpan::new(base, 1),
+                            flags,
+                            mapper,
+                            flusher,
+                            NumaMemoryPolicy::NodeLocalLeniant,
+                        )
+                        .map_err(|_| Error::new(ENOMEM))
+                    },
+                )
+                .expect("map the real source frame")
+        };
+        let frame = translated_frame(&source, source_base, &mut token);
+        let page_info =
+            crate::memory::get_page_info(frame).expect("the allocated frame must have PageInfo");
+        assert_eq!(page_info.refcount(), Some(RefCount::One));
+
+        // This real FmapBorrowed grant owns the source frame's second
+        // reference and is the object that Grant::borrow must pin.
+        let kfunmap_scheme = crate::scheme::TestKfunmapScheme::new();
+        let description = Arc::new(RwLock::<L6, _>::new(FileDescription {
+            offset: 0,
+            scheme_ref: KernelSchemeRef::TestKfunmap(Arc::clone(&kfunmap_scheme)),
+            number: 73,
+            flags: 0,
+            internal_flags: InternalFlags::empty(),
+        }));
+        let observer = close_observer::watch(&description);
+        let callee_base = {
+            let source_ref = &source;
+            let callee_ref = &callee;
+            let description_for_grant = Arc::clone(&description);
+            let (source_guard, mut callee_guard) =
+                source.acquire_two_write(&callee, token.downgrade());
+
+            callee_guard
+                .mmap_anywhere(
+                    &callee,
+                    NonZeroUsize::new(1).unwrap(),
+                    map_flags,
+                    move |base, flags, mapper, flusher| {
+                        Grant::borrow_fmap(
+                            PageSpan::new(base, 1),
+                            flags,
+                            GrantFileRef {
+                                description: description_for_grant,
+                                base_offset: crate::memory::PAGE_SIZE,
+                            },
+                            Some(BorrowedFmapSource {
+                                src_base: source_base,
+                                mode: MmapMode::Shared,
+                                addr_space_lock: source_ref,
+                                addr_space_guard: source_guard,
+                            }),
+                            callee_ref,
+                            mapper,
+                            flusher,
+                        )
+                    },
+                )
+                .expect("install the real FmapBorrowed grant")
+        };
+        assert_eq!(
+            page_info.refcount(),
+            Some(RefCount::Shared(NonZeroUsize::new(2).unwrap()))
+        );
+
+        // Inject failure into the real PageMapper allocator after two
+        // intermediate tables have been allocated. Grant::borrow must remove
+        // that partial path, release its frame reference, and undo the source pin.
+        let free_frames_before_failed_borrow = crate::memory::free_frames();
+        {
+            let (mut callee_guard, mut borrower_guard) =
+                callee.acquire_two_write(&borrower, token.downgrade());
+            let mut failed_base = None;
+            let failed_borrow = borrower_guard.mmap_anywhere(
+                &borrower,
+                NonZeroUsize::new(1).unwrap(),
+                map_flags,
+                |base, _flags, mapper, flusher| {
+                    failed_base = Some(base);
+                    let _failpoint = crate::memory::PageTableAllocationFailpoint::after(2);
+                    Grant::borrow(
+                        Arc::clone(&callee),
+                        &mut *callee_guard,
+                        callee_base,
+                        base,
+                        1,
+                        map_flags,
+                        mapper,
+                        flusher,
+                        true,
+                        false,
+                        false,
+                    )
+                },
+            );
+            assert!(matches!(
+                failed_borrow,
+                Err(error) if error == Error::new(ENOMEM)
+            ));
+            let failed_base = failed_base.expect("mmap must invoke the failing borrow closure");
+            assert!(
+                borrower_guard.grants.contains(failed_base).is_none(),
+                "failed Grant::borrow must not publish a destination grant"
+            );
+            assert!(
+                borrower_guard
+                    .table
+                    .utable
+                    .translate(failed_base.start_address())
+                    .is_none(),
+                "rollback must remove the partially-created page-table path"
+            );
+            let (_, source_grant) = callee_guard
+                .grants
+                .contains(callee_base)
+                .expect("the source FmapBorrowed grant must remain registered");
+            assert!(
+                !source_grant.is_pinned(),
+                "failed eager borrow must undo its source pin"
+            );
+        }
+        assert_eq!(
+            page_info.refcount(),
+            Some(RefCount::Shared(NonZeroUsize::new(2).unwrap())),
+            "failed eager borrow must release the frame reference it acquired"
+        );
+        assert_eq!(
+            crate::memory::free_frames(),
+            free_frames_before_failed_borrow,
+            "partially allocated page-table frames must be reclaimed"
+        );
+
+        // Grant::borrow eagerly maps the same frame into a third address
+        // space, increments the real frame reference, and pins the callee's
+        // FmapBorrowed grant until the external mapping is unmapped.
+        let borrower_base = {
+            let (mut callee_guard, mut borrower_guard) =
+                callee.acquire_two_write(&borrower, token.downgrade());
+
+            borrower_guard
+                .mmap_anywhere(
+                    &borrower,
+                    NonZeroUsize::new(1).unwrap(),
+                    map_flags,
+                    |base, _flags, mapper, flusher| {
+                        Grant::borrow(
+                            Arc::clone(&callee),
+                            &mut *callee_guard,
+                            callee_base,
+                            base,
+                            1,
+                            map_flags,
+                            mapper,
+                            flusher,
+                            true,
+                            false,
+                            false,
+                        )
+                    },
+                )
+                .expect("borrow the callee's real FmapBorrowed grant")
+        };
+
+        assert_eq!(
+            page_info.refcount(),
+            Some(RefCount::Shared(NonZeroUsize::new(3).unwrap()))
+        );
+        for (address_space, page) in [
+            (&source, source_base),
+            (&callee, callee_base),
+            (&borrower, borrower_base),
+        ] {
+            assert_eq!(
+                translated_frame(address_space, page, &mut token).base(),
+                frame.base(),
+                "all three address spaces must map the same physical frame"
+            );
+        }
+        {
+            let guard = callee.acquire_read(token.downgrade());
+            let (_, info) = guard
+                .grants
+                .contains(callee_base)
+                .expect("callee's FmapBorrowed grant remains registered");
+            assert!(info.is_pinned());
+        }
+
+        // unpin=true must not override a live cross-address-space fmap pin.
+        // This is the real AddrSpace::munmap preflight against a real grant.
+        let failed_unmap = callee.munmap(PageSpan::new(callee_base, 1), true, &mut token);
+        assert!(matches!(
+            failed_unmap,
+            Err(error) if error == Error::new(EBUSY)
+        ));
+        {
+            let guard = callee.acquire_read(token.downgrade());
+            let (_, info) = guard
+                .grants
+                .contains(callee_base)
+                .expect("failed munmap must preserve the original grant");
+            assert!(info.is_pinned());
+        }
+        assert_eq!(
+            page_info.refcount(),
+            Some(RefCount::Shared(NonZeroUsize::new(3).unwrap())),
+            "failed preflight must not release any frame reference"
+        );
+        assert_eq!(
+            translated_frame(&callee, callee_base, &mut token).base(),
+            frame.base()
+        );
+
+        // Remove the real External grant. Its UnmapResult carries the actual
+        // source-address-space unpin notification and releases one frame ref.
+        let mut borrower_notifications = borrower
+            .munmap(PageSpan::new(borrower_base, 1), false, &mut token)
+            .expect("unmap the external borrower");
+        assert_eq!(borrower_notifications.len(), 1);
+        let borrower_notification = borrower_notifications
+            .pop()
+            .expect("one external unmap notification");
+        assert!(borrower_notification.file_desc.is_none());
+        assert!(borrower_notification.external_unpin.is_some());
+        borrower_notification
+            .unmap(&mut token)
+            .expect("deliver the external-unpin notification exactly once");
+        assert_eq!(close_observer::external_unpin_dispatches(), 1);
+        assert_eq!(
+            page_info.refcount(),
+            Some(RefCount::Shared(NonZeroUsize::new(2).unwrap()))
+        );
+        {
+            let guard = callee.acquire_read(token.downgrade());
+            let (_, info) = guard
+                .grants
+                .contains(callee_base)
+                .expect("the source fmap grant remains registered");
+            assert!(!info.is_pinned(), "the external unpin must clear the pin");
+        }
+
+        // The same callee unmap now succeeds. Its FmapBorrowed UnmapResult
+        // dispatches the scheme's real kfunmap callback exactly once.
+        let mut callee_notifications = callee
+            .munmap(PageSpan::new(callee_base, 1), true, &mut token)
+            .expect("unmap succeeds after the borrower releases its pin");
+        assert_eq!(callee_notifications.len(), 1);
+        let callee_notification = callee_notifications
+            .pop()
+            .expect("one fmap unmap notification");
+        assert!(callee_notification.file_desc.is_some());
+        assert!(callee_notification.external_unpin.is_none());
+        callee_notification
+            .unmap(&mut token)
+            .expect("the scheme's kfunmap callback must complete successfully");
+        assert_eq!(close_observer::funmap_dispatches(), 1);
+        assert_eq!(kfunmap_scheme.calls(), 1);
+        assert_eq!(
+            kfunmap_scheme.last_call(),
+            (
+                73,
+                crate::memory::PAGE_SIZE,
+                crate::memory::PAGE_SIZE,
+                syscall::MunmapFlags::NEEDS_SYNC.bits() as usize,
+            ),
+            "kfunmap must receive the original file number, offset, size, and sync flag"
+        );
+        assert_eq!(page_info.refcount(), Some(RefCount::One));
+        assert!(
+            callee
+                .acquire_read(token.downgrade())
+                .table
+                .utable
+                .translate(callee_base.start_address())
+                .is_none(),
+            "successful callee munmap must remove its PTE"
+        );
+        assert!(
+            borrower
+                .acquire_read(token.downgrade())
+                .table
+                .utable
+                .translate(borrower_base.start_address())
+                .is_none(),
+            "the released external PTE must remain absent"
+        );
+        assert_eq!(
+            translated_frame(&source, source_base, &mut token).base(),
+            frame.base(),
+            "the original owner must retain its mapping"
+        );
+
+        // The source owns the final reference. Its real munmap must return the
+        // PageInfo to the buddy allocator, not merely remove registry metadata.
+        assert!(source
+            .munmap(PageSpan::new(source_base, 1), false, &mut token)
+            .expect("unmap the final owner grant")
+            .is_empty());
+        assert_eq!(
+            page_info.refcount(),
+            None,
+            "the final source unmap must reclaim the frame"
+        );
+        assert!(source
+            .acquire_read(token.downgrade())
+            .table
+            .utable
+            .translate(source_base.start_address())
+            .is_none());
+
+        for address_space in [source, callee, borrower] {
+            Arc::try_unwrap(address_space)
+                .unwrap_or_else(|_| panic!("test must own each final address-space Arc"))
+                .into_drop(&mut token);
+        }
+        assert_eq!(
+            crate::memory::free_frames(),
+            free_frames_before,
+            "all source, grant, and page-table frames must return to the allocator"
+        );
+
+        drop(observer);
+        drop(description);
+    }
+
+    fn allocated_grant_info(flags: PageFlags<RmmA>) -> GrantInfo {
+        GrantInfo {
+            page_count: 1,
+            flags,
+            // This helper only compares metadata. It does not own a live
+            // mapping, so the synthetic GrantInfo must not claim to be mapped.
+            mapped: false,
+            provider: Provider::Allocated {
+                cow_file_ref: None,
+                phys_contiguous: false,
+            },
+        }
+    }
+
+    #[test]
+    fn adjacent_lpae_grants_compare_the_full_64_bit_page_flags() {
+        // ARMv7 LPAE stores UXN/PXN in descriptor bits 53 and 54. Set both
+        // bits even when the unit test itself runs on a 64-bit host.
+        let flags = PageFlags::<RmmA>::new()
+            .custom_flag_u64(1u64 << 53, true)
+            .custom_flag_u64(1u64 << 54, true);
+        let same_flags = flags;
+        let different_flags = flags.custom_flag_u64(1u64 << 54, false);
+
+        assert!(flags.data_u64() > u64::from(u32::MAX));
+        assert!(allocated_grant_info(flags)
+            .can_be_merged_if_adjacent(&allocated_grant_info(same_flags)));
+        assert!(!allocated_grant_info(flags)
+            .can_be_merged_if_adjacent(&allocated_grant_info(different_flags)));
     }
 }

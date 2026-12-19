@@ -88,13 +88,18 @@ pub fn excp_handler(excp: syscall::Exception) {
     let mut context = current.write(token.token());
 
     if !excp_handler_inner(excp, &mut context) {
+        // Copy packed fields before formatting to avoid unaligned references.
+        let exception_code = excp.code;
+        let exception_address = excp.address;
         // TODO: Let procmgr print this?
         info!(
-            "UNHANDLED EXCEPTION, CPU {}, PID {}, NAME {}, CONTEXT {}",
+            "UNHANDLED EXCEPTION, CPU {}, PID {}, NAME {}, CONTEXT {}, CODE {:#x}, ADDRESS {:#010x}",
             crate::cpu_id(),
             context.pid,
             context.name,
             context.debug_id,
+            exception_code,
+            exception_address,
         );
         drop(context);
         drop(current);

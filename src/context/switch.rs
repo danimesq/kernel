@@ -246,47 +246,16 @@ enum ScheduleResult {
     AllContextsIdle,
 }
 
-// There's a separation between the sched context and current context: the former context is the
-// owner of the current timeslice, and may be blocked or even Dead, whereas the latter is the
-// context whose state the CPU and the rest of the kernel is currently "configured to run" (e.g.
-// address space, registers). This function only modifies the sched context.
-//
-// Unless the new sched context is the current context (i.e. context A holds the timeslice,
-// direct-switches to B, A's timeslice expires, and the scheduler picked B), the caller should then
-// *switch* to the new context.
-fn schedule(
+// Drain wakeups into the scheduler run queue. This is shared by the normal
+// schedule path and tests that exercise the real wakeup/address-space handoff.
+fn enqueue_woken_contexts(
     percpu: &PercpuBlock,
     schedule_time: u128,
+    prev_context_ptr: *const ContextLock,
+    cur_context_ptr: *const ContextLock,
+    cur_context_guard: &mut Option<ArcContextLockWriteGuard>,
     token: &mut CleanLockToken,
-) -> ScheduleResult {
-    percpu.stats.add_context_switch(percpu.inside_syscall.get());
-
-    //set PIT Interrupt counter to 0, giving each process same amount of PIT ticks
-    percpu.switch_internals.pit_ticks.set(0);
-
-    // Lock the previous (sched) and (real) current context.
-    let (mut prev_context_guard, mut cur_context_guard) = {
-        let sched_lock = percpu.switch_internals.sched_context();
-        let cur_lock = percpu.switch_internals.current_context();
-
-        // We are careful not to lock these contexts twice
-        if Arc::ptr_eq(&sched_lock, &cur_lock) {
-            (unsafe { sched_lock.write_arc() }, None)
-        } else {
-            let (a, b) = unsafe { write_two_arcs(&sched_lock, &cur_lock) };
-            (a, Some(b))
-        }
-    };
-    let prev_context_ptr = Arc::as_ptr(ArcContextLockWriteGuard::rwlock(&prev_context_guard));
-    let cur_context_ptr = cur_context_guard
-        .as_ref()
-        .map(|g| Arc::as_ptr(ArcContextLockWriteGuard::rwlock(g)))
-        .unwrap_or(prev_context_ptr);
-    #[cfg(feature = "drop_panic")]
-    assert!(!cur_context_guard.as_ref().is_some_and(|g| Arc::ptr_eq(
-        ArcContextLockWriteGuard::rwlock(g),
-        &percpu.switch_internals.idle_context()
-    )));
+) {
     {
         // Alarm (previously in update_runnable)
         let mut wakeups = percpu.switch_internals.tmp_wakeups.borrow_mut();
@@ -429,6 +398,57 @@ fn schedule(
             }
         }
     }
+}
+
+// There's a separation between the sched context and current context: the former context is the
+// owner of the current timeslice, and may be blocked or even Dead, whereas the latter is the
+// context whose state the CPU and the rest of the kernel is currently "configured to run" (e.g.
+// address space, registers). This function only modifies the sched context.
+//
+// Unless the new sched context is the current context (i.e. context A holds the timeslice,
+// direct-switches to B, A's timeslice expires, and the scheduler picked B), the caller should then
+// *switch* to the new context.
+fn schedule(
+    percpu: &PercpuBlock,
+    schedule_time: u128,
+    token: &mut CleanLockToken,
+) -> ScheduleResult {
+    percpu.stats.add_context_switch(percpu.inside_syscall.get());
+
+    //set PIT Interrupt counter to 0, giving each process same amount of PIT ticks
+    percpu.switch_internals.pit_ticks.set(0);
+
+    // Lock the previous (sched) and (real) current context.
+    let (mut prev_context_guard, mut cur_context_guard) = {
+        let sched_lock = percpu.switch_internals.sched_context();
+        let cur_lock = percpu.switch_internals.current_context();
+
+        // We are careful not to lock these contexts twice
+        if Arc::ptr_eq(&sched_lock, &cur_lock) {
+            (unsafe { sched_lock.write_arc() }, None)
+        } else {
+            let (a, b) = unsafe { write_two_arcs(&sched_lock, &cur_lock) };
+            (a, Some(b))
+        }
+    };
+    let prev_context_ptr = Arc::as_ptr(ArcContextLockWriteGuard::rwlock(&prev_context_guard));
+    let cur_context_ptr = cur_context_guard
+        .as_ref()
+        .map(|g| Arc::as_ptr(ArcContextLockWriteGuard::rwlock(g)))
+        .unwrap_or(prev_context_ptr);
+    #[cfg(feature = "drop_panic")]
+    assert!(!cur_context_guard.as_ref().is_some_and(|g| Arc::ptr_eq(
+        ArcContextLockWriteGuard::rwlock(g),
+        &percpu.switch_internals.idle_context()
+    )));
+    enqueue_woken_contexts(
+        percpu,
+        schedule_time,
+        prev_context_ptr,
+        cur_context_ptr,
+        &mut cur_context_guard,
+        token,
+    );
 
     /* // uncomment to debug contexts count
     let cpu_count = crate::cpu_count() as usize;
@@ -1229,6 +1249,19 @@ unsafe fn switch_to(
     // Set the previous context as "not running"
     prev_context.running = false;
 
+    // This is the independent scheduler-side observation for the ARMv7
+    // ForceKill smoke: the dead userspace context has lost its CPU execution
+    // slot and a distinct next context has been selected.
+    #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+    if prev_context.userspace && prev_context.status.is_dead() {
+        assert!(!prev_context.running);
+        assert!(!core::ptr::eq(prev_context, next_context));
+        println!(
+            "ARMV7: SCHEDULER SWITCHED AWAY FROM DEAD USER CONTEXT id={}",
+            prev_context.debug_id
+        );
+    }
+
     // Set the next context as "running"
     next_context.running = true;
     // Set the CPU ID for the next context
@@ -1519,6 +1552,309 @@ mod tests {
             tasks.push(task);
         }
         tasks
+    }
+
+    #[test]
+    fn userscheme_response_real_munmap_and_scheduler_handoff_share_one_interleaving() {
+        use core::num::NonZeroUsize;
+        use std::sync::{Arc as StdArc, Barrier};
+
+        use crate::{
+            context::{
+                file::close_observer,
+                memory::{AddrSpaceWrapper, Grant, PageSpan},
+                ContextRef,
+            },
+            scheme::user::respond_with_real_unmap_for_scheduler_test,
+        };
+        use syscall::flag::MapFlags;
+
+        close_observer::install_mock_percpu();
+        let percpu = PercpuBlock::current();
+        let current = Arc::clone(&percpu.switch_internals.current_context());
+        unsafe {
+            percpu
+                .switch_internals
+                .set_idle_context(Arc::clone(&current));
+            percpu
+                .switch_internals
+                .set_sched_context(Arc::clone(&current));
+        }
+
+        let mut token = unsafe { CleanLockToken::new() };
+        let map_flags = MapFlags::PROT_READ | MapFlags::PROT_WRITE;
+
+        // Give the handler a real, allocator-backed mapping. UserInner::respond
+        // must remove this grant through AddrSpaceWrapper::munmap before it
+        // publishes the response or wakes the waiting caller.
+        let callee_address_space =
+            AddrSpaceWrapper::new().expect("create the handler's real address space");
+        let callee_page = {
+            let mut callee_guard = callee_address_space.acquire_write(token.downgrade());
+            callee_guard
+                .mmap_anywhere(
+                    &callee_address_space,
+                    NonZeroUsize::new(1).expect("one page is non-zero"),
+                    map_flags,
+                    |base, flags, mapper, flusher| {
+                        Grant::zeroed_phys_contiguous(
+                            PageSpan::new(base, 1),
+                            flags,
+                            mapper,
+                            flusher,
+                            syscall::NumaMemoryPolicy::NodeLocalLeniant,
+                        )
+                        .map_err(|_| syscall::Error::new(syscall::ENOMEM))
+                    },
+                )
+                .expect("install a real handler-owned grant")
+        };
+        {
+            let callee_guard = callee_address_space.acquire_read(token.downgrade());
+            assert!(callee_guard.grants.contains(callee_page).is_some());
+            assert!(
+                callee_guard
+                    .table
+                    .utable
+                    .translate(callee_page.start_address())
+                    .is_some(),
+                "the handler mapping must exist before UserScheme responds"
+            );
+        }
+
+        let mut handler_context = Context::new_test_context();
+        let _ = handler_context
+            .set_addr_space(Some(Arc::clone(&callee_address_space)), token.downgrade());
+        let handler = Arc::new(ContextLock::new(handler_context));
+
+        // The waiter also owns a real address space so the production
+        // select_next_context path must acquire its address-space read guard.
+        let waiter_address_space =
+            AddrSpaceWrapper::new().expect("create the waiter's real address space");
+        let mut waiting_context = Context::new_test_context();
+        waiting_context.status = Status::Blocked;
+        waiting_context.userspace = true;
+        // The close-observer mock CPU is thread-local, not registered in
+        // ALL_PERCPU_BLOCKS, so LogicalCpuSet::all() is empty here. Force the
+        // lazy set and explicitly include the CPU running this scheduler test.
+        waiting_context.sched_affinity.atomic_set(percpu.cpu_id);
+        waiting_context.set_addr_space(Some(Arc::clone(&waiter_address_space)), token.downgrade());
+        let waiting = Arc::new(ContextLock::new(waiting_context));
+        let context_ref = ContextRef(Arc::clone(&waiting));
+        crate::context::contexts_mut(token.downgrade()).insert(context_ref.clone());
+
+        // Pause after the actual munmap has committed but before
+        // respond_with_unmap publishes Responded and invokes unblock_context.
+        // The helper asserts that the request is still Responding and the
+        // caller is still Blocked at this exact boundary.
+        let unmap_committed = StdArc::new(Barrier::new(2));
+        let allow_publication = StdArc::new(Barrier::new(2));
+        let worker_unmap_committed = StdArc::clone(&unmap_committed);
+        let worker_allow_publication = StdArc::clone(&allow_publication);
+        let observer_caller = Arc::clone(&waiting);
+        let observer_callee_addr_space = Arc::clone(&callee_address_space);
+        let barrier_worker = std::thread::spawn(move || {
+            close_observer::install_mock_percpu();
+            worker_unmap_committed.wait();
+
+            // Inspect the committed-but-not-yet-published state from another
+            // host thread while the response path is paused at the barrier.
+            let mut observer_token = unsafe { CleanLockToken::new() };
+            let caller_still_blocked = matches!(
+                observer_caller.read(observer_token.token()).status,
+                Status::Blocked
+            );
+            let (callee_grant_removed, callee_pte_removed) = {
+                let callee_guard =
+                    observer_callee_addr_space.acquire_read(observer_token.downgrade());
+                (
+                    callee_guard.grants.contains(callee_page).is_none(),
+                    callee_guard
+                        .table
+                        .utable
+                        .translate(callee_page.start_address())
+                        .is_none(),
+                )
+            };
+
+            // Always release the responder before asserting, so a failing
+            // observation reports a test failure rather than stranding the
+            // response thread at the second barrier.
+            worker_allow_publication.wait();
+            assert!(
+                caller_still_blocked,
+                "the caller must still be blocked while the responder pauses before publication"
+            );
+            assert!(
+                callee_grant_removed,
+                "the real callee munmap must already have removed the grant"
+            );
+            assert!(
+                callee_pte_removed,
+                "the real callee munmap must already have removed the PTE"
+            );
+        });
+
+        let inner = respond_with_real_unmap_for_scheduler_test(
+            &handler,
+            &waiting,
+            PageSpan::new(callee_page, 1),
+            &mut token,
+            || {
+                unmap_committed.wait();
+                allow_publication.wait();
+            },
+        );
+        barrier_worker
+            .join()
+            .expect("the deterministic response barrier worker must finish");
+
+        // The real callee munmap committed before publication. Its grant and
+        // leaf PTE must both be absent, and only then may the waiter be woken.
+        {
+            let callee_guard = callee_address_space.acquire_read(token.downgrade());
+            assert!(
+                callee_guard.grants.contains(callee_page).is_none(),
+                "successful callee munmap must remove the grant from its registry"
+            );
+            assert!(
+                callee_guard
+                    .table
+                    .utable
+                    .translate(callee_page.start_address())
+                    .is_none(),
+                "successful callee munmap must remove the real PTE"
+            );
+        }
+        assert!(matches!(
+            waiting.read(token.token()).status,
+            Status::Runnable
+        ));
+        assert_eq!(
+            percpu.switch_internals.local_wakeup_list.borrow().len(),
+            1,
+            "UserInner::respond must publish exactly one local scheduler wakeup"
+        );
+
+        // Drain the same production wakeup list used by schedule(), enqueue
+        // the caller on the real run queue, and select it through the normal
+        // scheduler candidate path.
+        let current_ptr = Arc::as_ptr(&current);
+        let mut current_guard = None;
+        enqueue_woken_contexts(
+            percpu,
+            1,
+            current_ptr,
+            current_ptr,
+            &mut current_guard,
+            &mut token,
+        );
+
+        {
+            let guard = waiting.read(token.token());
+            assert!(guard.status.is_runnable());
+            assert!(guard.queue_key.is_some());
+            assert_eq!(guard.cpu_id, Some(percpu.cpu_id));
+        }
+        assert_eq!(
+            percpu.switch_internals.run_queue.lock().queue.len(),
+            1,
+            "the real scheduler must insert the woken caller into its run queue"
+        );
+
+        // Exercise the scheduler's actual candidate selection. Disable only
+        // work-stealing for this single-CPU fixture; selection and address-space
+        // acquisition still run through production scheduler code.
+        percpu
+            .switch_internals
+            .steal_counter
+            .store(1, Ordering::Relaxed);
+        let mut previous_guard = unsafe { current.write_arc() };
+        let selected = select_next_context(
+            percpu,
+            percpu.cpu_id,
+            1,
+            0,
+            true,
+            &mut previous_guard,
+            &mut current_guard,
+        );
+
+        match selected {
+            NextContextResult::Other(guard, Some(address_space_guard)) => {
+                assert!(Arc::ptr_eq(
+                    &waiting,
+                    ArcContextLockWriteGuard::rwlock(&guard)
+                ));
+                // A Some guard proves the selected caller's real AddrSpace
+                // was acquired for the impending architecture switch.
+                drop(address_space_guard);
+                drop(guard);
+            }
+            NextContextResult::Other(guard, None) => {
+                let selected_waiter =
+                    Arc::ptr_eq(&waiting, ArcContextLockWriteGuard::rwlock(&guard));
+                panic!(
+                    "scheduler selected Other(waiter={selected_waiter}) without an AddrSpace guard"
+                );
+            }
+            NextContextResult::CurrentContext => {
+                panic!("scheduler selected the previous current context instead of the waiter");
+            }
+            NextContextResult::None => {
+                let guard = waiting.read(token.token());
+                panic!(
+                    "scheduler found no candidate: runnable={}, running={}, currently_scheduled={}, has_addr_space={}, affinity={}, queue_key_present={}",
+                    guard.status.is_runnable(),
+                    guard.running,
+                    guard.currently_scheduled,
+                    guard.addr_space.is_some(),
+                    guard.sched_affinity.contains(percpu.cpu_id),
+                    guard.queue_key.is_some(),
+                );
+            }
+        }
+        assert_eq!(
+            percpu.switch_internals.run_queue.lock().queue.len(),
+            0,
+            "selection must consume the queued caller"
+        );
+
+        // The response fixture leaves a Responded entry that must be cleaned
+        // through the same explicit final-owner path as production teardown.
+        match Arc::try_unwrap(inner) {
+            Ok(inner) => inner.into_drop(&mut token),
+            Err(_) => panic!("the integrated response fixture must own the final UserInner Arc"),
+        }
+
+        crate::context::contexts_mut(token.downgrade()).remove(&context_ref);
+
+        let waiter_detach_token: crate::sync::LockToken<'_, crate::sync::L0> = token.downgrade();
+        let detached_waiter_addr_space = {
+            let mut waiting_guard = waiting.write(waiter_detach_token);
+            let (waiting_context, addr_space_token) = waiting_guard.token_split();
+            waiting_context.set_addr_space(None, addr_space_token)
+        };
+        drop(detached_waiter_addr_space);
+
+        let handler_detach_token: crate::sync::LockToken<'_, crate::sync::L0> = token.downgrade();
+        let detached_handler_addr_space = {
+            let mut handler_guard = handler.write(handler_detach_token);
+            let (handler_context, addr_space_token) = handler_guard.token_split();
+            handler_context.set_addr_space(None, addr_space_token)
+        };
+        drop(detached_handler_addr_space);
+
+        drop(previous_guard);
+        drop(waiting);
+        drop(handler);
+
+        Arc::try_unwrap(waiter_address_space)
+            .unwrap_or_else(|_| panic!("the test must own the waiter's final address-space Arc"))
+            .into_drop(&mut token);
+        Arc::try_unwrap(callee_address_space)
+            .unwrap_or_else(|_| panic!("the test must own the callee's final address-space Arc"))
+            .into_drop(&mut token);
     }
 
     #[test]

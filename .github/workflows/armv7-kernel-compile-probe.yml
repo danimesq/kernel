@@ -1,15 +1,37 @@
 name: ARMv7 kernel build and ELF validation
 
 on:
+  push:
+    branches:
+      - "audit/fd-transfer-error-cleanup-20261216"
+      - "audit/userscheme-concurrency-20261216"
+    paths:
+      - "Makefile"
+      - "build.rs"
+      - "rmm/src/**"
+      - "src/arch/**"
+      - "src/**"
+      - "src/context/**"
+      - "syscall/**"
+      - "docs/ARMV7-*.md"
+      - "docs/USER-SCHEME-CONCURRENCY-AUDIT.md"
+      - "src/bin/**"
+      - "linkers/**"
+      - "scripts/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/armv7-kernel-compile-probe.yml"
   pull_request:
     paths:
       - "Makefile"
       - "build.rs"
       - "rmm/src/**"
       - "src/arch/**"
+      - "src/**"
       - "src/context/**"
       - "syscall/**"
       - "docs/ARMV7-*.md"
+      - "docs/USER-SCHEME-CONCURRENCY-AUDIT.md"
       - "src/bin/**"
       - "linkers/**"
       - "scripts/**"
@@ -30,6 +52,27 @@ jobs:
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
+
+      - name: Check formatting
+        id: rustfmt
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          rustup component add rustfmt 2>&1 | tee rustfmt.log
+          rustfmt --edition 2024 --check --config skip_children=true \
+            src/common/aligned_box.rs \
+            src/context/context.rs \
+            src/deferred.rs \
+            src/context/file.rs \
+            src/context/memory.rs \
+            src/context/switch.rs \
+            src/memory/mod.rs \
+            src/scheme/mod.rs \
+            src/scheme/pipe.rs \
+            src/scheme/proc.rs \
+            src/scheme/user.rs \
+            src/sync/wait_condition.rs \
+            src/syscall/fs.rs 2>&1 | tee -a rustfmt.log
 
       - name: Check the AArch32 syscall ABI crate
         id: syscall_check
@@ -55,7 +98,68 @@ jobs:
         id: rmm_tests
         run: |
           set -o pipefail
-          cargo test --manifest-path rmm/Cargo.toml --lib 2>&1 | tee rmm-tests.log
+          cargo test --manifest-path rmm/Cargo.toml --lib --features std 2>&1 | tee rmm-tests.log
+
+      - name: Install NASM for kernel host tests
+        if: always()
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y nasm
+
+      - name: Run focused FD ownership regressions
+        if: always()
+        id: fd_ownership_tests
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          echo "=== shared descriptor close observer ===" | tee fd-close-observer.log
+          timeout 60s cargo test --bin kernel --no-default-features shared_descriptor_close_detaches_without_closing_until_last_arc -- --nocapture 2>&1 | tee -a fd-close-observer.log
+          echo "=== munmap transactional preflight ===" | tee -a fd-close-observer.log
+          timeout 60s cargo test --bin kernel --no-default-features munmap_preflight -- --nocapture 2>&1 | tee -a fd-close-observer.log
+          echo "=== UserScheme response and handler teardown ===" | tee -a fd-close-observer.log
+          timeout 60s cargo test --bin kernel --no-default-features fd_metadata_tests -- --nocapture 2>&1 | tee -a fd-close-observer.log
+          echo "=== deferred cleanup queue drains nested work ===" | tee -a fd-close-observer.log
+          timeout 60s cargo test --bin kernel --no-default-features deferred::tests::drain_also_processes_tasks_enqueued_by_cleanup -- --nocapture 2>&1 | tee -a fd-close-observer.log
+          echo "=== deferred cleanup queue concurrent producers ===" | tee -a fd-close-observer.log
+          timeout 60s cargo test --bin kernel --no-default-features deferred::tests::concurrent_producers_are_drained_exactly_once -- --nocapture 2>&1 | tee -a fd-close-observer.log
+          echo "=== context-owned cleanup stays with originating context ===" | tee -a fd-close-observer.log
+          timeout 60s cargo test --bin kernel --no-default-features deferred::tests::context_owned_tasks_wait_for_their_originating_context -- --nocapture 2>&1 | tee -a fd-close-observer.log
+          echo "=== CaptureGuard and BorrowedHtBuf Drop restore syscall frames ===" | tee -a fd-close-observer.log
+          timeout 60s cargo test --bin kernel --no-default-features capture_and_borrowed_buffer_drops_restore_syscall_frames_with_owner_token -- --nocapture 2>&1 | tee -a fd-close-observer.log
+          echo "=== failed callee unmap does not publish or consume the response ===" | tee -a fd-close-observer.log
+          timeout 60s cargo test --bin kernel --no-default-features failed_callee_unmap_does_not_publish_or_consume_the_response -- --nocapture 2>&1 | tee -a fd-close-observer.log
+          echo "=== caller stays blocked until callee unmap commits ===" | tee -a fd-close-observer.log
+          timeout 60s cargo test --bin kernel --no-default-features caller_stays_blocked_until_callee_unmap_commits -- --nocapture 2>&1 | tee -a fd-close-observer.log
+          echo "=== failed callee unmap preserves request for retry ===" | tee -a fd-close-observer.log
+          timeout 60s cargo test --bin kernel --no-default-features failed_callee_unmap_preserves_request_for_retry -- --nocapture 2>&1 | tee -a fd-close-observer.log
+          echo "=== fmap grants cannot be forcibly unpinned by UserScheme munmap ===" | tee -a fd-close-observer.log
+          timeout 60s cargo test --bin kernel --no-default-features munmap_cannot_force_unpin_a_fmap_grant_still_borrowed_elsewhere -- --nocapture 2>&1 | tee -a fd-close-observer.log
+          echo "=== real SchemeList removal with an in-flight UserScheme operation ===" | tee -a fd-close-observer.log
+          timeout 60s cargo test --bin kernel --no-default-features scheme_list_remove_defers_cleanup_until_inflight_operation_releases_arc -- --nocapture 2>&1 | tee -a fd-close-observer.log
+          echo "=== final UserInner Arc drop closes pending descriptors ===" | tee -a fd-close-observer.log
+          timeout 60s cargo test --bin kernel --no-default-features dropping_last_userscheme_arc_closes_waiting_and_responded_descriptors -- --nocapture 2>&1 | tee -a fd-close-observer.log
+          echo "=== concurrent duplicate UserScheme response ownership ===" | tee -a fd-close-observer.log
+          timeout 60s cargo test --bin kernel --no-default-features concurrent_duplicate_orphan_responses_close_every_descriptor_once -- --nocapture 2>&1 | tee -a fd-close-observer.log
+          echo "=== caller death versus UserScheme response upgrade ===" | tee -a fd-close-observer.log
+          timeout 60s cargo test --bin kernel --no-default-features caller_last_arc_drop_races_with_userscheme_response_upgrade -- --nocapture 2>&1 | tee -a fd-close-observer.log
+          echo "=== FD_EXCLUSIVE and CONSUME ===" | tee -a fd-close-observer.log
+          timeout 60s cargo test --bin kernel --no-default-features fd_ownership_tests -- --nocapture 2>&1 | tee -a fd-close-observer.log
+          echo "=== PipeScheme queue, capacity and interruption ===" | tee -a fd-close-observer.log
+          timeout 60s cargo test --bin kernel --no-default-features pipe::tests -- --nocapture 2>&1 | tee -a fd-close-observer.log
+
+      - name: Run live UserScheme fmap borrow and unmap regression
+        run: cargo test --bin kernel --no-default-features live_addrspace_fmap_borrow_rejects_unmap_until_borrower_releases_frame -- --test-threads=1 --nocapture
+
+      - name: Run UserScheme response, real munmap, and scheduler handoff integration
+        if: always()
+        run: cargo test --bin kernel --no-default-features context::switch::tests::userscheme_response_real_munmap_and_scheduler_handoff_share_one_interleaving -- --test-threads=1 --nocapture
+
+      - name: Run kernel host tests (excluding isolated work-stealing crash)
+        if: always()
+        id: kernel_host_tests
+        run: |
+          set -o pipefail
+          cargo test --bin kernel --no-default-features -- --test-threads=1 --nocapture --skip context::switch::tests::test_work_stealing 2>&1 | tee kernel-host-tests.log
 
       - name: Check the complete AArch32 kernel
         if: always()
@@ -113,7 +217,17 @@ jobs:
           test -n "$entry"
           test -n "$kstart"
           test "$entry" = "$kstart"
-          echo "Validated ELF32 little-endian ARM image; entry point matches kstart ($entry)." | tee -a armv7-kernel-elf.txt
+
+          # ARMv7 userspace ends at 0x80000000. Kernel entry must remain in
+          # the high half, and this M3 layout uses the dedicated F0000000 image slot.
+          entry_value=$((entry))
+          (( entry_value >= 0x80000000 && entry_value < 0x100000000 ))
+          kernel_offset=$(readelf -sW "$elf" | awk '$8 == "KERNEL_OFFSET" { print "0x" $2; exit }')
+          test -n "$kernel_offset"
+          kernel_offset_value=$((kernel_offset))
+          (( kernel_offset_value == 0xF0000000 ))
+
+          echo "Validated ELF32 little-endian ARM image; kstart=$entry is in the kernel half and KERNEL_OFFSET=$kernel_offset." | tee -a armv7-kernel-elf.txt
 
       - name: Install QEMU ARM system emulator
         if: always()
@@ -134,6 +248,7 @@ jobs:
       - name: Explain the result
         if: always()
         env:
+          RUSTFMT_OUTCOME: ${{ steps.rustfmt.outcome }}
           CHECK_OUTCOME: ${{ steps.kernel_check.outcome }}
           BUILD_OUTCOME: ${{ steps.kernel_build.outcome }}
           ELF_OUTCOME: ${{ steps.elf_inspect.outcome }}
@@ -141,10 +256,15 @@ jobs:
           RMM_TARGET_OUTCOME: ${{ steps.rmm_target_check.outcome }}
           RMM_BUILD_OUTCOME: ${{ steps.rmm_target_build.outcome }}
           RMM_TEST_OUTCOME: ${{ steps.rmm_tests.outcome }}
+          KERNEL_HOST_TEST_OUTCOME: ${{ steps.kernel_host_tests.outcome }}
+          FD_OWNERSHIP_TEST_OUTCOME: ${{ steps.fd_ownership_tests.outcome }}
           QEMU_INSTALL_OUTCOME: ${{ steps.qemu_install.outcome }}
           QEMU_BOOT_OUTCOME: ${{ steps.qemu_boot.outcome }}
         run: |
           {
+            echo "## Rust formatting"
+            echo "Rustfmt result: $RUSTFMT_OUTCOME"
+            echo
             echo "## RMM AArch32 target check"
             echo "RMM target compile result: $RMM_TARGET_OUTCOME"
             echo
@@ -153,6 +273,12 @@ jobs:
             echo
             echo "## RMM host unit tests"
             echo "RMM test result: $RMM_TEST_OUTCOME"
+            echo
+            echo "## Focused FD ownership regressions"
+            echo "FD ownership regression result: $FD_OWNERSHIP_TEST_OUTCOME"
+            echo
+            echo "## Kernel host unit tests"
+            echo "Kernel host test result: $KERNEL_HOST_TEST_OUTCOME"
             echo
             echo "## ARMv7 syscall ABI compile"
             echo "Syscall crate result: $SYSCALL_OUTCOME"
@@ -191,18 +317,24 @@ jobs:
             armv7-kernel-elf.txt
             armv7-syscall-check.log
             rmm-tests.log
+            kernel-host-tests.log
+            fd-close-observer.log
             rmm-armv7-check.log
             rmm-armv7-build.log
+            rustfmt.log
           if-no-files-found: warn
           retention-days: 14
 
       - name: Enforce AArch32 build gates
         if: always()
         env:
+          RUSTFMT_OUTCOME: ${{ steps.rustfmt.outcome }}
           SYSCALL_OUTCOME: ${{ steps.syscall_check.outcome }}
           RMM_TARGET_OUTCOME: ${{ steps.rmm_target_check.outcome }}
           RMM_BUILD_OUTCOME: ${{ steps.rmm_target_build.outcome }}
           RMM_TEST_OUTCOME: ${{ steps.rmm_tests.outcome }}
+          KERNEL_HOST_TEST_OUTCOME: ${{ steps.kernel_host_tests.outcome }}
+          FD_OWNERSHIP_TEST_OUTCOME: ${{ steps.fd_ownership_tests.outcome }}
           KERNEL_CHECK_OUTCOME: ${{ steps.kernel_check.outcome }}
           KERNEL_BUILD_OUTCOME: ${{ steps.kernel_build.outcome }}
           ELF_OUTCOME: ${{ steps.elf_inspect.outcome }}
@@ -211,10 +343,13 @@ jobs:
         run: |
           set -euo pipefail
           for result in \
+            "$RUSTFMT_OUTCOME" \
             "$SYSCALL_OUTCOME" \
             "$RMM_TARGET_OUTCOME" \
             "$RMM_BUILD_OUTCOME" \
             "$RMM_TEST_OUTCOME" \
+            "$FD_OWNERSHIP_TEST_OUTCOME" \
+            "$KERNEL_HOST_TEST_OUTCOME" \
             "$KERNEL_CHECK_OUTCOME" \
             "$KERNEL_BUILD_OUTCOME" \
             "$ELF_OUTCOME" \

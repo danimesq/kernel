@@ -26,6 +26,16 @@ pub fn new_kfx() -> Result<AlignedBox<[u8], { KFX_ALIGN }>> {
     Ok(kfx)
 }
 
+// Host tests construct initial contexts but never perform a privileged ring-3
+// transition. Keep a valid, deliberately inert return target without requiring
+// the boot-time syscall trampoline to be linked into the test executable.
+#[cfg(test)]
+extern "C" fn host_test_enter_usermode() -> ! {
+    loop {
+        core::hint::spin_loop();
+    }
+}
+
 // TODO: stack guarding?
 
 #[repr(C)]
@@ -100,9 +110,13 @@ impl Context {
                 (*stack_top.cast::<InterruptStack>()).init();
 
                 stack_top = stack_top.sub(size_of::<usize>());
-                stack_top
-                    .cast::<usize>()
-                    .write(crate::arch::interrupt::syscall::enter_usermode as *const () as usize);
+                #[cfg(test)]
+                let enter_usermode = host_test_enter_usermode as *const ();
+                #[cfg(not(test))]
+                let enter_usermode =
+                    crate::arch::interrupt::syscall::enter_usermode as *const ();
+
+                stack_top.cast::<usize>().write(enter_usermode as usize);
             }
 
             stack_top = stack_top.sub(size_of::<usize>());

@@ -66,7 +66,10 @@ impl Arch for Armv7LpaeArch {
         Self::ENTRY_FLAG_DEFAULT_PAGE as u64 | Self::ENTRY_FLAG_NO_EXEC_U64;
     const ENTRY_FLAG_DEFAULT_TABLE_U64: u64 =
         Self::ENTRY_FLAG_DEFAULT_TABLE as u64 | Self::ENTRY_FLAG_TABLE_NO_EXEC_U64;
-    const ENTRY_FLAG_TABLE_NO_EXEC_U64: u64 = (1u64 << 60) | (1u64 << 59); // XNTable | PXNTable
+    // This kernel page-table subtree contains both executable .text leaves and
+    // execute-never data leaves. Do not set XNTable/PXNTable on intermediate
+    // descriptors; keep execute permissions at the leaf-page level.
+    const ENTRY_FLAG_TABLE_NO_EXEC_U64: u64 = 0;
     const ENTRY_FLAG_TABLE_NO_GLOBAL_U64: u64 = 0;
 
     const PAGE_ADDRESS_SHIFT: usize = 32;
@@ -126,14 +129,17 @@ impl Arch for Armv7LpaeArch {
         #[cfg(target_arch = "arm")]
         unsafe {
             let zero: u32 = 0;
+
+            core::arch::asm!("dsb ishst", options(nostack, preserves_flags));
+            // ARMv7-A TLBIALL invalidates all unlocked unified-TLB entries
+            // on this PE. The Rt operand is architecturally ignored.
             core::arch::asm!(
-                "dsb ishst",
                 "mcr p15, 0, {zero}, c8, c7, 0",
-                "dsb ish",
-                "isb",
                 zero = in(reg) zero,
                 options(nostack, preserves_flags)
             );
+            core::arch::asm!("dsb ish", options(nostack, preserves_flags));
+            core::arch::asm!("isb", options(nostack, preserves_flags));
         }
     }
 
@@ -161,6 +167,7 @@ impl Arch for Armv7LpaeArch {
     unsafe fn set_table(_table_kind: TableKind, address: PhysicalAddress) {
         #[cfg(target_arch = "arm")]
         unsafe {
+
             let table_base = address.data_u64();
             assert_eq!(
                 table_base & !TTBR0_BASE_ADDRESS_MASK,
@@ -177,6 +184,7 @@ impl Arch for Armv7LpaeArch {
                 high = in(reg) high,
                 options(nostack, preserves_flags)
             );
+
             Self::invalidate_all();
         }
         #[cfg(not(target_arch = "arm"))]
@@ -237,9 +245,23 @@ mod tests {
 
     #[test]
     fn block_descriptor_uses_lpae_type_bit() {
+        let page_flags = Armv7LpaeArch::ENTRY_FLAG_DEFAULT_PAGE_U64;
+        assert!(Armv7LpaeArch::entry_set_large(
+            core::num::NonZeroU8::new(1).unwrap(),
+            page_flags,
+        ).is_some());
+        assert!(Armv7LpaeArch::entry_set_large(
+            core::num::NonZeroU8::new(2).unwrap(),
+            page_flags,
+        ).is_some());
+        assert!(Armv7LpaeArch::entry_set_large(
+            core::num::NonZeroU8::new(3).unwrap(),
+            page_flags,
+        ).is_none());
+
         let page = PageEntry::<Armv7LpaeArch>::try_new_u64(
             0x4000_0000,
-            Armv7LpaeArch::ENTRY_FLAG_DEFAULT_PAGE_U64,
+            page_flags,
         ).unwrap();
         let block = unsafe {
             PageEntry::<Armv7LpaeArch>::from_data_u64(
@@ -265,6 +287,18 @@ mod tests {
     fn page_flags_include_privileged_and_unprivileged_xn() {
         let flags = PageFlags::<Armv7LpaeArch>::new();
         assert_eq!(flags.data_u64() & ((1u64 << 53) | (1u64 << 54)), (1u64 << 53) | (1u64 << 54));
+    }
+
+    #[test]
+    fn table_descriptors_leave_execute_policy_to_leaf_pages() {
+        let xn_mask = (1u64 << 53) | (1u64 << 54);
+        let table_flags = PageFlags::<Armv7LpaeArch>::new_table();
+        let data_page_flags = PageFlags::<Armv7LpaeArch>::new();
+        let executable_page_flags = PageFlags::<Armv7LpaeArch>::new().execute(true);
+
+        assert_eq!(table_flags.data_u64() & xn_mask, 0);
+        assert_eq!(data_page_flags.data_u64() & xn_mask, xn_mask);
+        assert_eq!(executable_page_flags.data_u64() & xn_mask, 0);
     }
 
     #[test]

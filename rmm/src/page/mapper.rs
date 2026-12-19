@@ -306,7 +306,10 @@ unsafe fn unmap_phys_inner<A: Arch>(
             (Some(_), _) => table.next(i)?,
         };
 
-        let res = unmap_phys_inner(virt, &mut subtable, unmap_parents, allocator)?;
+        // Preserve the recursive result while still pruning an empty child
+        // table when the requested leaf was never installed. This matters when
+        // map_phys ran out of table frames after creating one or more ancestors.
+        let res = unmap_phys_inner(virt, &mut subtable, unmap_parents, allocator);
 
         if unmap_parents {
             // TODO: Use a counter? This would reduce the remaining number of available bits, but could be
@@ -321,7 +324,94 @@ unsafe fn unmap_phys_inner<A: Arch>(
             }
         }
 
-        Some(res)
+        res
+    }
+}
+
+#[cfg(all(test, feature = "std", target_pointer_width = "64"))]
+mod tests {
+    use super::*;
+    use crate::{arch::emulate::EmulateArch, FrameCount, FrameUsage};
+    use std::vec::Vec;
+
+    struct FailingAllocator {
+        next: usize,
+        attempts: usize,
+        fail_at: Option<usize>,
+        allocated: Vec<PhysicalAddress>,
+        freed: Vec<PhysicalAddress>,
+    }
+
+    unsafe impl FrameAllocator for FailingAllocator {
+        fn allocate(&mut self, count: FrameCount) -> Option<PhysicalAddress> {
+            let attempt = self.attempts;
+            self.attempts += 1;
+            if self.fail_at == Some(attempt) {
+                return None;
+            }
+
+            let address = PhysicalAddress::new(self.next);
+            self.next += count.data() * EmulateArch::PAGE_SIZE;
+            self.allocated.push(address);
+            Some(address)
+        }
+
+        unsafe fn free(&mut self, address: PhysicalAddress, _count: FrameCount) {
+            self.freed.push(address);
+        }
+
+        fn usage(&self) -> FrameUsage {
+            FrameUsage::new(
+                FrameCount::new(self.allocated.len() - self.freed.len()),
+                FrameCount::new(128),
+            )
+        }
+    }
+
+    #[test]
+    fn unmap_prunes_empty_tables_after_deep_mapping_failure() {
+        let areas = unsafe { EmulateArch::init() };
+        let first_free_page = areas[0].base;
+
+        let allocator = FailingAllocator {
+            next: first_free_page.data(),
+            attempts: 0,
+            fail_at: None,
+            allocated: Vec::new(),
+            freed: Vec::new(),
+        };
+        let mut mapper = unsafe {
+            PageMapper::<EmulateArch, _>::create(TableKind::User, allocator)
+                .expect("test page-table root allocation")
+        };
+
+        // User table creation allocated the root. Permit two intermediate
+        // tables, then fail the third allocation while mapping a 4 KiB leaf.
+        let next_attempt = mapper.allocator().attempts + 2;
+        mapper.allocator_mut().fail_at = Some(next_attempt);
+
+        let virt = VirtualAddress::new(0x4000);
+        let phys = PhysicalAddress::new(0x100000);
+        let mapped = unsafe {
+            mapper.map_phys(
+                virt,
+                phys,
+                PageFlags::<EmulateArch>::new().user(true).write(true),
+                0,
+            )
+        };
+        assert!(mapped.is_none(), "the injected page-table OOM must fail");
+
+        // No leaf was installed, but the partial intermediate hierarchy is
+        // still reachable and must be pruned by the ordinary unmap path.
+        assert!(unsafe { mapper.unmap_phys(virt) }.is_none());
+        assert_eq!(
+            mapper.allocator().freed,
+            [
+                first_free_page.add(2 * EmulateArch::PAGE_SIZE),
+                first_free_page.add(EmulateArch::PAGE_SIZE),
+            ],
+        );
     }
 }
 

@@ -22,7 +22,7 @@ use crate::{
     },
 };
 
-use super::{CallerCtx, KernelSchemes, OpenResult};
+use super::{CallerCtx, KernelSchemes, OpenResult, StrOrBytes};
 use ::syscall::{ProcSchemeAttrs, SigProcControl, Sigcontrol};
 use alloc::{
     boxed::Box,
@@ -30,6 +30,8 @@ use alloc::{
     sync::{Arc, Weak},
     vec::Vec,
 };
+#[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+use core::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use core::{
     mem::size_of,
     num::NonZeroUsize,
@@ -170,6 +172,11 @@ pub struct ProcScheme;
 static NEXT_ID: AtomicUsize = AtomicUsize::new(1);
 static HANDLES: RwLock<L1, HashMap<usize, Handle>> =
     RwLock::new(HashMap::with_hasher(DefaultHashBuilder::new()));
+
+#[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+static FAIL_NEXT_CONTEXT_PUBLISH: AtomicBool = AtomicBool::new(false);
+#[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+static FAIL_NEXT_ADDRSPACE_CONFIG: AtomicBool = AtomicBool::new(false);
 
 #[cfg(feature = "debugger")]
 #[allow(dead_code)]
@@ -315,8 +322,58 @@ impl ProcScheme {
                     "new-context" => {
                         let id = NonZeroUsize::new(NEXT_ID.fetch_add(1, Ordering::Relaxed))
                             .ok_or(Error::new(EMFILE))?;
-                        let context = context::spawn(true, Some(id), ret, token)?;
-                        HANDLES.write(token.token()).insert(
+                        #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+                        let handles_before = HANDLES.read(token.token()).len();
+                        #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+                        let contexts_before = context::contexts(token.downgrade()).len();
+
+                        let context = match context::spawn(true, Some(id), ret, token) {
+                            Ok(context) => context,
+                            Err(error) => {
+                                #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+                                {
+                                    let stage = context::take_spawn_failpoint_hit();
+                                    if stage != 0 {
+                                        let handles_after = HANDLES.read(token.token()).len();
+                                        let contexts_after =
+                                            context::contexts(token.downgrade()).len();
+                                        println!(
+                                            "ARMV7: PROC CREATE FAILPOINT HANDLE TABLE CLEAN stage={} handles_before={} handles_after={} contexts_before={} contexts_after={}",
+                                            stage, handles_before, handles_after, contexts_before, contexts_after
+                                        );
+                                    }
+                                }
+                                return Err(error);
+                            }
+                        };
+
+                        #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+                        if FAIL_NEXT_CONTEXT_PUBLISH.swap(false, AtomicOrdering::AcqRel) {
+                            let debug_id = context.read(token.token()).debug_id;
+                            let free_before = crate::memory::free_frames();
+                            let used_before = crate::memory::used_frames();
+                            let removed = context::remove_unstarted_context(&context, token);
+                            drop(context);
+                            let free_after = crate::memory::free_frames();
+                            let used_after = crate::memory::used_frames();
+                            let contexts_after = context::contexts(token.downgrade()).len();
+                            let handles_after = HANDLES.read(token.token()).len();
+                            println!(
+                                "ARMV7: PROC CONTEXT HANDLE PUBLISH FAILPOINT CLEAN id={} registry_removed={} handles_before={} handles_after={} contexts_before={} contexts_after={} free_before={} free_after={} used_before={} used_after={}",
+                                debug_id, removed, handles_before, handles_after, contexts_before, contexts_after,
+                                free_before, free_after, used_before, used_after
+                            );
+                            return Err(Error::new(ENOMEM));
+                        }
+
+                        let mut handles = HANDLES.write(token.token());
+                        if handles.try_reserve(1).is_err() {
+                            drop(handles);
+                            let _ = context::remove_unstarted_context(&context, token);
+                            drop(context);
+                            return Err(Error::new(ENOMEM));
+                        }
+                        handles.insert(
                             id.get(),
                             Handle {
                                 context,
@@ -324,6 +381,31 @@ impl ProcScheme {
                             },
                         );
                         return Ok((id.get(), InternalFlags::empty()));
+                    }
+                    #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+                    "test-fail-context-after-init" => {
+                        context::arm_spawn_failpoint(1);
+                        Arc::clone(&*context::current())
+                    }
+                    #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+                    "test-fail-context-after-address-space" => {
+                        context::arm_spawn_failpoint(2);
+                        Arc::clone(&*context::current())
+                    }
+                    #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+                    "test-fail-context-after-registry" => {
+                        context::arm_spawn_failpoint(3);
+                        Arc::clone(&*context::current())
+                    }
+                    #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+                    "test-fail-context-handle-publish" => {
+                        FAIL_NEXT_CONTEXT_PUBLISH.store(true, AtomicOrdering::Release);
+                        Arc::clone(&*context::current())
+                    }
+                    #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+                    "test-fail-address-space-config" => {
+                        FAIL_NEXT_ADDRSPACE_CONFIG.store(true, AtomicOrdering::Release);
+                        Arc::clone(&*context::current())
                     }
                     "cur-context" => Arc::clone(&*context::current()),
                     _ => return Err(Error::new(ENOENT)),
@@ -422,6 +504,33 @@ impl KernelScheme for ProcScheme {
         Ok(id)
     }
 
+    fn kopenat(
+        &self,
+        old_id: usize,
+        path: StrOrBytes,
+        flags: usize,
+        _fcntl_flags: u32,
+        _ctx: CallerCtx,
+        token: &mut CleanLockToken,
+    ) -> Result<OpenResult> {
+        // Proc paths are opened relative to an Authority capability or to an
+        // existing OpenViaDup context handle. Keep the lookup guard out of
+        // open_inner because creating a context can re-enter HANDLES.
+        let info = {
+            let handles = HANDLES.read(token.token());
+            handles.get(&old_id).cloned().ok_or(Error::new(EBADF))?
+        };
+        let path = path.as_str().map_err(|_| Error::new(EINVAL))?;
+        let ty = match info.kind {
+            ContextHandle::Authority => OpenTy::Auth,
+            ContextHandle::OpenViaDup => OpenTy::Ctxt(info.context),
+            _ => return Err(Error::new(EBADF)),
+        };
+
+        self.open_inner(ty, Some(path), flags, token)
+            .map(|(number, internal_flags)| OpenResult::SchemeLocal(number, internal_flags))
+    }
+
     fn fevent(
         &self,
         id: usize,
@@ -435,10 +544,13 @@ impl KernelScheme for ProcScheme {
     }
 
     fn close(&self, id: usize, token: &mut CleanLockToken) -> Result<()> {
-        let handle = HANDLES
-            .write(token.token())
-            .remove(&id)
-            .ok_or(Error::new(EBADF))?;
+        let mut handles = HANDLES.write(token.token());
+        #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+        let handles_before = handles.len();
+        let handle = handles.remove(&id).ok_or(Error::new(EBADF))?;
+        #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+        let handles_after = handles.len();
+        drop(handles);
 
         match handle {
             Handle {
@@ -488,6 +600,49 @@ impl KernelScheme for ProcScheme {
                 context,
             } => {
                 context.write(token.token()).files = new_ft;
+            }
+            Handle {
+                context,
+                kind: ContextHandle::OpenViaDup,
+            } => {
+                let has_other_handles = HANDLES
+                    .read(token.token())
+                    .values()
+                    .any(|other| Arc::ptr_eq(&other.context, &context));
+
+                if !has_other_handles {
+                    #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+                    let debug_id = context.read(token.token()).debug_id;
+                    #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+                    let contexts_before = context::contexts(token.downgrade()).len();
+                    #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+                    let free_before = crate::memory::free_frames();
+                    #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+                    let used_before = crate::memory::used_frames();
+
+                    if context::remove_unstarted_context(&context, token) {
+                        #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+                        let contexts_after = context::contexts(token.downgrade()).len();
+                        #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+                        {
+                            println!(
+                                "ARMV7: UNSCHEDULED CONTEXT REMOVED id={} contexts_before={} contexts_after={} handles_before={} handles_after={}",
+                                debug_id, contexts_before, contexts_after, handles_before, handles_after
+                            );
+                        }
+                        drop(context);
+                        #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+                        {
+                            let free_after = crate::memory::free_frames();
+                            let used_after = crate::memory::used_frames();
+                            println!(
+                                "ARMV7: UNSCHEDULED CONTEXT RECLAIMED id={} free_before={} free_after={} used_before={} used_after={}",
+                                debug_id, free_before, free_after, used_before, used_after
+                            );
+                            println!("ARMV7: UNSCHEDULED CONTEXT HANDLE RELEASED");
+                        }
+                    }
+                }
             }
             _ => (),
         }
@@ -890,44 +1045,87 @@ impl KernelScheme for ProcScheme {
         metadata: &[u64],
         token: &mut CleanLockToken,
     ) -> Result<usize> {
+        // Resolve the handle while holding HANDLES, but close rejected descriptors
+        // only after the read guard is gone: close() may re-enter ProcScheme.
         let context = {
             let mut handles = HANDLES.read(token.token());
             let (handles, _token) = handles.token_split();
-            let handle = handles.get(&id).unwrap();
 
-            let Handle { context, kind } = handle;
+            handles.get(&id).and_then(|handle| {
+                let Handle { context, kind } = handle;
+                if matches!(
+                    kind,
+                    ContextHandle::Filetable { .. } | ContextHandle::NewFiletable { .. }
+                ) {
+                    Some(context.clone())
+                } else {
+                    None
+                }
+            })
+        };
+        let Some(context) = context else {
+            context::context::close_descriptions(descs, token);
+            return Err(Error::new(EBADF));
+        };
 
-            if let ContextHandle::Filetable { .. } | ContextHandle::NewFiletable { .. } = &kind {
-                context.clone()
-            } else {
-                return Err(Error::new(EBADF));
+        let target_fd = match metadata.first() {
+            Some(target_fd) => match usize::try_from(*target_fd) {
+                Ok(target_fd) => target_fd,
+                Err(_) => {
+                    for description in descs {
+                        let _ = (context::file::FileDescriptor { description }).close(token);
+                    }
+                    return Err(Error::new(EBADFD));
+                }
+            },
+            None => {
+                for description in descs {
+                    let _ = (context::file::FileDescriptor { description }).close(token);
+                }
+                return Err(Error::new(EINVAL));
             }
         };
 
-        let target_fd = metadata.first().ok_or(Error::new(EINVAL))?;
-
-        if let Some(file) = {
-            let mut context = context.read(token.token());
-            let (context, mut token) = context.token_split();
-            context.remove_file(FileHandle(*target_fd as usize), &mut token.token())
-        } {
-            file.close(token)?;
+        let mut descriptions = descs.into_iter();
+        let Some(description) = descriptions.next() else {
+            return Err(Error::new(EINVAL));
+        };
+        let file = context::file::FileDescriptor { description };
+        // This operation consumes one descriptor. Close any unexpected extras
+        // instead of silently dropping their scheme-local handles.
+        for description in descriptions {
+            let _ = (context::file::FileDescriptor { description }).close(token);
         }
 
-        let file = descs.first().unwrap();
-        let mut context = context.write(token.token());
-        let (context, mut token) = context.token_split();
-        context
-            .insert_file(
-                FileHandle(usize::try_from(*target_fd).map_err(|_| Error::new(EBADFD))?),
-                context::file::FileDescriptor {
-                    description: file.clone(),
-                },
-                &mut token,
-            )
-            .ok_or(Error::new(EMFILE))?;
+        if let Some(old_file) = {
+            let mut context_guard = context.read(token.token());
+            let (context, mut lock_token) = context_guard.token_split();
+            context.remove_file(FileHandle(target_fd), &mut lock_token.token())
+        } {
+            if let Err(error) = old_file.close(token) {
+                let _ = file.close(token);
+                return Err(error);
+            }
+        }
 
-        Ok(0)
+        let insertion = {
+            let mut context_guard = context.write(token.token());
+            let (context, mut lock_token) = context_guard.token_split();
+            context.insert_file_checked(FileHandle(target_fd), file, &mut lock_token)
+        };
+
+        match insertion {
+            Ok((_, old_file)) => {
+                if let Some(old_file) = old_file {
+                    let _ = old_file.close(token);
+                }
+                Ok(0)
+            }
+            Err(file) => {
+                let _ = file.close(token);
+                Err(Error::new(EMFILE))
+            }
+        }
     }
 }
 fn extract_scheme_number(fd: usize, token: &mut CleanLockToken) -> Result<(KernelSchemes, usize)> {
@@ -1204,19 +1402,54 @@ impl ContextHandle {
                 let (hopefully_this_scheme, number) = extract_scheme_number(addrspace_fd, token)?;
                 verify_scheme(hopefully_this_scheme)?;
 
+                let debug_id = context.read(token.token()).debug_id;
                 let mut handles = HANDLES.write(token.token());
-                let &Handle {
-                    kind: ContextHandle::AddrSpace { ref addrspace },
-                    ..
-                } = handles.get(&number).ok_or(Error::new(EBADF))?
-                else {
-                    return Err(Error::new(EBADF));
+                let (new_addrspace, source_refs_before) = match handles.get(&number) {
+                    Some(Handle {
+                        kind: ContextHandle::AddrSpace { addrspace },
+                        ..
+                    }) => {
+                        let refs_before = Arc::strong_count(addrspace);
+                        (Arc::clone(addrspace), refs_before)
+                    }
+                    _ => {
+                        #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+                        println!(
+                            "ARMV7: PROC ADDRSPACE CONFIG INVALID SOURCE REJECTED id={} unchanged=true",
+                            debug_id
+                        );
+                        return Err(Error::new(EBADF));
+                    }
                 };
+
+                if !matches!(
+                    handles.get(&id).map(|handle| &handle.kind),
+                    Some(ContextHandle::CurrentAddrSpace)
+                ) {
+                    return Err(Error::new(EBADF));
+                }
+
+                #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+                if FAIL_NEXT_ADDRSPACE_CONFIG.swap(false, AtomicOrdering::AcqRel) {
+                    drop(new_addrspace);
+                    let source_refs_after = match handles.get(&number) {
+                        Some(Handle {
+                            kind: ContextHandle::AddrSpace { addrspace },
+                            ..
+                        }) => Arc::strong_count(addrspace),
+                        _ => 0,
+                    };
+                    println!(
+                        "ARMV7: PROC ADDRSPACE CONFIG FAILPOINT CLEAN id={} source_refs_before={} source_refs_after={} handle_unchanged=true",
+                        debug_id, source_refs_before, source_refs_after
+                    );
+                    return Err(Error::new(ENOMEM));
+                }
 
                 *handles.get_mut(&id).ok_or(Error::new(EBADF))? = Handle {
                     context,
                     kind: Self::AwaitingAddrSpaceChange {
-                        new: Arc::clone(addrspace),
+                        new: new_addrspace,
                         new_sp: sp,
                         new_ip: ip,
                         arg1,
@@ -1677,18 +1910,29 @@ impl ContextHandle {
                             file.close(token)?;
                         }
 
-                        let mut context = context.read(token.token());
-                        let (context, mut token) = context.token_split();
-                        let file = match op {
-                            FileTableVerb::Move => context.remove_file(old, &mut token),
-                            _ => context.get_file(old, &mut token),
-                        }
-                        .ok_or(Error::new(EBADF))?;
-                        context
-                            .insert_file(new, file, &mut token)
-                            .ok_or(Error::new(EMFILE))?;
+                        let insertion = {
+                            let mut context_guard = context.read(token.token());
+                            let (context, mut lock_token) = context_guard.token_split();
+                            let file = match op {
+                                FileTableVerb::Move => context.remove_file(old, &mut lock_token),
+                                _ => context.get_file(old, &mut lock_token),
+                            }
+                            .ok_or(Error::new(EBADF))?;
+                            context.insert_file_checked(new, file, &mut lock_token)
+                        };
 
-                        Ok(0)
+                        match insertion {
+                            Ok((_, old_file)) => {
+                                if let Some(old_file) = old_file {
+                                    let _ = old_file.close(token);
+                                }
+                                Ok(0)
+                            }
+                            Err(file) => {
+                                let _ = file.close(token);
+                                Err(Error::new(EMFILE))
+                            }
+                        }
                     }
                     FileTableVerb::Resize => {
                         let files = filetable.upgrade().ok_or(Error::new(EOWNERDEAD))?;
@@ -1745,19 +1989,32 @@ impl ContextHandle {
                         if fd1 == fd2 {
                             return Ok(0);
                         }
-                        let mut context = context.read(token.token());
-                        let (context, mut token) = context.token_split();
-                        let file1_opt = context.remove_file(fd1, &mut token);
-                        let file2_opt = context.remove_file(fd2, &mut token);
-                        let (Some(file1), Some(file2)) = (file1_opt, file2_opt) else {
-                            return Err(Error::new(EBADF));
+                        let (leftover, old1, old2) = {
+                            let mut context_guard = context.read(token.token());
+                            let (context, mut lock_token) = context_guard.token_split();
+                            let file1_opt = context.remove_file(fd1, &mut lock_token);
+                            let file2_opt = context.remove_file(fd2, &mut lock_token);
+                            match (file1_opt, file2_opt) {
+                                (Some(file1), Some(file2)) => {
+                                    let (_, old1) = context
+                                        .insert_file_checked(fd1, file2, &mut lock_token)
+                                        .expect("removed fd slot must remain allocated");
+                                    let (_, old2) = context
+                                        .insert_file_checked(fd2, file1, &mut lock_token)
+                                        .expect("removed fd slot must remain allocated");
+                                    (None, old1, old2)
+                                }
+                                (Some(file), None) | (None, Some(file)) => (Some(file), None, None),
+                                (None, None) => return Err(Error::new(EBADF)),
+                            }
                         };
-                        context
-                            .insert_file(fd1, file2, &mut token)
-                            .expect("already removed, must succeed");
-                        context
-                            .insert_file(fd2, file1, &mut token)
-                            .expect("already removed, must succeed");
+                        if let Some(file) = leftover {
+                            let _ = file.close(token);
+                            return Err(Error::new(EBADF));
+                        }
+                        for file in [old1, old2].into_iter().flatten() {
+                            let _ = file.close(token);
+                        }
                         Ok(0)
                     }
 

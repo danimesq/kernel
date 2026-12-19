@@ -1,4 +1,4 @@
-use fdt::properties::{values::StringList, PHandle};
+use fdt::properties::{values::StringList, Compatible, PHandle};
 use spin::Mutex;
 use syscall::MmioPtr;
 
@@ -12,6 +12,13 @@ pub static COM1: Mutex<SerialKind> = Mutex::new(SerialKind::NotPresent);
 
 const MESON_UART_REGISTER_SIZE: usize = 0x18;
 const MESON_XTAL_HZ: u32 = 24_000_000;
+
+/// Return whether the supplied device tree describes the Allwinner H3 family.
+fn is_allwinner_h3(dtb: &Fdt<'_>) -> bool {
+    dtb.find_node("/")
+        .and_then(|root| root.property::<Compatible>())
+        .is_some_and(|compatible| compatible.compatible_with("allwinner,sun8i-h3"))
+}
 
 fn stdout_baud(dtb: &Fdt<'_>) -> Option<u32> {
     let params = diag_uart_params(dtb)?;
@@ -67,7 +74,18 @@ pub unsafe fn init_early(dtb: &Fdt<'_>) {
             return;
         }
 
-        if let Some((phys, size, skip_init, cts, compatible)) = diag_uart_range(dtb) {
+        if let Some((phys, size, dtb_skip_init, cts, compatible)) = diag_uart_range(dtb) {
+            // H3 UART0 is a DesignWare APB UART clocked through the Allwinner
+            // CCU. The generic 16550 initializer assumes a legacy 1.8432 MHz
+            // input clock, which is not the H3 UART clock. Until the H3 clock
+            // tree and divisor are explicitly managed, preserve U-Boot's
+            // already-configured UART baud rate and pinmux.
+            let skip_init = dtb_skip_init
+                || (is_allwinner_h3(dtb) && compatible.compatible_with("snps,dw-apb-uart"));
+            if skip_init && !dtb_skip_init {
+                info!("Allwinner H3 DesignWare UART: preserving bootloader configuration");
+            }
+
             let virt = RmmA::phys_to_virt(phys).data();
             let serial_opt = if compatible.compatible_with("arm,pl011") {
                 let mut serial_port = uart_pl011::SerialPort::new(virt, cts);

@@ -62,7 +62,7 @@ If you are going to use [LLDB](https://lldb.llvm.org/), run these commands to st
 ```
 
 After connecting to your kernel you can set some interesting breakpoints and `continue`
-the process. See your debuggers man page for more information on useful commands.
+the process. See your debuggers man page for more information on useful commands to run.
 
 ## Notes
 

@@ -7,6 +7,10 @@ use alloc::{
     sync::{Arc, Weak},
 };
 use core::{cell::Ref, cmp::Reverse, num::NonZeroUsize, ops::Deref};
+#[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+use core::sync::atomic::{AtomicUsize, Ordering};
+#[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+use crate::syscall::error::{Error, ENOMEM};
 use syscall::MAX_CPU_COUNT;
 
 use crate::{
@@ -24,6 +28,36 @@ use crate::{
 };
 
 use self::context::Kstack;
+
+#[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+static ARMV7_SPAWN_FAILPOINT: AtomicUsize = AtomicUsize::new(0);
+#[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+static ARMV7_SPAWN_FAILPOINT_HIT: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+pub(crate) fn arm_spawn_failpoint(stage: usize) {
+    assert!((1..=3).contains(&stage));
+    ARMV7_SPAWN_FAILPOINT.store(stage, Ordering::Release);
+}
+
+#[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+fn consume_spawn_failpoint(stage: usize) -> bool {
+    if ARMV7_SPAWN_FAILPOINT
+        .compare_exchange(stage, 0, Ordering::AcqRel, Ordering::Acquire)
+        .is_ok()
+    {
+        ARMV7_SPAWN_FAILPOINT_HIT.store(stage, Ordering::Release);
+        true
+    } else {
+        false
+    }
+}
+
+#[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+pub(crate) fn take_spawn_failpoint_hit() -> usize {
+    ARMV7_SPAWN_FAILPOINT_HIT.swap(0, Ordering::AcqRel)
+}
+
 pub use self::{
     context::{BorrowedHtBuf, Context, Status},
     switch::switch,
@@ -333,22 +367,99 @@ pub fn spawn(
     #[cfg(all(not(target_arch = "x86"), not(target_arch = "x86_64")))]
     let cpu_id = None;
 
-    let stack = Kstack::new(cpu_id)?;
+    #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+    let contexts_before = contexts(token.downgrade()).len();
 
+    let stack = Kstack::new(cpu_id)?;
     let mut context = Context::new(owner_proc_id, stack)?;
 
-    let _ = context.set_addr_space(Some(AddrSpaceWrapper::new()?), token.downgrade());
+    #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+    if consume_spawn_failpoint(1) {
+        let debug_id = context.debug_id;
+        let free_before = crate::memory::free_frames();
+        let used_before = crate::memory::used_frames();
+        drop(context);
+        let free_after = crate::memory::free_frames();
+        let used_after = crate::memory::used_frames();
+        let contexts_after = contexts(token.downgrade()).len();
+        println!(
+            "ARMV7: CONTEXT SPAWN FAILPOINT CLEAN stage=1 id={} contexts_before={} contexts_after={} free_before={} free_after={} used_before={} used_after={}",
+            debug_id, contexts_before, contexts_after, free_before, free_after, used_before, used_after
+        );
+        return Err(Error::new(ENOMEM));
+    }
+
+    let addrspace = AddrSpaceWrapper::new()?;
+    let _ = context.set_addr_space(Some(addrspace), token.downgrade());
+
+    #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+    if consume_spawn_failpoint(2) {
+        let debug_id = context.debug_id;
+        let free_before = crate::memory::free_frames();
+        let used_before = crate::memory::used_frames();
+        drop(context);
+        let free_after = crate::memory::free_frames();
+        let used_after = crate::memory::used_frames();
+        let contexts_after = contexts(token.downgrade()).len();
+        println!(
+            "ARMV7: CONTEXT SPAWN FAILPOINT CLEAN stage=2 id={} contexts_before={} contexts_after={} free_before={} free_after={} used_before={} used_after={}",
+            debug_id, contexts_before, contexts_after, free_before, free_after, used_before, used_after
+        );
+        return Err(Error::new(ENOMEM));
+    }
+
     context
         .arch
         .setup_initial_call(&context.kstack, func, userspace_allowed);
-
     context.userspace = userspace_allowed;
 
     let context_lock = Arc::new(ContextLock::new(context));
     let context_ref = ContextRef(Arc::clone(&context_lock));
-    contexts_mut(token.downgrade()).insert(context_ref);
+    contexts_mut(token.downgrade()).insert(context_ref.clone());
+
+    #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+    if consume_spawn_failpoint(3) {
+        let debug_id = context_lock.read(token.token()).debug_id;
+        let free_before = crate::memory::free_frames();
+        let used_before = crate::memory::used_frames();
+        let removed = remove_unstarted_context(&context_lock, token);
+        drop(context_ref);
+        drop(context_lock);
+        let free_after = crate::memory::free_frames();
+        let used_after = crate::memory::used_frames();
+        let contexts_after = contexts(token.downgrade()).len();
+        println!(
+            "ARMV7: CONTEXT SPAWN FAILPOINT CLEAN stage=3 id={} registry_removed={} contexts_before={} contexts_after={} free_before={} free_after={} used_before={} used_after={}",
+            debug_id, removed, contexts_before, contexts_after, free_before, free_after, used_before, used_after
+        );
+        return Err(Error::new(ENOMEM));
+    }
 
     Ok(context_lock)
+}
+
+/// Remove a context that was created but never started. The caller must first
+/// prove that no ProcScheme handle still owns the context.
+pub(crate) fn remove_unstarted_context(
+    context_lock: &Arc<ContextLock>,
+    token: &mut CleanLockToken,
+) -> bool {
+    let is_unstarted = {
+        let guard = context_lock.read(token.token());
+        !guard.running
+            && matches!(
+                &guard.status,
+                Status::HardBlocked {
+                    reason: context::HardBlockedReason::NotYetStarted
+                }
+            )
+    };
+    if !is_unstarted {
+        return false;
+    }
+
+    let context_ref = ContextRef(Arc::clone(context_lock));
+    contexts_mut(token.downgrade()).remove(&context_ref)
 }
 
 /// A guard that disables preemption for a context while it is alive.

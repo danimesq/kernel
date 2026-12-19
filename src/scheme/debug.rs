@@ -99,7 +99,19 @@ impl KernelScheme for DebugScheme {
             _ => return Err(Error::new(ENOENT)),
         };
 
+        #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+        let handles_before = HANDLES.read(token.token()).handles.len();
+
         let id = HANDLES.write(token.token()).insert(Handle { num });
+
+        #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+        {
+            let handles_after = HANDLES.read(token.token()).handles.len();
+            println!(
+                "ARMV7: DEBUG OPENAT HANDLE CREATED id={} handles_before={} handles_after={}",
+                id, handles_before, handles_after
+            );
+        }
 
         Ok(OpenResult::SchemeLocal(id, InternalFlags::empty()))
     }
@@ -122,7 +134,19 @@ impl KernelScheme for DebugScheme {
     }
 
     fn close(&self, id: usize, token: &mut CleanLockToken) -> Result<()> {
+        #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+        let handles_before = HANDLES.read(token.token()).handles.len();
+
         HANDLES.write(token.token()).remove(id)?;
+
+        #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+        {
+            let handles_after = HANDLES.read(token.token()).handles.len();
+            println!(
+                "ARMV7: DEBUG HANDLE CLOSED id={} handles_before={} handles_after={}",
+                id, handles_before, handles_after
+            );
+        }
 
         Ok(())
     }

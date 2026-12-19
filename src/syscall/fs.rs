@@ -114,17 +114,28 @@ pub fn openat_into(
         }
     };
 
-    with_current_ctx(token, |context, token| {
-        context
-            .insert_file(
-                new_fd,
-                FileDescriptor {
-                    description: new_description,
-                },
-                token,
-            )
-            .ok_or(Error::new(EEXIST))
-    })
+    let inserted = with_current_ctx(token, |context, token| {
+        Ok(context.insert_file_checked(
+            new_fd,
+            FileDescriptor {
+                description: new_description,
+            },
+            token,
+        ))
+    })?;
+
+    match inserted {
+        Ok((fd, old_file)) => {
+            if let Some(old_file) = old_file {
+                let _ = old_file.close(token);
+            }
+            Ok(fd)
+        }
+        Err(file) => {
+            let _ = file.close(token);
+            Err(Error::new(EEXIST))
+        }
+    }
 }
 
 /// Close syscall
@@ -181,11 +192,26 @@ pub fn dup_into(
         Ok((context.caller_ctx(), file))
     })?;
     let new_file = duplicate_file(file, buf, caller_ctx, token)?;
-    with_current_ctx(token, |context, token| {
-        context
-            .insert_file(new_fd, new_file, token)
-            .ok_or(Error::new(EEXIST))
-    })
+    let inserted = with_current_ctx(token, |context, token| {
+        Ok(context.insert_file_checked(new_fd, new_file, token))
+    })?;
+
+    match inserted {
+        Ok((fd, old_file)) => {
+            // Preserve dup2 replacement semantics, but release the displaced
+            // scheme-local handle after the file-table lock has been dropped.
+            if let Some(old_file) = old_file {
+                let _ = old_file.close(token);
+            }
+            Ok(fd)
+        }
+        Err(file) => {
+            // kdup may have allocated a scheme-local handle. Close it before
+            // returning EEXIST so the scheme's handle table cannot leak.
+            let _ = file.close(token);
+            Err(Error::new(EEXIST))
+        }
+    }
 }
 
 pub fn call(
@@ -231,6 +257,28 @@ pub fn call(
     }
 }
 
+fn close_consumed_call_descriptors(
+    result: Result<usize>,
+    target_file: Arc<LockedFileDescription>,
+    consumed_files: Vec<FileDescriptor>,
+    token: &mut CleanLockToken,
+) -> Result<usize> {
+    // Drop the temporary target reference before closing the consumed file
+    // table entries, so the final descriptor owner reaches scheme.close.
+    drop(target_file);
+    for file in consumed_files {
+        let _ = file.close(token);
+    }
+    result
+}
+
+fn accept_exclusive_fd_batch(
+    descriptions: Vec<Arc<LockedFileDescription>>,
+    token: &mut CleanLockToken,
+) -> Result<Vec<Arc<LockedFileDescription>>> {
+    context::context::accept_exclusive_fd_batch(descriptions, token)
+}
+
 fn call_normal(
     fds: &[usize],
     payload: UserSliceRw,
@@ -242,50 +290,54 @@ fn call_normal(
         return Err(Error::new(EINVAL));
     }
 
-    let mut nums = arrayvec::ArrayVec::<_, 2>::new();
-
     let consume = flags.contains(CallFlags::CONSUME);
-    let mut fds = fds.iter();
+    let (scheme, nums, target_file, consumed_files) = with_current_ctx(token, |context, token| {
+        let mut nums = arrayvec::ArrayVec::<_, 2>::new();
+        let mut scheme = None;
+        let mut target_file = None;
+        let mut handles_to_remove = Vec::new();
 
-    let fd = FileHandle::from(fds.next().copied().unwrap());
-    let (target_file, scheme) = with_current_ctx(token, |context, token| {
-        let file = if consume {
-            context.remove_file(fd, token)
-        } else {
-            context.get_file(fd, token)
+        // Validate every descriptor and scheme association before changing
+        // the file table. This prevents a bad later FD from consuming an
+        // earlier one.
+        for &raw_fd in fds {
+            let fd = FileHandle::from(raw_fd);
+            let file = context.get_file(fd, token).ok_or(Error::new(EBADF))?;
+            let desc = file.description.read(token.token());
+            let current_scheme = desc.scheme_ref.upgrade()?;
+
+            if let Some(existing_scheme) = &scheme {
+                if !desc.scheme_ref.same_ref_as(existing_scheme) {
+                    return Err(Error::new(EXDEV));
+                }
+            } else {
+                scheme = Some(current_scheme);
+            }
+
+            nums.push(desc.number);
+            if target_file.is_none() {
+                target_file = Some(Arc::clone(&file.description));
+            }
+            if consume {
+                handles_to_remove.push(fd);
+            }
         }
-        .ok_or(Error::new(EBADF))?;
 
-        let desc = file.description.read(token.token());
-        let scheme = desc.scheme_ref.upgrade()?;
-        nums.push(desc.number);
-        drop(desc);
-        Ok((file, scheme))
+        let scheme = scheme.ok_or(Error::new(EBADF))?;
+        let consumed_files = if consume {
+            context.bulk_remove_files(&handles_to_remove, token)?
+        } else {
+            Vec::new()
+        };
+        let target_file = target_file.ok_or(Error::new(EBADF))?;
+
+        Ok((scheme, nums, target_file, consumed_files))
     })?;
 
-    for &fd in fds {
-        let fd = FileHandle::from(fd);
-        with_current_ctx(token, |context, token| {
-            let file = if consume {
-                context.remove_file(fd, token)
-            } else {
-                context.get_file(fd, token)
-            }
-            .ok_or(Error::new(EBADF))?;
-
-            let desc = file.description.read(token.token());
-            if !desc.scheme_ref.same_ref_as(&scheme) {
-                return Err(Error::new(EXDEV));
-            }
-            nums.push(desc.number);
-            Ok(())
-        })?;
-    }
-
-    if flags.contains(CallFlags::STD_FS) {
+    let result = if flags.contains(CallFlags::STD_FS) {
         scheme.translate_std_fs_call(
             &nums,
-            target_file.description,
+            Arc::clone(&target_file),
             payload,
             flags,
             metadata,
@@ -293,7 +345,12 @@ fn call_normal(
         )
     } else {
         scheme.kcall(&nums, payload, flags, metadata, token)
-    }
+    };
+
+    // CONSUME transfers the caller's descriptors out of its table before
+    // dispatch. Keep them alive for the duration of the call, then close them
+    // explicitly, even when the scheme returns an error.
+    close_consumed_call_descriptors(result, target_file, consumed_files, token)
 }
 
 fn call_fdwrite(
@@ -332,24 +389,20 @@ fn call_fdwrite(
                 }?
                 .into_iter()
                 .map(|f| f.description)
-                .collect(),
+                .collect::<Vec<_>>(),
             ))
         })?
     };
 
-    //  Inform the scheme whether there are still references to the file description to be sent,
-    //  either in the current file table or in other file tables, regardless of whether EXCLUSIVE is
-    //  requested.
-    let flags_to_scheme = if flags.contains(CallFlags::FD_EXCLUSIVE) {
-        for desc in &descs_to_send {
-            if Arc::strong_count(desc) > 1 {
-                return Err(Error::new(EBUSY));
-            }
-        }
-
-        CallFlags::FD_EXCLUSIVE
+    // Inform the scheme whether there are still references to the file
+    // description to be sent. An exclusive rejection closes the whole batch.
+    let (descs_to_send, flags_to_scheme) = if flags.contains(CallFlags::FD_EXCLUSIVE) {
+        (
+            accept_exclusive_fd_batch(descs_to_send, token)?,
+            CallFlags::FD_EXCLUSIVE,
+        )
     } else {
-        CallFlags::empty()
+        (descs_to_send, CallFlags::empty())
     };
 
     scheme.kfdwrite(number, descs_to_send, flags_to_scheme, metadata, token)?;
@@ -563,16 +616,17 @@ pub fn lseek(fd: FileHandle, pos: i64, whence: usize, token: &mut CleanLockToken
     Ok(guard.offset as usize)
 }
 pub fn sys_read(fd: FileHandle, buf: UserSliceWo, token: &mut CleanLockToken) -> Result<usize> {
-    let (bytes_read, desc_arc, positioned) = file_op_generic_ext(
+    let (bytes_read, desc_arc) = file_op_generic_ext(
         fd,
         token,
         |desc_arc, desc| {
+            let positioned = desc.internal_flags.contains(InternalFlags::POSITIONED);
             (
-                desc_arc.clone(),
+                positioned.then(|| desc_arc.clone()),
                 desc.number,
                 desc.offset as u64,
                 desc.flags,
-                desc.internal_flags.contains(InternalFlags::POSITIONED),
+                positioned,
             )
         },
         |scheme, (desc_arc, desc_number, desc_offset, desc_flags, positioned), token| {
@@ -580,27 +634,27 @@ pub fn sys_read(fd: FileHandle, buf: UserSliceWo, token: &mut CleanLockToken) ->
             Ok((
                 scheme.kreadoff(desc_number, buf, offset, desc_flags, desc_flags, token)?,
                 desc_arc,
-                positioned,
             ))
         },
     )?;
-    if positioned {
+    if let Some(desc_arc) = desc_arc {
         let offset = &mut desc_arc.write(token.token()).offset;
         *offset = offset.saturating_add(bytes_read as u64)
     }
     Ok(bytes_read)
 }
 pub fn sys_write(fd: FileHandle, buf: UserSliceRo, token: &mut CleanLockToken) -> Result<usize> {
-    let (bytes_written, desc_arc, positioned) = file_op_generic_ext(
+    let (bytes_written, desc_arc) = file_op_generic_ext(
         fd,
         token,
         |desc_arc, desc| {
+            let positioned = desc.internal_flags.contains(InternalFlags::POSITIONED);
             (
-                desc_arc.clone(),
+                positioned.then(|| desc_arc.clone()),
                 desc.number,
                 desc.offset as u64,
                 desc.flags,
-                desc.internal_flags.contains(InternalFlags::POSITIONED),
+                positioned,
             )
         },
         |scheme, (desc_arc, desc_number, desc_offset, desc_flags, positioned), token| {
@@ -608,13 +662,101 @@ pub fn sys_write(fd: FileHandle, buf: UserSliceRo, token: &mut CleanLockToken) -
             Ok((
                 scheme.kwriteoff(desc_number, buf, offset, desc_flags, desc_flags, token)?,
                 desc_arc,
-                positioned,
             ))
         },
     )?;
-    if positioned {
+    if let Some(desc_arc) = desc_arc {
         let offset = &mut desc_arc.write(token.token()).offset;
         *offset = offset.saturating_add(bytes_written as u64)
     }
     Ok(bytes_written)
+}
+
+#[cfg(test)]
+mod fd_ownership_tests {
+    use super::{accept_exclusive_fd_batch, close_consumed_call_descriptors};
+    use crate::{
+        context::file::{
+            close_observer, FileDescription, FileDescriptor, InternalFlags, KernelSchemeRef,
+            LockedFileDescription,
+        },
+        scheme::KernelSchemes,
+        sync::{CleanLockToken, RwLock, L6},
+    };
+    use alloc::sync::Arc;
+    use syscall::{data::GlobalSchemes, error::EIO};
+
+    fn time_description(token: &mut CleanLockToken) -> Arc<LockedFileDescription> {
+        close_observer::install_mock_percpu();
+        let scheme = KernelSchemes::Global(GlobalSchemes::Time);
+        let number = scheme.scheme_root(token).expect("Time scheme root");
+        Arc::new(RwLock::<L6, _>::new(FileDescription {
+            offset: 0,
+            scheme_ref: KernelSchemeRef::Global(GlobalSchemes::Time),
+            number,
+            flags: 0,
+            internal_flags: InternalFlags::NOTIFY_ON_NEXT_DETACH,
+        }))
+    }
+
+    #[test]
+    fn fd_exclusive_rejection_closes_the_submitted_batch() {
+        close_observer::install_mock_percpu();
+        let mut token = unsafe { CleanLockToken::new() };
+        let description = time_description(&mut token);
+        let _observer = close_observer::watch(&description);
+        let submitted = alloc::vec![Arc::clone(&description), Arc::clone(&description)];
+
+        let error = accept_exclusive_fd_batch(submitted, &mut token)
+            .expect_err("shared descriptor batch must fail FD_EXCLUSIVE");
+        assert_eq!(error.errno, syscall::error::EBUSY);
+        assert_eq!(close_observer::snapshot(), (2, 2, 2, 2, 0, 0));
+
+        FileDescriptor { description }
+            .close(&mut token)
+            .expect("close final descriptor owner");
+        assert_eq!(close_observer::snapshot(), (3, 3, 3, 1, 1, 1));
+    }
+
+    #[test]
+    fn fd_exclusive_accepts_a_uniquely_owned_descriptor() {
+        close_observer::install_mock_percpu();
+        let mut token = unsafe { CleanLockToken::new() };
+        let description = time_description(&mut token);
+
+        let accepted = accept_exclusive_fd_batch(alloc::vec![description], &mut token)
+            .expect("uniquely-owned descriptor batch must satisfy FD_EXCLUSIVE");
+        assert_eq!(accepted.len(), 1);
+
+        FileDescriptor {
+            description: accepted.into_iter().next().unwrap(),
+        }
+        .close(&mut token)
+        .expect("close accepted descriptor");
+    }
+
+    #[test]
+    fn consume_closes_descriptors_even_when_scheme_call_fails() {
+        close_observer::install_mock_percpu();
+        let mut token = unsafe { CleanLockToken::new() };
+        let description = time_description(&mut token);
+        let _observer = close_observer::watch(&description);
+        let target_file = Arc::clone(&description);
+        let consumed = alloc::vec![
+            FileDescriptor {
+                description: Arc::clone(&description),
+            },
+            FileDescriptor { description },
+        ];
+
+        let result = close_consumed_call_descriptors(
+            Err(syscall::error::Error::new(EIO)),
+            target_file,
+            consumed,
+            &mut token,
+        );
+
+        assert_eq!(result.unwrap_err().errno, EIO);
+        assert_eq!(close_observer::snapshot(), (2, 2, 2, 1, 1, 1));
+    }
 }

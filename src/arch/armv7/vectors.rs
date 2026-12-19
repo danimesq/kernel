@@ -164,10 +164,12 @@ __armv7_exception_return:
     // any general-purpose register.
     ldr r3, [r12, #52]
     mov sp, r3
+    ldr lr, =__armv7_svc_return_trampoline
 4:
+    // User-mode returns keep the saved user PC in SVC LR. The privileged
+    // trampoline above is only needed for same-privilege SVC returns.
     ldmia r12, {{r0-r11}}
     ldr r12, [r12, #48]
-    ldr lr, =__armv7_svc_return_trampoline
     movs pc, lr
 
     // After SPSR_svc has been restored and SVC SP points to the interrupted

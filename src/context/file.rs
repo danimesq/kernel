@@ -19,6 +19,8 @@ pub enum KernelSchemeRef {
     SchemeMgr,
     Global(GlobalSchemes),
     User(Weak<UserInner>),
+    #[cfg(test)]
+    TestKfunmap(Arc<crate::scheme::TestKfunmapScheme>),
 }
 impl KernelSchemeRef {
     pub fn upgrade(&self) -> Result<KernelSchemes> {
@@ -28,6 +30,8 @@ impl KernelSchemeRef {
             Self::User(u) => {
                 KernelSchemes::User(UserScheme::new(u.upgrade().ok_or(Error::new(ENODEV))?))
             }
+            #[cfg(test)]
+            Self::TestKfunmap(scheme) => KernelSchemes::TestKfunmap(Arc::clone(scheme)),
         })
     }
     #[inline]
@@ -37,6 +41,10 @@ impl KernelSchemeRef {
             (Self::Global(gl1), KernelSchemes::Global(gl2)) => gl1 == gl2,
             (Self::User(weak), KernelSchemes::User(user)) => {
                 Weak::as_ptr(weak) == Arc::as_ptr(&user.inner)
+            }
+            #[cfg(test)]
+            (Self::TestKfunmap(scheme), KernelSchemes::TestKfunmap(other)) => {
+                Arc::ptr_eq(scheme, other)
             }
             _ => false,
         }
@@ -116,30 +124,255 @@ pub struct FileDescriptor {
 impl FileDescription {
     /// Try closing a file, although at this point the description will be destroyed anyway, if
     /// doing so fails.
-    pub fn try_close(self, token: &mut CleanLockToken) -> Result<()> {
+    pub fn try_close(
+        self,
+        token: &mut CleanLockToken,
+        #[cfg(test)] description_ptr: usize,
+    ) -> Result<()> {
         let scheme = self.scheme_ref.upgrade()?;
         event::unregister_file(scheme.scheme_id(), self.number, token);
 
-        scheme.close(self.number, token)
+        let result = scheme.close(self.number, token);
+        #[cfg(test)]
+        if result.is_ok() {
+            close_observer::record_scheme_close_completed(description_ptr);
+        }
+        result
     }
 }
 
 impl FileDescriptor {
     pub fn close(self, token: &mut CleanLockToken) -> Result<()> {
+        #[cfg(test)]
+        let description_ptr = Arc::as_ptr(&self.description) as usize;
+        #[cfg(test)]
+        close_observer::record_descriptor_close(
+            description_ptr,
+            Arc::strong_count(&self.description),
+        );
+
         {
             let (scheme, number, internal_flags) = {
                 let desc = self.description.read(token.token());
                 (desc.scheme_ref.upgrade()?, desc.number, desc.internal_flags)
             };
             if internal_flags.contains(InternalFlags::NOTIFY_ON_NEXT_DETACH) {
+                #[cfg(test)]
+                close_observer::record_detach_attempt(description_ptr);
                 scheme.detach(number, token)?;
+                #[cfg(test)]
+                close_observer::record_detach_completed(description_ptr);
             }
         }
 
         if let Ok(file) = Arc::try_unwrap(self.description).map(RwLock::into_inner) {
-            file.try_close(token)?;
+            #[cfg(test)]
+            close_observer::record_final_close_attempt(description_ptr);
+            file.try_close(
+                token,
+                #[cfg(test)]
+                description_ptr,
+            )?;
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod close_observer {
+    use super::LockedFileDescription;
+    use alloc::{boxed::Box, sync::Arc};
+    use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    use crate::{cpu_set::LogicalCpuId, percpu::PercpuBlock};
+
+    std::thread_local! {
+        // CleanLockToken may consult PercpuBlock while it is dropped, after
+        // the observer guard itself. Keep the mock CPU alive for the whole
+        // test thread rather than tying its lifetime to the observer guard.
+        static MOCK_PERCPU_OWNER: std::cell::RefCell<Option<Box<PercpuBlock>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    // Test-only, pointer-scoped counters. Unrelated kernel tests and descriptor
+    // closes cannot affect the observations for the descriptor under test.
+    static OBSERVER_LOCKED: AtomicBool = AtomicBool::new(false);
+    static OBSERVED_DESCRIPTION: AtomicUsize = AtomicUsize::new(0);
+    static DESCRIPTOR_CLOSES: AtomicUsize = AtomicUsize::new(0);
+    static DETACHES: AtomicUsize = AtomicUsize::new(0);
+    static FINAL_CLOSE_ATTEMPTS: AtomicUsize = AtomicUsize::new(0);
+    static DETACH_COMPLETIONS: AtomicUsize = AtomicUsize::new(0);
+    static SCHEME_CLOSE_COMPLETIONS: AtomicUsize = AtomicUsize::new(0);
+    static FUNMAP_DISPATCHES: AtomicUsize = AtomicUsize::new(0);
+    static EXTERNAL_UNPIN_DISPATCHES: AtomicUsize = AtomicUsize::new(0);
+    static LAST_ARC_STRONG_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+    pub(crate) struct ObserverGuard;
+
+    pub(crate) fn install_mock_percpu() {
+        MOCK_PERCPU_OWNER.with(|owner| {
+            let mut owner = owner.borrow_mut();
+            if owner.is_none() {
+                *owner = Some(Box::new(PercpuBlock::init(LogicalCpuId::new(0))));
+            }
+            let ptr = owner.as_ref().expect("mock percpu installed").as_ref() as *const PercpuBlock;
+            PercpuBlock::set_mock_current(ptr);
+
+            // Context-affine deferred cleanup tests require a real current
+            // ContextLock on the mocked CPU.
+            let percpu = unsafe { &*ptr };
+            let current_missing = { percpu.switch_internals.current_context_raw().is_none() };
+            if current_missing {
+                let context = Arc::new(crate::context::ContextLock::new(
+                    crate::context::context::Context::new_test_context(),
+                ));
+                unsafe {
+                    percpu.switch_internals.set_current_context(context);
+                }
+            }
+        });
+    }
+
+    pub(crate) fn watch(description: &Arc<LockedFileDescription>) -> ObserverGuard {
+        install_mock_percpu();
+        while OBSERVER_LOCKED
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            core::hint::spin_loop();
+        }
+
+        DESCRIPTOR_CLOSES.store(0, Ordering::Relaxed);
+        DETACHES.store(0, Ordering::Relaxed);
+        FINAL_CLOSE_ATTEMPTS.store(0, Ordering::Relaxed);
+        DETACH_COMPLETIONS.store(0, Ordering::Relaxed);
+        SCHEME_CLOSE_COMPLETIONS.store(0, Ordering::Relaxed);
+        FUNMAP_DISPATCHES.store(0, Ordering::Relaxed);
+        EXTERNAL_UNPIN_DISPATCHES.store(0, Ordering::Relaxed);
+        LAST_ARC_STRONG_COUNT.store(0, Ordering::Relaxed);
+        OBSERVED_DESCRIPTION.store(Arc::as_ptr(description) as usize, Ordering::Release);
+
+        ObserverGuard
+    }
+
+    fn is_observed(description_ptr: usize) -> bool {
+        OBSERVED_DESCRIPTION.load(Ordering::Acquire) == description_ptr
+    }
+
+    pub(super) fn record_descriptor_close(description_ptr: usize, strong_count: usize) {
+        if is_observed(description_ptr) {
+            DESCRIPTOR_CLOSES.fetch_add(1, Ordering::Relaxed);
+            LAST_ARC_STRONG_COUNT.store(strong_count, Ordering::Relaxed);
+        }
+    }
+
+    pub(super) fn record_detach_attempt(description_ptr: usize) {
+        if is_observed(description_ptr) {
+            DETACHES.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    pub(super) fn record_detach_completed(description_ptr: usize) {
+        if is_observed(description_ptr) {
+            DETACH_COMPLETIONS.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    pub(super) fn record_final_close_attempt(description_ptr: usize) {
+        if is_observed(description_ptr) {
+            FINAL_CLOSE_ATTEMPTS.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    pub(super) fn record_scheme_close_completed(description_ptr: usize) {
+        if is_observed(description_ptr) {
+            SCHEME_CLOSE_COMPLETIONS.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn record_funmap_dispatch(description_ptr: usize) {
+        if is_observed(description_ptr) {
+            FUNMAP_DISPATCHES.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn record_external_unpin_dispatch() {
+        if OBSERVER_LOCKED.load(Ordering::Acquire)
+            && OBSERVED_DESCRIPTION.load(Ordering::Acquire) != 0
+        {
+            EXTERNAL_UNPIN_DISPATCHES.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn funmap_dispatches() -> usize {
+        FUNMAP_DISPATCHES.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn external_unpin_dispatches() -> usize {
+        EXTERNAL_UNPIN_DISPATCHES.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn snapshot() -> (usize, usize, usize, usize, usize, usize) {
+        (
+            DESCRIPTOR_CLOSES.load(Ordering::Relaxed),
+            DETACHES.load(Ordering::Relaxed),
+            DETACH_COMPLETIONS.load(Ordering::Relaxed),
+            LAST_ARC_STRONG_COUNT.load(Ordering::Relaxed),
+            FINAL_CLOSE_ATTEMPTS.load(Ordering::Relaxed),
+            SCHEME_CLOSE_COMPLETIONS.load(Ordering::Relaxed),
+        )
+    }
+
+    impl Drop for ObserverGuard {
+        fn drop(&mut self) {
+            OBSERVED_DESCRIPTION.store(0, Ordering::Release);
+            OBSERVER_LOCKED.store(false, Ordering::Release);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{close_observer, FileDescription, FileDescriptor, InternalFlags, KernelSchemeRef};
+    use crate::{
+        scheme::KernelSchemes,
+        sync::{CleanLockToken, RwLock, L6},
+    };
+    use alloc::sync::Arc;
+    use syscall::GlobalSchemes;
+
+    #[test]
+    fn shared_descriptor_close_detaches_without_closing_until_last_arc() {
+        close_observer::install_mock_percpu();
+        let mut token = unsafe { CleanLockToken::new() };
+        let scheme = KernelSchemes::Global(GlobalSchemes::Time);
+        let number = scheme
+            .scheme_root(&mut token)
+            .expect("Time scheme root should be created");
+
+        let description = Arc::new(RwLock::<L6, _>::new(FileDescription {
+            offset: 0,
+            scheme_ref: KernelSchemeRef::Global(GlobalSchemes::Time),
+            number,
+            flags: 0,
+            internal_flags: InternalFlags::NOTIFY_ON_NEXT_DETACH,
+        }));
+        let _observer = close_observer::watch(&description);
+
+        FileDescriptor {
+            description: Arc::clone(&description),
+        }
+        .close(&mut token)
+        .expect("closing a shared descriptor reference should succeed");
+
+        assert_eq!(Arc::strong_count(&description), 1);
+        assert_eq!(close_observer::snapshot(), (1, 1, 1, 2, 0, 0));
+
+        FileDescriptor { description }
+            .close(&mut token)
+            .expect("closing the final descriptor reference should succeed");
+
+        assert_eq!(close_observer::snapshot(), (2, 2, 2, 1, 1, 1));
     }
 }

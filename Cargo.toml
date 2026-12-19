@@ -73,6 +73,9 @@ static_mut_refs = "warn" # FIXME deny once all occurrences are fixed
 unreachable_patterns = "deny"
 unused_must_use = "deny"      # Ensure that all must_use results are used
 
+[dev-dependencies]
+rmm = { path = "rmm", features = ["std"] }
+
 [target.'cfg(any(target_arch = "x86", target_arch = "x86_64"))'.dependencies]
 raw-cpuid = "10.2.0"
 x86 = { version = "0.47.0", default-features = false }
@@ -113,6 +116,9 @@ debugger = ["syscall_debug"]
 syscall_debug = []
 
 sys_fdstat = []
+
+# Emits lifecycle markers for the single-core AArch32 ForceKill QEMU acceptance test.
+armv7-forcekill-probe = []
 
 [profile.dev]
 # Avoids having to define the eh_personality lang item and reduces kernel size

@@ -27,7 +27,9 @@ use crate::{
     syscall::usercopy::UserSliceRw,
 };
 
-use crate::syscall::error::{Error, Result, EAGAIN, EBADF, EEXIST, EINVAL, EMFILE, ENOMEM, ESRCH};
+use crate::syscall::error::{
+    Error, Result, EAGAIN, EBADF, EBUSY, EEXIST, EINVAL, EMFILE, ENOMEM, ESRCH,
+};
 
 use super::{
     empty_cr3,
@@ -199,6 +201,11 @@ pub struct Context {
     // the kernel except kmain. It was added to fix a userspace hang, and should be removed once a
     // proper fix is found.
     pub(super) preempt_locks: usize,
+
+    // Declared last so this observer runs after every owned resource field has
+    // been dropped, including the address-space Arc and kernel stack.
+    #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+    drop_observer: ContextDropObserver,
 }
 
 #[derive(Debug)]
@@ -216,11 +223,109 @@ pub struct SignalState {
     pub procctl_off: u16,
 }
 
+#[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+#[derive(Debug)]
+struct ContextDropObserver {
+    debug_id: u32,
+    addr_space: Option<alloc::sync::Weak<AddrSpaceWrapper>>,
+}
+
+#[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+impl Drop for ContextDropObserver {
+    fn drop(&mut self) {
+        // This observer is the last Context field. Its Drop therefore runs
+        // after the context's own address-space Arc and file table are gone.
+        if let Some(addr_space) = self.addr_space.as_ref() {
+            match addr_space.upgrade() {
+                Some(addr_space) => println!(
+                    "ARMV7: CONTEXT ADDRESS SPACE REF RELEASED id={} remaining_strong_refs={}",
+                    self.debug_id,
+                    Arc::strong_count(&addr_space).saturating_sub(1)
+                ),
+                None => println!(
+                    "ARMV7: CONTEXT ADDRESS SPACE REF RELEASED id={} remaining_strong_refs=0 FINAL",
+                    self.debug_id
+                ),
+            }
+        }
+        println!("ARMV7: CONTEXT FIELDS RELEASED id={}", self.debug_id);
+        // Capture allocator state only after every owned Context field has been
+        // dropped. The QEMU fixture compares this against exit_context's snapshot.
+        println!(
+            "ARMV7: CONTEXT RECLAIM SNAPSHOT AFTER id={} free_frames={} used_frames={}",
+            self.debug_id,
+            crate::memory::free_frames(),
+            crate::memory::used_frames()
+        );
+    }
+}
+
 impl Context {
+    /// Construct a scheduler context for host tests without allocating kernel
+    /// syscall frames from the physical-frame allocator.
+    #[cfg(test)]
+    pub(crate) fn new_test_context() -> Context {
+        let arch_context = arch::Context::new();
+        let kfx = super::arch::new_kfx().expect("allocate test context FX state");
+        let mut context = Self {
+            debug_id: 0,
+            sig: None,
+            status: Status::HardBlocked {
+                reason: HardBlockedReason::NotYetStarted,
+            },
+            status_reason: "",
+            running: false,
+            currently_scheduled: false,
+            cpu_id: None,
+            schedule_time: 0,
+            switch_time: 0,
+            active_cpu_time: 0,
+            sched_cpu_time: 0,
+            sched_affinity: Lazy::new(|| LogicalCpuSet::all()),
+            inside_syscall: false,
+            syscall_head: SyscallFrame::Dummy,
+            syscall_tail: SyscallFrame::Dummy,
+            wake: None,
+            arch: arch_context,
+            kfx,
+            kstack: Kstack::default(),
+            addr_space: None,
+            name: ArrayString::new(),
+            files: Arc::new(RwLock::new(FdTbl::new())),
+            userspace: false,
+            being_sigkilled: false,
+            fmap_ret: None,
+            prio: 20,
+            vtime: 0,
+            vd: 0,
+            rem_slice: 0,
+            is_active: false,
+            queue_key: None,
+            owner_proc_id: None,
+            euid: 0,
+            egid: 0,
+            pid: 0,
+            #[cfg(feature = "syscall_debug")]
+            syscall_debug_info: crate::syscall::debug::SyscallDebugInfo::default(),
+            preempt_locks: 0,
+            #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+            drop_observer: ContextDropObserver {
+                debug_id: 0,
+                addr_space: None,
+            },
+        };
+
+        static DEBUG_ID: AtomicU32 = AtomicU32::new(1);
+        context.debug_id = DEBUG_ID.fetch_add(1, Ordering::Relaxed);
+        cpu_stats::add_context();
+        context
+    }
+
     pub fn new(owner_proc_id: Option<NonZeroUsize>, kstack: Kstack) -> Result<Context> {
         static DEBUG_ID: AtomicU32 = AtomicU32::new(1);
+        let debug_id = DEBUG_ID.fetch_add(1, Ordering::Relaxed);
         let this = Self {
-            debug_id: DEBUG_ID.fetch_add(1, Ordering::Relaxed),
+            debug_id,
             sig: None,
             status: Status::HardBlocked {
                 reason: HardBlockedReason::NotYetStarted,
@@ -263,6 +368,12 @@ impl Context {
             syscall_debug_info: crate::syscall::debug::SyscallDebugInfo::default(),
 
             preempt_locks: 0,
+
+            #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+            drop_observer: ContextDropObserver {
+                debug_id,
+                addr_space: None,
+            },
         };
         cpu_stats::add_context();
         Ok(this)
@@ -311,7 +422,7 @@ impl Context {
         files_to_insert: Vec<FileDescriptor>,
         handles: &[FileHandle],
         lock_token: &mut LockToken<L4>,
-    ) -> Result<()> {
+    ) -> core::result::Result<(), (Error, Vec<FileDescriptor>)> {
         self.files
             .write(lock_token.token())
             .bulk_insert_files(files_to_insert, handles)
@@ -338,8 +449,8 @@ impl Context {
             .map(|files| files.into_iter().cloned().collect())
     }
 
-    /// Insert a file with a specific handle number. This is used by dup2
-    /// Return the file descriptor number or None if the slot was not empty, or i was invalid
+    /// Insert a file at a specific handle, replacing any descriptor already there.
+    /// Returns None only when the handle is invalid or its slot is not allocated.
     pub fn insert_file(
         &self,
         i: FileHandle,
@@ -347,6 +458,19 @@ impl Context {
         lock_token: &mut LockToken<L4>,
     ) -> Option<FileHandle> {
         self.files.write(lock_token.token()).insert_file(i, file)
+    }
+
+    /// Insert into an already allocated slot and return any displaced descriptor.
+    /// On failure, return ownership of the new descriptor so its scheme handle can close.
+    pub fn insert_file_checked(
+        &self,
+        i: FileHandle,
+        file: FileDescriptor,
+        lock_token: &mut LockToken<L4>,
+    ) -> core::result::Result<(FileHandle, Option<FileDescriptor>), FileDescriptor> {
+        self.files
+            .write(lock_token.token())
+            .insert_file_checked(i, file)
     }
 
     /// Remove a file
@@ -387,6 +511,21 @@ impl Context {
         {
             return addr_space;
         };
+
+        #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+        {
+            // Keep the last observed address space when teardown clears the
+            // Context's strong Arc. The observer must survive set_addr_space(None)
+            // so its Drop can verify that the address space was actually released.
+            if let Some(addr_space) = addr_space.as_ref() {
+                self.drop_observer.addr_space = Some(Arc::downgrade(addr_space));
+            }
+            println!(
+                "ARMV7: CONTEXT ADDRESS SPACE OBSERVER ARMED id={} present={}",
+                self.debug_id,
+                self.drop_observer.addr_space.is_some()
+            );
+        }
 
         if self.is_current_context() {
             // TODO: Share more code with context::arch::switch_to.
@@ -588,8 +727,23 @@ impl BorrowedHtBuf {
 
 impl Drop for BorrowedHtBuf {
     fn drop(&mut self) {
-        let mut token = unsafe { CleanLockToken::new() };
-        self.inner_drop(&mut token);
+        if let Some(inner) = self.inner.take() {
+            let head_and_not_tail = self.head_and_not_tail;
+
+            // The frame belongs to the current context's syscall buffers.
+            // Return it with a token from this same context after the current
+            // stack's remaining lock guards have been dropped.
+            crate::deferred::defer_current(move |token| {
+                let current = context::current();
+                let mut context = current.write(token.token());
+                *(if head_and_not_tail {
+                    &mut context.syscall_head
+                } else {
+                    &mut context.syscall_tail
+                }) = SyscallFrame::Free(inner);
+            });
+        }
+
         #[cfg(feature = "drop_panic")]
         {
             panic!("BorrowedHtBuf dropped");
@@ -738,6 +892,10 @@ impl FdTbl {
             if self.is_occupied(index) {
                 return Err(Error::new(EEXIST));
             }
+            let (fdtbl, real_index) = self.select_fdtbl(index);
+            if fdtbl.get_slot(real_index).is_none() {
+                return Err(Error::new(EMFILE));
+            }
         }
 
         Ok(())
@@ -761,25 +919,68 @@ impl FdTbl {
         Some(i)
     }
 
+    fn insert_file_checked(
+        &mut self,
+        i: FileHandle,
+        file: FileDescriptor,
+    ) -> core::result::Result<(FileHandle, Option<FileDescriptor>), FileDescriptor> {
+        let index = i.get();
+        if Self::strip_tags(index) >= super::CONTEXT_MAX_FILES {
+            return Err(file);
+        }
+        let is_occupied = self.is_occupied(index);
+        if !is_occupied && self.active_count >= super::CONTEXT_MAX_FILES {
+            return Err(file);
+        }
+
+        let old = {
+            let (fdtbl, real_index) = self.select_fdtbl_mut(index);
+            let Some(slot) = fdtbl.get_slot_mut(real_index) else {
+                return Err(file);
+            };
+            slot.replace(file)
+        };
+
+        if old.is_none() {
+            self.active_count += 1;
+        }
+        Ok((i, old))
+    }
+
     fn bulk_insert_files(
         &mut self,
         files_to_insert: Vec<FileDescriptor>,
         handles: &[FileHandle],
-    ) -> Result<()> {
+    ) -> core::result::Result<(), (Error, Vec<FileDescriptor>)> {
         if handles.len() != files_to_insert.len() {
-            return Err(Error::new(EINVAL));
+            return Err((Error::new(EINVAL), files_to_insert));
         }
         let count = files_to_insert.len();
         if count == 0 {
             return Ok(());
         }
-        if self.active_count + count > super::CONTEXT_MAX_FILES {
-            return Err(Error::new(EMFILE));
+        if self.active_count > super::CONTEXT_MAX_FILES
+            || count > super::CONTEXT_MAX_FILES - self.active_count
+        {
+            return Err((Error::new(EMFILE), files_to_insert));
         }
-        self.validate_free_slots(handles)?;
+        if let Err(error) = self.validate_free_slots(handles) {
+            return Err((error, files_to_insert));
+        }
 
+        // Validation proves every destination exists and is empty before any
+        // descriptor is moved, so the batch cannot fail halfway through.
         for (file, &handle) in files_to_insert.into_iter().zip(handles) {
-            self.insert_file(handle, file).ok_or(Error::new(EMFILE))?;
+            let index = handle.get();
+            {
+                let (fdtbl, real_index) = self.select_fdtbl_mut(index);
+                let slot = fdtbl
+                    .get_slot_mut(real_index)
+                    .expect("validated fd slot must remain allocated");
+                debug_assert!(slot.is_none());
+                *slot = Some(file);
+            }
+            self.active_count += 1;
         }
         Ok(())
     }
@@ -903,29 +1104,76 @@ impl FdTbl {
 pub fn bulk_insert_fds(
     descriptions: Vec<Arc<LockedFileDescription>>,
     payload: UserSliceRw,
-    token: &mut LockToken<L1>,
+    token: &mut CleanLockToken,
 ) -> Result<usize> {
-    let cnt = descriptions.len();
-    if payload.len() != cnt * size_of::<usize>() {
+    let count = descriptions.len();
+    if count.checked_mul(size_of::<usize>()) != Some(payload.len()) {
+        close_descriptions(descriptions, token);
         return Err(Error::new(EINVAL));
     }
-    if descriptions.is_empty() {
+    if count == 0 {
         return Ok(0);
     }
+
+    let handles: Vec<FileHandle> = match payload
+        .usizes()
+        .map(|res| res.map(FileHandle::from))
+        .collect::<Result<_, _>>()
+    {
+        Ok(handles) => handles,
+        Err(error) => {
+            close_descriptions(descriptions, token);
+            return Err(error);
+        }
+    };
+
     let files = descriptions
         .into_iter()
         .map(|description| FileDescriptor { description })
         .collect::<Vec<_>>();
-    let handles: Vec<FileHandle> = payload
-        .usizes()
-        .map(|res| res.map(FileHandle::from))
-        .collect::<Result<_, _>>()?;
 
-    let current_lock = context::current();
-    let mut current = current_lock.read(token.token());
-    let (current, mut token) = current.token_split();
-    current.bulk_insert_files(files, &handles, &mut token)?;
-    Ok(handles.len())
+    let insertion = {
+        let current_lock = context::current();
+        let mut current = current_lock.read(token.token());
+        let (current, mut context_lock_token) = current.token_split();
+        current.bulk_insert_files(files, &handles, &mut context_lock_token)
+    };
+
+    match insertion {
+        Ok(()) => Ok(handles.len()),
+        Err((error, files)) => {
+            for file in files {
+                let _ = file.close(token);
+            }
+            Err(error)
+        }
+    }
+}
+
+pub fn close_descriptions(
+    descriptions: Vec<Arc<LockedFileDescription>>,
+    token: &mut CleanLockToken,
+) {
+    for description in descriptions {
+        let _ = (FileDescriptor { description }).close(token);
+    }
+}
+
+/// Accept an FD batch only when each description has a single outstanding owner.
+/// On rejection, dispose of the transferred references before returning EBUSY.
+pub fn accept_exclusive_fd_batch(
+    descriptions: Vec<Arc<LockedFileDescription>>,
+    token: &mut CleanLockToken,
+) -> Result<Vec<Arc<LockedFileDescription>>> {
+    if descriptions
+        .iter()
+        .any(|description| Arc::strong_count(description) > 1)
+    {
+        close_descriptions(descriptions, token);
+        return Err(Error::new(EBUSY));
+    }
+
+    Ok(descriptions)
 }
 
 #[cfg(target_pointer_width = "64")]

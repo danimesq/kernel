@@ -181,15 +181,37 @@ impl GicV2 {
 
     fn parse(fdt: &Fdt<'_>) -> Result<(usize, usize)> {
         let node = fdt
-            .all_compatible(&["arm,cortex-a15-gic", "arm,gic-400", "arm,arm11mp-gic"])
-            .next()
+            .all_nodes()
+            .find_map(|(_, node)| {
+                let compatible = crate::dtb::raw_property_value(&node, "compatible")?;
+                if compatible.last() != Some(&0) {
+                    return None;
+                }
+
+                compatible
+                    .split(|byte| *byte == 0)
+                    .any(|entry| {
+                        entry == b"arm,cortex-a15-gic"
+                            || entry == b"arm,gic-400"
+                            || entry == b"arm,arm11mp-gic"
+                    })
+                    .then_some(node)
+            })
             .ok_or_else(|| Error::new(EINVAL))?;
-        let mut registers = node.reg().ok_or_else(|| Error::new(EINVAL))?
-            .iter::<usize, usize>();
-        let distributor = registers.next().and_then(|entry| entry.ok())
+        let registers = node
+            .fallible()
+            .reg()
+            .map_err(|_| Error::new(EINVAL))?
+            .ok_or_else(|| Error::new(EINVAL))?;
+        let mut registers = registers.iter::<usize, usize>();
+        let distributor = registers
+            .next()
+            .and_then(|entry| entry.ok())
             .and_then(|entry| translate_mmio_address(fdt, &node, &entry))
             .ok_or_else(|| Error::new(EINVAL))?;
-        let cpu_interface = registers.next().and_then(|entry| entry.ok())
+        let cpu_interface = registers
+            .next()
+            .and_then(|entry| entry.ok())
             .and_then(|entry| translate_mmio_address(fdt, &node, &entry))
             .ok_or_else(|| Error::new(EINVAL))?;
         Ok((
