@@ -261,8 +261,12 @@ the rejected response's descriptors are closed.
 
 A host regression covers the failure path with the real `respond` state
 transition and verifies that the state remains retryable and the caller is
-not made runnable. This is not yet the requested live scheduler/address-space
-interleaving test; that remains unclosed coverage.
+not made runnable. Separately, `wakeup_is_enqueued_and_selected_with_its_real_address_space`
+now covers publication through `unblock_context`, the production scheduler
+wakeup drain, candidate selection, and address-space acquisition. These remain
+separate host tests: no single test currently combines the response state
+machine, real callee `munmap`, and the scheduler handoff into one end-to-end
+interleaving.
 
 
 ## Additional lifecycle boundaries found during implementation
@@ -399,38 +403,33 @@ The exercised ownership sequence is:
 1. The source address space maps a real zeroed physical grant. Its
    `PageInfo` starts at `RefCount::One`.
 2. `Grant::borrow_fmap` installs a real `FmapBorrowed` grant in the callee.
-   Both page tables translate the corresponding virtual pages to the same
-   physical frame; the frame count becomes `Shared(2)`.
-3. `Grant::borrow` maps that grant into a third borrower address space and
-   pins the callee's fmap grant. All three translations resolve to the same
-   physical frame and its count becomes `Shared(3)`.
-4. The callee attempts `munmap(..., unpin = true)` while the external
+   The source and callee page tables translate the corresponding virtual
+   pages to the same physical frame; the frame count becomes `Shared(2)`.
+3. Before installing a successful borrower, the test injects a page-table
+   allocation failure through the kernel's real `TheFrameAllocator`, after
+   intermediate tables have been allocated. The failed `Grant::borrow`
+   leaves no destination grant or PTE, releases its acquired source frame
+   reference and fmap pin, and returns the intermediate page-table frames.
+   The original source frame count returns to `Shared(2)`.
+4. A successful `Grant::borrow` then maps the same grant into the third
+   address space and pins the callee's fmap grant. All three translations
+   resolve to the same physical frame and its count becomes `Shared(3)`.
+5. The callee attempts `munmap(..., unpin = true)` while the external
    borrower still holds the pin. The real preflight returns `EBUSY`; the
    callee grant remains registered and pinned, its PTE remains present, and
    the frame count remains `Shared(3)`.
-5. The borrower unmaps its real `External` grant. Its real `UnmapResult`
+6. The borrower unmaps its real `External` grant. Its real `UnmapResult`
    carries the external-unpin operation back to the callee. Consuming that
    result clears the pin exactly once and reduces the frame count to
    `Shared(2)`.
-6. Before the successful borrow, the same test injects a page-table allocation
-   failure after intermediate tables have been allocated. The failed
-   `Grant::borrow` leaves no destination PTE or grant, releases the acquired
-   source frame reference and fmap pin, and returns the page-table frames.
-7. The callee again attempts `munmap(..., unpin = true)` while the external
-   borrower still holds the pin. The real preflight returns `EBUSY`; the
-   callee grant and PTE remain intact, and the frame count remains
-   `Shared(3)`.
-8. The borrower unmaps its real `External` grant. Its `UnmapResult` carries
-   the external-unpin operation back to the callee. Consuming that result
-   clears the pin exactly once and reduces the frame count to `Shared(2)`.
-9. Retrying the callee unmap succeeds. Its PTE is removed, the borrower PTE
+7. Retrying the callee unmap succeeds. Its PTE is removed, the borrower PTE
    is absent, the source mapping remains, and the frame count returns to
    `One`. The associated `UnmapResult` invokes a successful kfunmap callback
    exactly once and verifies its file number, byte offset, size and
    `NEEDS_SYNC` flag.
-10. The source then unmaps its final grant. The frame's `PageInfo` disappears,
-    all three address spaces are explicitly destroyed, and the allocator's
-    free-frame count returns to the value observed before setup.
+8. The source then unmaps its final grant. The frame's `PageInfo` disappears,
+   all three address spaces are explicitly destroyed, and the allocator's
+   free-frame count returns to the value observed before setup.
 
 The scheduler regression separately uses a real waiting `ContextLock` and
 `AddrSpaceWrapper`: `unblock_context` publishes it into the local wakeup list,
