@@ -32,11 +32,23 @@ pub unsafe fn init_devicetree(fdt: &Fdt<'_>) {
         ROOT_IC_IDX_IS_SET.store(0, Ordering::Release);
         crate::dtb::irqchip::init(fdt);
 
-        let Some(root) = fdt.find_node("/") else {
-            warn!("ARMv7 device tree has no root node; skipping IRQ, PSCI and timer discovery");
+        let Some(Ok(fallible_fdt)) = crate::dtb::fallible_global_dtb() else {
+            warn!("ARMv7 device tree is unavailable or has a malformed header");
             return;
         };
-        let root_phandle = crate::dtb::raw_u32_property(&root, "interrupt-parent").map(PHandle::new);
+        let root = match fallible_fdt.find_node("/") {
+            Ok(Some(root)) => root,
+            Ok(None) | Err(_) => {
+                warn!("ARMv7 device tree has no valid root node; skipping IRQ, PSCI and timer discovery");
+                return;
+            }
+        };
+        let root_phandle = root
+            .raw_property("interrupt-parent")
+            .ok()
+            .flatten()
+            .and_then(|property| property.as_value::<u32>().ok())
+            .map(PHandle::new);
 
         if let Some(phandle) = root_phandle {
             if let Some(index) = IRQ_CHIP.phandle_to_ic_idx(phandle) {
