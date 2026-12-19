@@ -136,6 +136,21 @@ impl Arch for EmulateArch {
     unsafe fn set_table(_table_kind: TableKind, address: PhysicalAddress) {
         MACHINE.lock().unwrap().as_mut().unwrap().set_table(address);
     }
+    fn phys_to_virt(phys: PhysicalAddress) -> VirtualAddress {
+        // The kernel dereferences the direct-map conversion for metadata arrays
+        // and large zeroing operations. Map it into the emulator's stable host
+        // allocation so those real memory-management paths can execute.
+        let machine = MACHINE.lock().unwrap();
+        let machine = machine
+            .as_ref()
+            .expect("EmulateArch::init must precede phys_to_virt");
+        assert!(phys.data() < machine.memory.len());
+        let address = (machine.memory.as_ptr() as usize)
+            .checked_add(phys.data())
+            .expect("emulated direct-map address overflow");
+        VirtualAddress::new(address)
+    }
+
     fn virt_is_valid(_address: VirtualAddress) -> bool {
         // TODO: Don't see why an emulated arch would have any problems with canonicalness...
         true
@@ -387,18 +402,4 @@ impl<A: Arch> Machine<A> {
         self.invalidate_all();
     }
 
-    // Kernel memory-management code directly dereferences phys_to_virt() for
-    // PageInfo arrays and zeroing. Back the emulated direct map with the
-    // emulator's stable host allocation so those real kernel paths can run.
-    fn phys_to_virt(phys: PhysicalAddress) -> VirtualAddress {
-        let machine = MACHINE.lock().unwrap();
-        let machine = machine
-            .as_ref()
-            .expect("EmulateArch::init must precede phys_to_virt");
-        assert!(phys.data() < machine.memory.len());
-        let address = (machine.memory.as_ptr() as usize)
-            .checked_add(phys.data())
-            .expect("emulated direct-map address overflow");
-        VirtualAddress::new(address)
-    }
 }
