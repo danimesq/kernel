@@ -1655,10 +1655,11 @@ mod tests {
         );
 
         crate::context::contexts_mut(token.downgrade()).remove(&context_ref);
+        let write_token = token.downgrade();
+        let addr_space_token = token.downgrade();
         let detached_addr_space = {
-            let mut lock_token = token.token();
-            let mut waiting_guard = waiting.write(lock_token.token());
-            waiting_guard.set_addr_space(None, lock_token.downgrade())
+            let mut waiting_guard = waiting.write(write_token);
+            waiting_guard.set_addr_space(None, addr_space_token)
         };
         drop(detached_addr_space);
         drop(previous_guard);
