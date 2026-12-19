@@ -1617,6 +1617,19 @@ mod tests {
             "the scheduler must insert the woken context into its real run queue"
         );
 
+        // Confirm the same address-space read acquisition used by the
+        // scheduler is available before candidate selection.
+        {
+            let mut probe_token = unsafe { CleanLockToken::new() };
+            let address_space_guard = address_space
+                .inner
+                .try_read(probe_token.token());
+            assert!(
+                address_space_guard.is_some(),
+                "the waiter's address-space lock must be readable before selection"
+            );
+        }
+
         // Exercise the scheduler's actual candidate selection. Disable only
         // work-stealing for this single-CPU fixture; selection and address-space
         // acquisition still run through the production scheduler code.
@@ -1646,7 +1659,30 @@ mod tests {
                 drop(address_space_guard);
                 drop(guard);
             }
-            _ => panic!("scheduler did not select the woken context with its AddrSpace"),
+            NextContextResult::Other(guard, None) => {
+                let selected_waiter = Arc::ptr_eq(
+                    &waiting,
+                    ArcContextLockWriteGuard::rwlock(&guard),
+                );
+                panic!(
+                    "scheduler selected Other(waiter={selected_waiter}) without an AddrSpace guard"
+                );
+            }
+            NextContextResult::CurrentContext => {
+                panic!("scheduler selected the previous current context instead of the waiter");
+            }
+            NextContextResult::None => {
+                let guard = waiting.read(token.token());
+                panic!(
+                    "scheduler found no candidate: runnable={}, running={}, currently_scheduled={}, has_addr_space={}, affinity={}, queue_key_present={}",
+                    guard.status.is_runnable(),
+                    guard.running,
+                    guard.currently_scheduled,
+                    guard.addr_space.is_some(),
+                    guard.sched_affinity.contains(percpu.cpu_id),
+                    guard.queue_key.is_some(),
+                );
+            }
         }
         assert_eq!(
             percpu.switch_internals.run_queue.lock().queue.len(),
