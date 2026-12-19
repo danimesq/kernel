@@ -609,6 +609,84 @@ pub fn get_mmio_address(
     Some(mapped_addr)
 }
 
+/// Translate an MMIO range using only the NoPanic FDT parser.
+///
+/// Unlike the legacy helper, every node walk, property read and range decode
+/// returns an error instead of entering the FDT crate's panic mode.
+pub(crate) fn translate_mmio_address_fallible(
+    fdt: &FallibleFdt<'_>,
+    device: &FallibleFdtNode<'_>,
+    region: &RegEntry<usize, usize>,
+) -> Result<Option<usize>, FdtError> {
+    fn translate_bus(
+        bus: FallibleFdtNode<'_>,
+        address: usize,
+        size: usize,
+    ) -> Result<Option<usize>, FdtError> {
+        let Some(ranges) = bus.ranges()? else {
+            return Ok(None);
+        };
+
+        let mut saw_range = false;
+        for range in ranges.iter::<usize, usize, usize>() {
+            saw_range = true;
+            let range = range.map_err(|_| FdtError::CollectCellsError)?;
+            let Some(offset) = address.checked_sub(range.child_bus_address) else {
+                continue;
+            };
+            if offset < range.len && size.saturating_sub(1) < range.len - offset {
+                return Ok(range.parent_bus_address.checked_add(offset));
+            }
+        }
+
+        // An explicitly empty ranges property means identity translation.
+        if !saw_range {
+            return Ok(Some(address));
+        }
+        Ok(None)
+    }
+
+    fn translate_subtree(
+        bus_or_device: FallibleFdtNode<'_>,
+        target: FallibleFdtNode<'_>,
+        address: usize,
+        size: usize,
+    ) -> Result<Option<usize>, FdtError> {
+        if bus_or_device.id() == target.id() {
+            return Ok(Some(address));
+        }
+
+        let children = bus_or_device.children()?;
+        for child in children.iter() {
+            let child = child?;
+            if let Some(child_address) =
+                translate_subtree(child, target, address, size)?
+            {
+                return translate_bus(bus_or_device, child_address, size);
+            }
+        }
+        Ok(None)
+    }
+
+    let root = fdt
+        .find_node("/")?
+        .ok_or(FdtError::MissingRequiredNode("/"))?;
+
+    for child in root.children()?.iter() {
+        let child = child?;
+        if let Some(address) =
+            translate_subtree(child, *device, region.address, region.len)?
+        {
+            address
+                .checked_add(region.len.saturating_sub(1))
+                .ok_or(FdtError::InvalidPropertyValue)?;
+            return Ok(Some(address));
+        }
+    }
+
+    Ok(None)
+}
+
 /// Read a raw FDT property through the parser's fallible mode. This avoids
 /// routing malformed property data through the repository's panic-mode alias.
 pub(crate) fn fallible_raw_property_value<'a>(
