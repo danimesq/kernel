@@ -512,6 +512,30 @@ in `a39bb9a0ddadde77b463d06f4181c50efa2f91ca` and
 `e774e2ab9d17152dfdedfc572469feb2b5585977`; CI #240 then passed on the
 corrected implementation commit above.
 
+The integration test was subsequently strengthened so a second host thread
+independently checks, while the responder is paused after real `munmap`, that
+the caller is still blocked and the callee grant/PTE have already been removed.
+The observer releases the publication barrier before asserting, preventing a
+failed assertion from stranding the responder.
+
+CI run [#243](https://github.com/danimesq/kernel/actions/runs/50552982645)
+validated this strengthened test on commit
+`9544e100a30763a370a08881725b84eea8a70ef4` on 2026-12-19:
+
+- Rustfmt, focused descriptor/UserScheme/Pipe tests, live fmap borrow/unmap
+  integration, and the combined response/munmap/scheduler test all passed.
+- The combined integration test passed 1/1; the full kernel host suite passed
+  50 tests, with the known isolated work-stealing test filtered out.
+- RMM host tests (15), syscall ABI, RMM AArch32 check/build, complete kernel
+  AArch32 check, ELF link/metadata, Cortex-A7 QEMU smoke, and the final gate
+  all passed.
+- QEMU emitted the AArch32 entry, FDT + PL011, and BSS + .data success markers.
+
+CI #243 validates the implementation/test commit. The documentation update
+recording this result is validated by the subsequent workflow run triggered
+by the audit-document path filter.
+
+
 
 **PR #13 is an incremental PR, not the final audit PR.** It merged the
 `audit/grant-borrow-rollback-wakeup-20261219` work into
