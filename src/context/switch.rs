@@ -1559,12 +1559,14 @@ mod tests {
         use core::num::NonZeroUsize;
         use std::sync::{Arc as StdArc, Barrier};
 
-        use crate::context::{
-            file::close_observer,
-            memory::{AddrSpaceWrapper, Grant, PageSpan},
-            ContextRef,
+        use crate::{
+            context::{
+                file::close_observer,
+                memory::{AddrSpaceWrapper, Grant, PageSpan},
+                ContextRef,
+            },
+            scheme::user::respond_with_real_unmap_for_scheduler_test,
         };
-        use crate::scheme::user::respond_with_real_unmap_for_scheduler_test;
         use syscall::flag::MapFlags;
 
         close_observer::install_mock_percpu();
@@ -1621,10 +1623,8 @@ mod tests {
         }
 
         let mut handler_context = Context::new_test_context();
-        let _ = handler_context.set_addr_space(
-            Some(Arc::clone(&callee_address_space)),
-            token.downgrade(),
-        );
+        let _ = handler_context
+            .set_addr_space(Some(Arc::clone(&callee_address_space)), token.downgrade());
         let handler = Arc::new(ContextLock::new(handler_context));
 
         // The waiter also owns a real address space so the production
@@ -1638,10 +1638,7 @@ mod tests {
         // ALL_PERCPU_BLOCKS, so LogicalCpuSet::all() is empty here. Force the
         // lazy set and explicitly include the CPU running this scheduler test.
         waiting_context.sched_affinity.atomic_set(percpu.cpu_id);
-        waiting_context.set_addr_space(
-            Some(Arc::clone(&waiter_address_space)),
-            token.downgrade(),
-        );
+        waiting_context.set_addr_space(Some(Arc::clone(&waiter_address_space)), token.downgrade());
         let waiting = Arc::new(ContextLock::new(waiting_context));
         let context_ref = ContextRef(Arc::clone(&waiting));
         crate::context::contexts_mut(token.downgrade()).insert(context_ref.clone());
@@ -1793,8 +1790,7 @@ mod tests {
 
         crate::context::contexts_mut(token.downgrade()).remove(&context_ref);
 
-        let waiter_detach_token: crate::sync::LockToken<'_, crate::sync::L0> =
-            token.downgrade();
+        let waiter_detach_token: crate::sync::LockToken<'_, crate::sync::L0> = token.downgrade();
         let detached_waiter_addr_space = {
             let mut waiting_guard = waiting.write(waiter_detach_token);
             let (waiting_context, addr_space_token) = waiting_guard.token_split();
@@ -1802,8 +1798,7 @@ mod tests {
         };
         drop(detached_waiter_addr_space);
 
-        let handler_detach_token: crate::sync::LockToken<'_, crate::sync::L0> =
-            token.downgrade();
+        let handler_detach_token: crate::sync::LockToken<'_, crate::sync::L0> = token.downgrade();
         let detached_handler_addr_space = {
             let mut handler_guard = handler.write(handler_detach_token);
             let (handler_context, addr_space_token) = handler_guard.token_split();
