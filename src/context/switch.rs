@@ -1578,13 +1578,9 @@ mod tests {
         waiting_context.status = Status::Blocked;
         waiting_context.userspace = true;
         // The close-observer mock CPU is thread-local, not registered in
-        // ALL_PERCPU_BLOCKS, so LogicalCpuSet::all() would be empty here.
-        let cpu_id = percpu.cpu_id;
-        waiting_context.sched_affinity = spin::Lazy::new(move || {
-            let affinity = crate::cpu_set::LogicalCpuSet::empty();
-            affinity.atomic_set(cpu_id);
-            affinity
-        });
+        // ALL_PERCPU_BLOCKS, so LogicalCpuSet::all() is empty here. Force the
+        // lazy set and explicitly include the CPU running this scheduler test.
+        waiting_context.sched_affinity.atomic_set(percpu.cpu_id);
         waiting_context.set_addr_space(Some(Arc::clone(&address_space)), token.downgrade());
         let waiting = Arc::new(ContextLock::new(waiting_context));
         let context_ref = ContextRef(Arc::clone(&waiting));
