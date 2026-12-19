@@ -3675,7 +3675,6 @@ mod page_flags_width_tests {
         };
         use alloc::sync::Arc;
         use core::num::NonZeroUsize;
-        use syscall::data::GlobalSchemes;
 
         ensure_kernel_test_memory();
         close_observer::install_mock_percpu();
@@ -3716,10 +3715,11 @@ mod page_flags_width_tests {
 
         // This real FmapBorrowed grant owns the source frame's second
         // reference and is the object that Grant::borrow must pin.
+        let kfunmap_scheme = crate::scheme::TestKfunmapScheme::new();
         let description = Arc::new(RwLock::<L6, _>::new(FileDescription {
             offset: 0,
-            scheme_ref: KernelSchemeRef::Global(GlobalSchemes::Memory),
-            number: 0,
+            scheme_ref: KernelSchemeRef::TestKfunmap(Arc::clone(&kfunmap_scheme)),
+            number: 73,
             flags: 0,
             internal_flags: InternalFlags::empty(),
         }));
@@ -3742,7 +3742,7 @@ mod page_flags_width_tests {
                             flags,
                             GrantFileRef {
                                 description: description_for_grant,
-                                base_offset: 0,
+                                base_offset: crate::memory::PAGE_SIZE,
                             },
                             Some(BorrowedFmapSource {
                                 src_base: source_base,
@@ -3761,6 +3761,73 @@ mod page_flags_width_tests {
         assert_eq!(
             page_info.refcount(),
             Some(RefCount::Shared(NonZeroUsize::new(2).unwrap()))
+        );
+
+        // Inject failure into the real PageMapper allocator after two
+        // intermediate tables have been allocated. Grant::borrow must remove
+        // that partial path, release its frame reference, and undo the source pin.
+        let free_frames_before_failed_borrow = crate::memory::free_frames();
+        {
+            let (mut callee_guard, mut borrower_guard) =
+                callee.acquire_two_write(&borrower, token.downgrade());
+            let mut failed_base = None;
+            let failed_borrow = borrower_guard.mmap_anywhere(
+                &borrower,
+                NonZeroUsize::new(1).unwrap(),
+                map_flags,
+                |base, _flags, mapper, flusher| {
+                    failed_base = Some(base);
+                    let _failpoint = crate::memory::PageTableAllocationFailpoint::after(2);
+                    Grant::borrow(
+                        Arc::clone(&callee),
+                        &mut *callee_guard,
+                        callee_base,
+                        base,
+                        1,
+                        map_flags,
+                        mapper,
+                        flusher,
+                        true,
+                        false,
+                        false,
+                    )
+                },
+            );
+            assert!(matches!(
+                failed_borrow,
+                Err(error) if error == Error::new(ENOMEM)
+            ));
+            let failed_base = failed_base.expect("mmap must invoke the failing borrow closure");
+            assert!(
+                borrower_guard.grants.contains(failed_base).is_none(),
+                "failed Grant::borrow must not publish a destination grant"
+            );
+            assert!(
+                borrower_guard
+                    .table
+                    .utable
+                    .translate(failed_base.start_address())
+                    .is_none(),
+                "rollback must remove the partially-created page-table path"
+            );
+            let (_, source_grant) = callee_guard
+                .grants
+                .contains(callee_base)
+                .expect("the source FmapBorrowed grant must remain registered");
+            assert!(
+                !source_grant.is_pinned(),
+                "failed eager borrow must undo its source pin"
+            );
+        }
+        assert_eq!(
+            page_info.refcount(),
+            Some(RefCount::Shared(NonZeroUsize::new(2).unwrap())),
+            "failed eager borrow must release the frame reference it acquired"
+        );
+        assert_eq!(
+            crate::memory::free_frames(),
+            free_frames_before_failed_borrow,
+            "partially allocated page-table frames must be reclaimed"
         );
 
         // Grant::borrow eagerly maps the same frame into a third address
@@ -3872,8 +3939,7 @@ mod page_flags_width_tests {
         }
 
         // The same callee unmap now succeeds. Its FmapBorrowed UnmapResult
-        // dispatches kfunmap once; MemoryScheme currently inherits the kernel
-        // default EOPNOTSUPP, which is asserted rather than hidden.
+        // dispatches the scheme's real kfunmap callback exactly once.
         let mut callee_notifications = callee
             .munmap(PageSpan::new(callee_base, 1), true, &mut token)
             .expect("unmap succeeds after the borrower releases its pin");
@@ -3883,11 +3949,21 @@ mod page_flags_width_tests {
             .expect("one fmap unmap notification");
         assert!(callee_notification.file_desc.is_some());
         assert!(callee_notification.external_unpin.is_none());
-        assert_eq!(
-            callee_notification.unmap(&mut token),
-            Err(Error::new(EOPNOTSUPP))
-        );
+        callee_notification
+            .unmap(&mut token)
+            .expect("the scheme's kfunmap callback must complete successfully");
         assert_eq!(close_observer::funmap_dispatches(), 1);
+        assert_eq!(kfunmap_scheme.calls(), 1);
+        assert_eq!(
+            kfunmap_scheme.last_call(),
+            (
+                73,
+                crate::memory::PAGE_SIZE,
+                crate::memory::PAGE_SIZE,
+                syscall::MunmapFlags::NEEDS_SYNC.bits() as usize,
+            ),
+            "kfunmap must receive the original file number, offset, size, and sync flag"
+        );
         assert_eq!(page_info.refcount(), Some(RefCount::One));
         assert!(
             callee

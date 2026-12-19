@@ -481,11 +481,68 @@ impl KernelScheme for SchemeList {
     }
 }
 
+#[cfg(test)]
+#[derive(Debug)]
+pub struct TestKfunmapScheme {
+    calls: AtomicUsize,
+    number: AtomicUsize,
+    offset: AtomicUsize,
+    size: AtomicUsize,
+    flags: AtomicUsize,
+}
+
+#[cfg(test)]
+impl TestKfunmapScheme {
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self {
+            calls: AtomicUsize::new(0),
+            number: AtomicUsize::new(usize::MAX),
+            offset: AtomicUsize::new(usize::MAX),
+            size: AtomicUsize::new(usize::MAX),
+            flags: AtomicUsize::new(usize::MAX),
+        })
+    }
+
+    pub(crate) fn calls(&self) -> usize {
+        self.calls.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn last_call(&self) -> (usize, usize, usize, usize) {
+        (
+            self.number.load(Ordering::Relaxed),
+            self.offset.load(Ordering::Relaxed),
+            self.size.load(Ordering::Relaxed),
+            self.flags.load(Ordering::Relaxed),
+        )
+    }
+}
+
+#[cfg(test)]
+impl KernelScheme for TestKfunmapScheme {
+    fn kfunmap(
+        &self,
+        number: usize,
+        offset: usize,
+        size: usize,
+        flags: MunmapFlags,
+        _token: &mut CleanLockToken,
+    ) -> Result<()> {
+        self.number.store(number, Ordering::Relaxed);
+        self.offset.store(offset, Ordering::Relaxed);
+        self.size.store(size, Ordering::Relaxed);
+        self.flags.store(flags.bits() as usize, Ordering::Relaxed);
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+}
+
 #[derive(Clone)]
 pub enum KernelSchemes {
     SchemeMgr,
     User(UserScheme),
     Global(GlobalSchemes),
+    #[cfg(test)]
+    TestKfunmap(Arc<TestKfunmapScheme>),
 }
 
 impl KernelSchemes {
@@ -494,6 +551,8 @@ impl KernelSchemes {
             Self::SchemeMgr => SchemeList.id(),
             Self::User(u) => u.inner.scheme_id,
             Self::Global(gl) => gl.scheme_id(),
+            #[cfg(test)]
+            Self::TestKfunmap(_) => SchemeId::new(usize::MAX - 1),
         }
     }
     pub fn downgrade(&self) -> KernelSchemeRef {
@@ -501,6 +560,8 @@ impl KernelSchemes {
             Self::SchemeMgr => KernelSchemeRef::SchemeMgr,
             Self::Global(gl) => KernelSchemeRef::Global(*gl),
             Self::User(user) => KernelSchemeRef::User(Arc::downgrade(&user.inner)),
+            #[cfg(test)]
+            Self::TestKfunmap(scheme) => KernelSchemeRef::TestKfunmap(Arc::clone(scheme)),
         }
     }
 }
@@ -514,6 +575,8 @@ impl core::ops::Deref for KernelSchemes {
             Self::User(scheme) => scheme,
 
             Self::Global(global) => global.as_scheme(),
+            #[cfg(test)]
+            Self::TestKfunmap(scheme) => scheme.as_ref(),
         }
     }
 }

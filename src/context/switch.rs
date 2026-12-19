@@ -246,47 +246,16 @@ enum ScheduleResult {
     AllContextsIdle,
 }
 
-// There's a separation between the sched context and current context: the former context is the
-// owner of the current timeslice, and may be blocked or even Dead, whereas the latter is the
-// context whose state the CPU and the rest of the kernel is currently "configured to run" (e.g.
-// address space, registers). This function only modifies the sched context.
-//
-// Unless the new sched context is the current context (i.e. context A holds the timeslice,
-// direct-switches to B, A's timeslice expires, and the scheduler picked B), the caller should then
-// *switch* to the new context.
-fn schedule(
+// Drain wakeups into the scheduler run queue. This is shared by the normal
+// schedule path and tests that exercise the real wakeup/address-space handoff.
+fn enqueue_woken_contexts(
     percpu: &PercpuBlock,
     schedule_time: u128,
+    prev_context_ptr: *const ContextLock,
+    cur_context_ptr: *const ContextLock,
+    cur_context_guard: &mut Option<ArcContextLockWriteGuard>,
     token: &mut CleanLockToken,
-) -> ScheduleResult {
-    percpu.stats.add_context_switch(percpu.inside_syscall.get());
-
-    //set PIT Interrupt counter to 0, giving each process same amount of PIT ticks
-    percpu.switch_internals.pit_ticks.set(0);
-
-    // Lock the previous (sched) and (real) current context.
-    let (mut prev_context_guard, mut cur_context_guard) = {
-        let sched_lock = percpu.switch_internals.sched_context();
-        let cur_lock = percpu.switch_internals.current_context();
-
-        // We are careful not to lock these contexts twice
-        if Arc::ptr_eq(&sched_lock, &cur_lock) {
-            (unsafe { sched_lock.write_arc() }, None)
-        } else {
-            let (a, b) = unsafe { write_two_arcs(&sched_lock, &cur_lock) };
-            (a, Some(b))
-        }
-    };
-    let prev_context_ptr = Arc::as_ptr(ArcContextLockWriteGuard::rwlock(&prev_context_guard));
-    let cur_context_ptr = cur_context_guard
-        .as_ref()
-        .map(|g| Arc::as_ptr(ArcContextLockWriteGuard::rwlock(g)))
-        .unwrap_or(prev_context_ptr);
-    #[cfg(feature = "drop_panic")]
-    assert!(!cur_context_guard.as_ref().is_some_and(|g| Arc::ptr_eq(
-        ArcContextLockWriteGuard::rwlock(g),
-        &percpu.switch_internals.idle_context()
-    )));
+) {
     {
         // Alarm (previously in update_runnable)
         let mut wakeups = percpu.switch_internals.tmp_wakeups.borrow_mut();
@@ -429,6 +398,57 @@ fn schedule(
             }
         }
     }
+}
+
+// There's a separation between the sched context and current context: the former context is the
+// owner of the current timeslice, and may be blocked or even Dead, whereas the latter is the
+// context whose state the CPU and the rest of the kernel is currently "configured to run" (e.g.
+// address space, registers). This function only modifies the sched context.
+//
+// Unless the new sched context is the current context (i.e. context A holds the timeslice,
+// direct-switches to B, A's timeslice expires, and the scheduler picked B), the caller should then
+// *switch* to the new context.
+fn schedule(
+    percpu: &PercpuBlock,
+    schedule_time: u128,
+    token: &mut CleanLockToken,
+) -> ScheduleResult {
+    percpu.stats.add_context_switch(percpu.inside_syscall.get());
+
+    //set PIT Interrupt counter to 0, giving each process same amount of PIT ticks
+    percpu.switch_internals.pit_ticks.set(0);
+
+    // Lock the previous (sched) and (real) current context.
+    let (mut prev_context_guard, mut cur_context_guard) = {
+        let sched_lock = percpu.switch_internals.sched_context();
+        let cur_lock = percpu.switch_internals.current_context();
+
+        // We are careful not to lock these contexts twice
+        if Arc::ptr_eq(&sched_lock, &cur_lock) {
+            (unsafe { sched_lock.write_arc() }, None)
+        } else {
+            let (a, b) = unsafe { write_two_arcs(&sched_lock, &cur_lock) };
+            (a, Some(b))
+        }
+    };
+    let prev_context_ptr = Arc::as_ptr(ArcContextLockWriteGuard::rwlock(&prev_context_guard));
+    let cur_context_ptr = cur_context_guard
+        .as_ref()
+        .map(|g| Arc::as_ptr(ArcContextLockWriteGuard::rwlock(g)))
+        .unwrap_or(prev_context_ptr);
+    #[cfg(feature = "drop_panic")]
+    assert!(!cur_context_guard.as_ref().is_some_and(|g| Arc::ptr_eq(
+        ArcContextLockWriteGuard::rwlock(g),
+        &percpu.switch_internals.idle_context()
+    )));
+    enqueue_woken_contexts(
+        percpu,
+        schedule_time,
+        prev_context_ptr,
+        cur_context_ptr,
+        &mut cur_context_guard,
+        token,
+    );
 
     /* // uncomment to debug contexts count
     let cpu_count = crate::cpu_count() as usize;
@@ -1532,6 +1552,156 @@ mod tests {
             tasks.push(task);
         }
         tasks
+    }
+
+    #[test]
+    fn wakeup_is_enqueued_and_selected_with_its_real_address_space() {
+        use crate::context::{file::close_observer, memory::AddrSpaceWrapper, ContextRef};
+
+        close_observer::install_mock_percpu();
+        let percpu = PercpuBlock::current();
+        let current = Arc::clone(&percpu.switch_internals.current_context());
+        unsafe {
+            percpu
+                .switch_internals
+                .set_idle_context(Arc::clone(&current));
+            percpu
+                .switch_internals
+                .set_sched_context(Arc::clone(&current));
+        }
+
+        let mut token = unsafe { CleanLockToken::new() };
+        let address_space =
+            AddrSpaceWrapper::new().expect("create a real address space for the waiter");
+
+        let mut waiting_context = Context::new_test_context();
+        waiting_context.status = Status::Blocked;
+        waiting_context.userspace = true;
+        // The close-observer mock CPU is thread-local, not registered in
+        // ALL_PERCPU_BLOCKS, so LogicalCpuSet::all() is empty here. Force the
+        // lazy set and explicitly include the CPU running this scheduler test.
+        waiting_context.sched_affinity.atomic_set(percpu.cpu_id);
+        waiting_context.set_addr_space(Some(Arc::clone(&address_space)), token.downgrade());
+        let waiting = Arc::new(ContextLock::new(waiting_context));
+        let context_ref = ContextRef(Arc::clone(&waiting));
+        crate::context::contexts_mut(token.downgrade()).insert(context_ref.clone());
+
+        // This is the same wakeup entry point used after UserInner publishes a
+        // successful response. It must enqueue locally, not merely flip status.
+        assert!(crate::context::unblock_context(
+            &waiting,
+            &mut token.token().downgrade(),
+        ));
+        assert_eq!(
+            percpu.switch_internals.local_wakeup_list.borrow().len(),
+            1,
+            "unblock_context must publish the waiter to the scheduler wakeup list"
+        );
+
+        let current_ptr = Arc::as_ptr(&current);
+        let mut current_guard = None;
+        enqueue_woken_contexts(
+            percpu,
+            1,
+            current_ptr,
+            current_ptr,
+            &mut current_guard,
+            &mut token,
+        );
+
+        {
+            let guard = waiting.read(token.token());
+            assert!(guard.status.is_runnable());
+            assert!(guard.queue_key.is_some());
+            assert_eq!(guard.cpu_id, Some(percpu.cpu_id));
+        }
+        assert_eq!(
+            percpu.switch_internals.run_queue.lock().queue.len(),
+            1,
+            "the scheduler must insert the woken context into its real run queue"
+        );
+
+        // Confirm the same address-space read acquisition used by the
+        // scheduler is available before candidate selection.
+        {
+            let mut probe_token = unsafe { CleanLockToken::new() };
+            let address_space_guard = address_space.inner.try_read(probe_token.token());
+            assert!(
+                address_space_guard.is_some(),
+                "the waiter's address-space lock must be readable before selection"
+            );
+        }
+
+        // Exercise the scheduler's actual candidate selection. Disable only
+        // work-stealing for this single-CPU fixture; selection and address-space
+        // acquisition still run through the production scheduler code.
+        percpu
+            .switch_internals
+            .steal_counter
+            .store(1, Ordering::Relaxed);
+        let mut previous_guard = unsafe { current.write_arc() };
+        let selected = select_next_context(
+            percpu,
+            percpu.cpu_id,
+            1,
+            0,
+            true,
+            &mut previous_guard,
+            &mut current_guard,
+        );
+
+        match selected {
+            NextContextResult::Other(guard, Some(address_space_guard)) => {
+                assert!(Arc::ptr_eq(
+                    &waiting,
+                    ArcContextLockWriteGuard::rwlock(&guard)
+                ));
+                // A Some guard proves the selected context's real AddrSpace
+                // was acquired for the impending architecture switch.
+                drop(address_space_guard);
+                drop(guard);
+            }
+            NextContextResult::Other(guard, None) => {
+                let selected_waiter =
+                    Arc::ptr_eq(&waiting, ArcContextLockWriteGuard::rwlock(&guard));
+                panic!(
+                    "scheduler selected Other(waiter={selected_waiter}) without an AddrSpace guard"
+                );
+            }
+            NextContextResult::CurrentContext => {
+                panic!("scheduler selected the previous current context instead of the waiter");
+            }
+            NextContextResult::None => {
+                let guard = waiting.read(token.token());
+                panic!(
+                    "scheduler found no candidate: runnable={}, running={}, currently_scheduled={}, has_addr_space={}, affinity={}, queue_key_present={}",
+                    guard.status.is_runnable(),
+                    guard.running,
+                    guard.currently_scheduled,
+                    guard.addr_space.is_some(),
+                    guard.sched_affinity.contains(percpu.cpu_id),
+                    guard.queue_key.is_some(),
+                );
+            }
+        }
+        assert_eq!(
+            percpu.switch_internals.run_queue.lock().queue.len(),
+            0,
+            "selection must consume the queued context"
+        );
+
+        crate::context::contexts_mut(token.downgrade()).remove(&context_ref);
+        let write_token: crate::sync::LockToken<'_, crate::sync::L0> = token.downgrade();
+        let detached_addr_space = {
+            let mut waiting_guard = waiting.write(write_token);
+            let (waiting_context, addr_space_token) = waiting_guard.token_split();
+            waiting_context.set_addr_space(None, addr_space_token)
+        };
+        drop(detached_addr_space);
+        drop(previous_guard);
+        Arc::try_unwrap(address_space)
+            .unwrap_or_else(|_| panic!("test must own the final address-space Arc"))
+            .into_drop(&mut token);
     }
 
     #[test]

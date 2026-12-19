@@ -19,6 +19,8 @@ pub enum KernelSchemeRef {
     SchemeMgr,
     Global(GlobalSchemes),
     User(Weak<UserInner>),
+    #[cfg(test)]
+    TestKfunmap(Arc<crate::scheme::TestKfunmapScheme>),
 }
 impl KernelSchemeRef {
     pub fn upgrade(&self) -> Result<KernelSchemes> {
@@ -28,6 +30,8 @@ impl KernelSchemeRef {
             Self::User(u) => {
                 KernelSchemes::User(UserScheme::new(u.upgrade().ok_or(Error::new(ENODEV))?))
             }
+            #[cfg(test)]
+            Self::TestKfunmap(scheme) => KernelSchemes::TestKfunmap(Arc::clone(scheme)),
         })
     }
     #[inline]
@@ -37,6 +41,10 @@ impl KernelSchemeRef {
             (Self::Global(gl1), KernelSchemes::Global(gl2)) => gl1 == gl2,
             (Self::User(weak), KernelSchemes::User(user)) => {
                 Weak::as_ptr(weak) == Arc::as_ptr(&user.inner)
+            }
+            #[cfg(test)]
+            (Self::TestKfunmap(scheme), KernelSchemes::TestKfunmap(other)) => {
+                Arc::ptr_eq(scheme, other)
             }
             _ => false,
         }

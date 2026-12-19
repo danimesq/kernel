@@ -15,8 +15,6 @@ pub use kernel_mapper::KernelMapper;
 use spin::{once::Once, Mutex};
 use syscall::NumaMemoryPolicy;
 
-#[cfg(all(test, target_arch = "x86_64"))]
-pub use rmm::emulate::EmulateArch as RmmA;
 #[cfg(not(all(test, target_arch = "x86_64")))]
 pub use crate::arch::CurrentRmmArch as RmmA;
 use crate::{
@@ -30,6 +28,8 @@ use crate::{
     sync::CleanLockToken,
     syscall::error::{Error, ENOMEM},
 };
+#[cfg(all(test, target_arch = "x86_64"))]
+pub use rmm::emulate::EmulateArch as RmmA;
 pub use rmm::{Arch as RmmArch, PageFlags, PhysicalAddress, TableKind, VirtualAddress};
 use rmm::{
     BumpAllocator, DiscontiguousMemoryArea, FrameAllocator, FrameCount, FrameUsage, MemoryArea,
@@ -1525,6 +1525,11 @@ pub struct TheFrameAllocator(pub NumaMemoryPolicy);
 
 unsafe impl FrameAllocator for TheFrameAllocator {
     fn allocate(&mut self, count: FrameCount) -> Option<PhysicalAddress> {
+        #[cfg(all(test, target_arch = "x86_64"))]
+        if consume_page_table_allocation_failure() {
+            return None;
+        }
+
         let count = count.data();
         let frame = if let Some((mask, fallback)) = numa::free_list_mask(self.0) {
             allocate_frames(count, |order| {
@@ -1544,5 +1549,53 @@ unsafe impl FrameAllocator for TheFrameAllocator {
             FrameCount::new(used_frames()),
             FrameCount::new(total_frames()),
         )
+    }
+}
+
+// Test-only, thread-local failure injection for allocations performed by the
+// kernel's PageMapper. Keeping the state on the calling test thread prevents
+// unrelated parallel tests or other CPUs from consuming the failpoint.
+#[cfg(all(test, target_arch = "x86_64"))]
+std::thread_local! {
+    static PAGE_TABLE_ALLOCATION_FAILURE: core::cell::Cell<Option<usize>> =
+        const { core::cell::Cell::new(None) };
+}
+
+#[cfg(all(test, target_arch = "x86_64"))]
+fn consume_page_table_allocation_failure() -> bool {
+    PAGE_TABLE_ALLOCATION_FAILURE.with(|remaining| match remaining.get() {
+        Some(0) => {
+            remaining.set(None);
+            true
+        }
+        Some(remaining_count) => {
+            remaining.set(Some(remaining_count - 1));
+            false
+        }
+        None => false,
+    })
+}
+
+#[cfg(all(test, target_arch = "x86_64"))]
+pub(crate) struct PageTableAllocationFailpoint;
+
+#[cfg(all(test, target_arch = "x86_64"))]
+impl PageTableAllocationFailpoint {
+    /// Fail one allocator request after allowing this many successful requests.
+    pub(crate) fn after(successful_allocations: usize) -> Self {
+        PAGE_TABLE_ALLOCATION_FAILURE.with(|remaining| {
+            assert!(
+                remaining.replace(Some(successful_allocations)).is_none(),
+                "page-table allocation failpoints cannot be nested"
+            );
+        });
+        Self
+    }
+}
+
+#[cfg(all(test, target_arch = "x86_64"))]
+impl Drop for PageTableAllocationFailpoint {
+    fn drop(&mut self) {
+        PAGE_TABLE_ALLOCATION_FAILURE.with(|remaining| remaining.set(None));
     }
 }
