@@ -643,8 +643,10 @@ impl IrqChipCore {
 }
 
 pub unsafe fn acknowledge(irq: usize) {
-    unsafe {
-        IRQ_CHIP.irq_eoi(irq as u32);
+    if let Ok(virq) = u32::try_from(irq) {
+        unsafe {
+            let _ = IRQ_CHIP.irq_eoi(virq);
+        }
     }
 }
 
@@ -672,34 +674,41 @@ pub fn init(fdt: &Fdt) {
 }
 
 pub fn register_irq(virq: u32, handler: Box<dyn InterruptHandler>) {
-    if virq >= 1024 {
-        error!("irq {} exceed 1024!!!", virq);
-        return;
-    }
-
     unsafe {
-        if IRQ_CHIP.irq_desc[virq as usize].handler.is_some() {
+        let Some(desc) = IRQ_CHIP.irq_desc.get_mut(virq as usize) else {
+            error!("irq {} exceeds the descriptor table", virq);
+            return;
+        };
+        if desc.handler.is_some() {
             error!("irq {} has already been registered!", virq);
             return;
         }
 
-        IRQ_CHIP.irq_desc[virq as usize].handler = Some(handler);
+        desc.handler = Some(handler);
     }
 }
 
 #[inline]
 pub fn is_reserved(_cpu_id: LogicalCpuId, index: u8) -> bool {
-    unsafe { IRQ_CHIP.irq_desc[index as usize].basic.used }
+    unsafe {
+        IRQ_CHIP
+            .irq_desc
+            .get(index as usize)
+            .is_some_and(|desc| desc.basic.used)
+    }
 }
 
 #[inline]
 pub fn set_reserved(_cpu_id: LogicalCpuId, index: u8, reserved: bool) {
     unsafe {
-        IRQ_CHIP.irq_desc[index as usize].basic.used = reserved;
+        let Some(desc) = IRQ_CHIP.irq_desc.get_mut(index as usize) else {
+            return;
+        };
+        desc.basic.used = reserved;
         if reserved {
-            IRQ_CHIP.irq_enable(index as u32);
+            let _ = IRQ_CHIP.irq_enable(index as u32);
         } else {
-            IRQ_CHIP.irq_disable(index as u32);
+            let _ = IRQ_CHIP.irq_disable(index as u32);
         }
     }
 }
