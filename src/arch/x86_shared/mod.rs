@@ -23,7 +23,6 @@ pub mod ipi;
 pub mod paging;
 
 /// Initialization and start function
-#[cfg(not(test))]
 pub mod start;
 
 /// Stop function

@@ -27,6 +27,7 @@ static DATA_TEST_NONZERO: SyncUnsafeCell<usize> = SyncUnsafeCell::new(usize::MAX
 struct StackAlign<T>(T);
 
 // FIXME use extern "custom"
+#[cfg(not(test))]
 #[unsafe(naked)]
 #[unsafe(no_mangle)]
 extern "C" fn kstart() {
@@ -79,6 +80,7 @@ extern "C" fn kstart() {
     );
 }
 
+#[cfg(not(test))]
 /// The entry to Rust, all things must be initialized
 unsafe extern "C" fn start(args_ptr: *const KernelArgs, stack_end: usize) -> ! {
     unsafe {
