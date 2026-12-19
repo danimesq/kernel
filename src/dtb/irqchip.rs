@@ -212,6 +212,24 @@ fn inherited_interrupt_parent<'a>(
         .ok_or_else(|| irq_graph_error("interrupt has no parent controller"))
 }
 
+/// Resolve one interrupt specifier from a device node using the same
+/// FallibleFdt graph rules used during controller discovery.
+pub(crate) fn interrupt_specifier_fallible<'a>(
+    fdt: &FallibleFdt<'a>,
+    node: FallibleFdtNode<'a>,
+    index: usize,
+) -> Result<(PHandle, IrqCell)> {
+    let nodes = collect_nodes(fdt)?;
+    let connections = parse_controller_connections(&nodes, node)?;
+    let connection = connections
+        .get(index)
+        .ok_or_else(|| irq_graph_error("requested interrupt specifier is absent"))?;
+    let specifier = connection
+        .parent_interrupt
+        .ok_or_else(|| irq_graph_error("interrupt specifier has no decodable address"))?;
+    Ok((connection.parent_phandle, specifier))
+}
+
 fn gate_interrupt_address(addr: IrqCell) -> Option<IrqCell> {
     match addr {
         IrqCell::L1(u32::MAX) | IrqCell::L2(u32::MAX, _) | IrqCell::L3(u32::MAX, _, _) => None,
