@@ -1651,8 +1651,39 @@ mod tests {
         let allow_publication = StdArc::new(Barrier::new(2));
         let worker_unmap_committed = StdArc::clone(&unmap_committed);
         let worker_allow_publication = StdArc::clone(&allow_publication);
+        let observer_caller = Arc::clone(&waiting);
+        let observer_callee_addr_space = Arc::clone(&callee_address_space);
         let barrier_worker = std::thread::spawn(move || {
+            close_observer::install_mock_percpu();
             worker_unmap_committed.wait();
+
+            // Inspect the committed-but-not-yet-published state from another
+            // host thread while the response path is paused at the barrier.
+            let mut observer_token = unsafe { CleanLockToken::new() };
+            assert!(
+                matches!(
+                    observer_caller.read(observer_token.token()).status,
+                    Status::Blocked
+                ),
+                "the caller must still be blocked while the responder pauses before publication"
+            );
+            {
+                let callee_guard =
+                    observer_callee_addr_space.acquire_read(observer_token.downgrade());
+                assert!(
+                    callee_guard.grants.contains(callee_page).is_none(),
+                    "the real callee munmap must already have removed the grant"
+                );
+                assert!(
+                    callee_guard
+                        .table
+                        .utable
+                        .translate(callee_page.start_address())
+                        .is_none(),
+                    "the real callee munmap must already have removed the PTE"
+                );
+            }
+
             worker_allow_publication.wait();
         });
 
