@@ -142,6 +142,9 @@ jobs:
           echo "=== PipeScheme queue, capacity and interruption ===" | tee -a fd-close-observer.log
           timeout 60s cargo test --bin kernel --no-default-features pipe::tests -- --nocapture 2>&1 | tee -a fd-close-observer.log
 
+      - name: Run live UserScheme fmap borrow and unmap regression
+        run: cargo test --bin kernel --no-default-features live_addrspace_fmap_borrow_rejects_unmap_until_borrower_releases_frame -- --test-threads=1 --nocapture
+
       - name: Run kernel host tests (excluding isolated work-stealing crash)
         if: always()
         id: kernel_host_tests

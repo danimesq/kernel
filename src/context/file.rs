@@ -196,6 +196,8 @@ pub(crate) mod close_observer {
     static FINAL_CLOSE_ATTEMPTS: AtomicUsize = AtomicUsize::new(0);
     static DETACH_COMPLETIONS: AtomicUsize = AtomicUsize::new(0);
     static SCHEME_CLOSE_COMPLETIONS: AtomicUsize = AtomicUsize::new(0);
+    static FUNMAP_DISPATCHES: AtomicUsize = AtomicUsize::new(0);
+    static EXTERNAL_UNPIN_DISPATCHES: AtomicUsize = AtomicUsize::new(0);
     static LAST_ARC_STRONG_COUNT: AtomicUsize = AtomicUsize::new(0);
 
     pub(crate) struct ObserverGuard;
@@ -238,6 +240,8 @@ pub(crate) mod close_observer {
         FINAL_CLOSE_ATTEMPTS.store(0, Ordering::Relaxed);
         DETACH_COMPLETIONS.store(0, Ordering::Relaxed);
         SCHEME_CLOSE_COMPLETIONS.store(0, Ordering::Relaxed);
+        FUNMAP_DISPATCHES.store(0, Ordering::Relaxed);
+        EXTERNAL_UNPIN_DISPATCHES.store(0, Ordering::Relaxed);
         LAST_ARC_STRONG_COUNT.store(0, Ordering::Relaxed);
         OBSERVED_DESCRIPTION.store(Arc::as_ptr(description) as usize, Ordering::Release);
 
@@ -277,6 +281,28 @@ pub(crate) mod close_observer {
         if is_observed(description_ptr) {
             SCHEME_CLOSE_COMPLETIONS.fetch_add(1, Ordering::Relaxed);
         }
+    }
+
+    pub(crate) fn record_funmap_dispatch(description_ptr: usize) {
+        if is_observed(description_ptr) {
+            FUNMAP_DISPATCHES.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn record_external_unpin_dispatch() {
+        if OBSERVER_LOCKED.load(Ordering::Acquire)
+            && OBSERVED_DESCRIPTION.load(Ordering::Acquire) != 0
+        {
+            EXTERNAL_UNPIN_DISPATCHES.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn funmap_dispatches() -> usize {
+        FUNMAP_DISPATCHES.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn external_unpin_dispatches() -> usize {
+        EXTERNAL_UNPIN_DISPATCHES.load(Ordering::Relaxed)
     }
 
     pub(crate) fn snapshot() -> (usize, usize, usize, usize, usize, usize) {

@@ -370,12 +370,11 @@ mod tests {
 
     #[test]
     fn unmap_prunes_empty_tables_after_deep_mapping_failure() {
-        unsafe {
-            EmulateArch::init();
-        }
+        let areas = unsafe { EmulateArch::init() };
+        let first_free_page = areas[0].base;
 
         let allocator = FailingAllocator {
-            next: 4 * EmulateArch::PAGE_SIZE,
+            next: first_free_page.data(),
             attempts: 0,
             fail_at: None,
             allocated: Vec::new(),
@@ -409,8 +408,8 @@ mod tests {
         assert_eq!(
             mapper.allocator().freed,
             [
-                PhysicalAddress::new(6 * EmulateArch::PAGE_SIZE),
-                PhysicalAddress::new(5 * EmulateArch::PAGE_SIZE),
+                first_free_page.add(2 * EmulateArch::PAGE_SIZE),
+                first_free_page.add(EmulateArch::PAGE_SIZE),
             ],
         );
     }

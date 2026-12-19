@@ -13,10 +13,11 @@ pub struct EmulateArch;
 impl EmulateArch {
     pub unsafe fn init() -> &'static [MemoryArea] {
         unsafe {
-            // Create machine with PAGE_ENTRIES pages offset mapped (2 MiB on x86_64)
+            // Create enough 4 KiB page tables to expose the complete emulated
+            // physical-memory window through the x86_64 direct-map hierarchy.
             let mut machine = Machine::new(MEMORY_SIZE);
 
-            // PML4 index 256 (PHYS_OFFSET) link to PDP
+            // PML4 index 256 (PHYS_OFFSET) links to the PDP.
             let pml4 = 0;
             let pdp = pml4 + Self::PAGE_SIZE;
             let flags = Self::ENTRY_FLAG_READWRITE | Self::ENTRY_FLAG_PRESENT;
@@ -25,21 +26,27 @@ impl EmulateArch {
                 pdp | flags,
             );
 
-            // PDP link to PD
+            // PDP links to the page directory.
             let pd = pdp + Self::PAGE_SIZE;
             machine.write_phys::<usize>(PhysicalAddress::new(pdp), pd | flags);
 
-            // PD link to PT
-            let pt = pd + Self::PAGE_SIZE;
-            machine.write_phys::<usize>(PhysicalAddress::new(pd), pt | flags);
-
-            // PT links to frames
-            for i in 0..Self::PAGE_ENTRIES {
-                let page = i * Self::PAGE_SIZE;
+            // The page directory points to one page table per 2 MiB region.
+            let pt_base = pd + Self::PAGE_SIZE;
+            for table_index in 0..PAGE_TABLE_COUNT {
+                let pt = pt_base + table_index * Self::PAGE_SIZE;
                 machine.write_phys::<usize>(
-                    PhysicalAddress::new(pt + i * Self::PAGE_ENTRY_SIZE),
-                    page | flags,
+                    PhysicalAddress::new(pd + table_index * Self::PAGE_ENTRY_SIZE),
+                    pt | flags,
                 );
+
+                for entry_index in 0..Self::PAGE_ENTRIES {
+                    let page_index = table_index * Self::PAGE_ENTRIES + entry_index;
+                    let page = page_index * Self::PAGE_SIZE;
+                    machine.write_phys::<usize>(
+                        PhysicalAddress::new(pt + entry_index * Self::PAGE_ENTRY_SIZE),
+                        page | flags,
+                    );
+                }
             }
 
             *MACHINE.lock().unwrap() = Some(machine);
@@ -136,10 +143,13 @@ impl Arch for EmulateArch {
 }
 
 const MEMORY_SIZE: usize = 64 * MEGABYTE;
+const PAGE_TABLE_COUNT: usize =
+    MEMORY_SIZE / (X8664Arch::PAGE_SIZE * X8664Arch::PAGE_ENTRIES);
+const RESERVED_PAGE_COUNT: usize = 3 + PAGE_TABLE_COUNT;
 static MEMORY_AREAS: [MemoryArea; 2] = [
     MemoryArea {
-        base: PhysicalAddress::new(EmulateArch::PAGE_SIZE * 4), // Initial PML4, PDP, PD, and PT wasted
-        size: MEMORY_SIZE / 2 - EmulateArch::PAGE_SIZE * 4,
+        base: PhysicalAddress::new(EmulateArch::PAGE_SIZE * RESERVED_PAGE_COUNT),
+        size: MEMORY_SIZE / 2 - EmulateArch::PAGE_SIZE * RESERVED_PAGE_COUNT,
     },
     // Second area for debugging
     MemoryArea {
@@ -158,6 +168,12 @@ struct Machine<A> {
 }
 
 impl<A: Arch> Machine<A> {
+    fn direct_phys(&self, virt: VirtualAddress) -> Option<PhysicalAddress> {
+        let base = self.memory.as_ptr() as usize;
+        let offset = virt.data().checked_sub(base)?;
+        (offset < self.memory.len()).then(|| PhysicalAddress::new(offset))
+    }
+
     fn new(memory_size: usize) -> Self {
         Self {
             memory: vec![0; memory_size].into_boxed_slice(),
@@ -218,6 +234,12 @@ impl<A: Arch> Machine<A> {
     }
 
     fn read<T>(&self, virt: VirtualAddress) -> T {
+        // phys_to_virt() returns a pointer into the backing allocation. Handle
+        // that direct-map range before consulting the emulated user mappings.
+        if let Some(phys) = self.direct_phys(virt) {
+            return self.read_phys(phys);
+        }
+
         //TODO: allow reading past page boundaries
         let virt_data = virt.data();
         let size = mem::size_of::<T>();
@@ -236,6 +258,11 @@ impl<A: Arch> Machine<A> {
     }
 
     fn write<T>(&mut self, virt: VirtualAddress, value: T) {
+        if let Some(phys) = self.direct_phys(virt) {
+            self.write_phys(phys, value);
+            return;
+        }
+
         //TODO: allow writing past page boundaries
         let virt_data = virt.data();
         let size = mem::size_of::<T>();
@@ -258,6 +285,11 @@ impl<A: Arch> Machine<A> {
     }
 
     fn write_bytes(&mut self, virt: VirtualAddress, value: u8, count: usize) {
+        if let Some(phys) = self.direct_phys(virt) {
+            self.write_phys_bytes(phys, value, count);
+            return;
+        }
+
         //TODO: allow writing past page boundaries
         let virt_data = virt.data();
         if (virt_data & A::PAGE_ADDRESS_MASK) != ((virt_data + (count - 1)) & A::PAGE_ADDRESS_MASK)
@@ -353,5 +385,20 @@ impl<A: Arch> Machine<A> {
     fn set_table(&mut self, address: PhysicalAddress) {
         self.table_addr = address;
         self.invalidate_all();
+    }
+
+    // Kernel memory-management code directly dereferences phys_to_virt() for
+    // PageInfo arrays and zeroing. Back the emulated direct map with the
+    // emulator's stable host allocation so those real kernel paths can run.
+    fn phys_to_virt(phys: PhysicalAddress) -> VirtualAddress {
+        let machine = MACHINE.lock().unwrap();
+        let machine = machine
+            .as_ref()
+            .expect("EmulateArch::init must precede phys_to_virt");
+        assert!(phys.data() < machine.memory.len());
+        let address = (machine.memory.as_ptr() as usize)
+            .checked_add(phys.data())
+            .expect("emulated direct-map address overflow");
+        VirtualAddress::new(address)
     }
 }

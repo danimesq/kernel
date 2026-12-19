@@ -15,6 +15,9 @@ pub use kernel_mapper::KernelMapper;
 use spin::{once::Once, Mutex};
 use syscall::NumaMemoryPolicy;
 
+#[cfg(all(test, target_arch = "x86_64"))]
+pub use rmm::emulate::EmulateArch as RmmA;
+#[cfg(not(all(test, target_arch = "x86_64")))]
 pub use crate::arch::CurrentRmmArch as RmmA;
 use crate::{
     context::{
