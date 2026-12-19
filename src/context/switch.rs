@@ -1660,31 +1660,39 @@ mod tests {
             // Inspect the committed-but-not-yet-published state from another
             // host thread while the response path is paused at the barrier.
             let mut observer_token = unsafe { CleanLockToken::new() };
-            assert!(
-                matches!(
-                    observer_caller.read(observer_token.token()).status,
-                    Status::Blocked
-                ),
-                "the caller must still be blocked while the responder pauses before publication"
+            let caller_still_blocked = matches!(
+                observer_caller.read(observer_token.token()).status,
+                Status::Blocked
             );
-            {
+            let (callee_grant_removed, callee_pte_removed) = {
                 let callee_guard =
                     observer_callee_addr_space.acquire_read(observer_token.downgrade());
-                assert!(
+                (
                     callee_guard.grants.contains(callee_page).is_none(),
-                    "the real callee munmap must already have removed the grant"
-                );
-                assert!(
                     callee_guard
                         .table
                         .utable
                         .translate(callee_page.start_address())
                         .is_none(),
-                    "the real callee munmap must already have removed the PTE"
-                );
-            }
+                )
+            };
 
+            // Always release the responder before asserting, so a failing
+            // observation reports a test failure rather than stranding the
+            // response thread at the second barrier.
             worker_allow_publication.wait();
+            assert!(
+                caller_still_blocked,
+                "the caller must still be blocked while the responder pauses before publication"
+            );
+            assert!(
+                callee_grant_removed,
+                "the real callee munmap must already have removed the grant"
+            );
+            assert!(
+                callee_pte_removed,
+                "the real callee munmap must already have removed the PTE"
+            );
         });
 
         let inner = respond_with_real_unmap_for_scheduler_test(
