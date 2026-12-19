@@ -20,6 +20,9 @@ pub enum IrqCell {
 }
 
 pub trait InterruptController: InterruptHandler {
+    // TODO: replace this legacy Panic-mode FDT hook with a FallibleFdt-based
+    // contract before claiming the complete controller-initialization path is
+    // non-panicking. The graph discovery pass above is already NoPanic.
     fn irq_init(
         &mut self,
         fdt_opt: Option<&Fdt>,
@@ -594,7 +597,8 @@ impl IrqChipCore {
             return true;
         }
 
-        if let Some(ic_idx) = desc.basic.child_ic_idx {
+        let child_ic_idx = desc.basic.child_ic_idx;
+        if let Some(ic_idx) = child_ic_idx {
             let Some(controller) = self.controller_mut(ic_idx) else {
                 return false;
             };
@@ -615,8 +619,9 @@ impl IrqChipCore {
                 .map_err(|_| irq_graph_error("global FDT header is malformed"))?;
             self.irq_chip_list.init_inner1(&fallible_fdt)?;
 
-            // Keep the controller hook's original FDT parameter for API
-            // compatibility. Its structure has now passed a NoPanic walk.
+            // The graph discovery pass is NoPanic, but the legacy backend
+            // hook below still accepts the Panic-mode Fdt alias. Do not treat
+            // this walk as proof that backend initialization is fully safe.
             let _ = fdt;
         }
         let order = self.irq_chip_list.init_inner2()?;
