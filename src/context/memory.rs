@@ -3649,7 +3649,6 @@ mod page_flags_width_tests {
         );
     }
 
-
     fn test_addr_space() -> Arc<AddrSpaceWrapper> {
         AddrSpaceWrapper::new().expect("create an emulated kernel address space")
     }
@@ -3671,9 +3670,7 @@ mod page_flags_width_tests {
     #[test]
     fn live_addrspace_fmap_borrow_rejects_unmap_until_borrower_releases_frame() {
         use crate::{
-            context::file::{
-                close_observer, FileDescription, InternalFlags, KernelSchemeRef,
-            },
+            context::file::{close_observer, FileDescription, InternalFlags, KernelSchemeRef},
             sync::{CleanLockToken, RwLock, L6},
         };
         use alloc::sync::Arc;
@@ -3713,8 +3710,8 @@ mod page_flags_width_tests {
                 .expect("map the real source frame")
         };
         let frame = translated_frame(&source, source_base, &mut token);
-        let page_info = crate::memory::get_page_info(frame)
-            .expect("the allocated frame must have PageInfo");
+        let page_info =
+            crate::memory::get_page_info(frame).expect("the allocated frame must have PageInfo");
         assert_eq!(page_info.refcount(), Some(RefCount::One));
 
         // This real FmapBorrowed grant owns the source frame's second
@@ -3823,12 +3820,11 @@ mod page_flags_width_tests {
 
         // unpin=true must not override a live cross-address-space fmap pin.
         // This is the real AddrSpace::munmap preflight against a real grant.
-        assert_eq!(
-            callee
-                .munmap(PageSpan::new(callee_base, 1), true, &mut token)
-                .unwrap_err(),
-            Error::new(EBUSY)
-        );
+        let failed_unmap = callee.munmap(PageSpan::new(callee_base, 1), true, &mut token);
+        assert!(matches!(
+            failed_unmap,
+            Err(error) if error == Error::new(EBUSY)
+        ));
         {
             let guard = callee.acquire_read(token.downgrade());
             let (_, info) = guard
@@ -3919,25 +3915,21 @@ mod page_flags_width_tests {
 
         // The source owns the final reference. Its real munmap must return the
         // PageInfo to the buddy allocator, not merely remove registry metadata.
-        assert!(
-            source
-                .munmap(PageSpan::new(source_base, 1), false, &mut token)
-                .expect("unmap the final owner grant")
-                .is_empty()
-        );
+        assert!(source
+            .munmap(PageSpan::new(source_base, 1), false, &mut token)
+            .expect("unmap the final owner grant")
+            .is_empty());
         assert_eq!(
             page_info.refcount(),
             None,
             "the final source unmap must reclaim the frame"
         );
-        assert!(
-            source
-                .acquire_read(token.downgrade())
-                .table
-                .utable
-                .translate(source_base.start_address())
-                .is_none()
-        );
+        assert!(source
+            .acquire_read(token.downgrade())
+            .table
+            .utable
+            .translate(source_base.start_address())
+            .is_none());
 
         for address_space in [source, callee, borrower] {
             Arc::try_unwrap(address_space)
