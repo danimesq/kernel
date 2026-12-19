@@ -466,8 +466,10 @@ validated implementation commit
 
 The QEMU run is a separate boot smoke test; it does not run this host
 `AddrSpace` test or exercise UserScheme transfers in the guest. CI #222
-covers the implementation commit above. This documentation-only update is
-not included in the workflow's path filters.
+covers the implementation commit above. At that time, changes to this audit
+document were not included in the workflow's path filters. The workflow has
+since been updated so changes to
+`docs/USER-SCHEME-CONCURRENCY-AUDIT.md` also trigger validation.
 
 ## CI #232 and incremental PR checkpoint
 
@@ -506,3 +508,13 @@ development as a prerequisite for completing this audit. Preserve its commits
 and history. Reconciling this parallel history with upstream is a separate
 future task for the planned AI-assisted merge workflow; it is not part of this
 audit's acceptance criteria.
+
+## Main-branch comparison at this checkpoint
+
+GitHub currently reports this parallel audit branch as 291 commits ahead of
+`main` and 1 commit behind it, with merge-base
+`458cc4358907a9e77687479d35fdb58ff0c859c1`. The comparison spans the
+existing parallel development history, not only the UserScheme audit changes.
+This is recorded for the eventual PR's scope; it is not an instruction to
+rebase, merge, or otherwise synchronize this branch. Any final PR to `main`
+must be reviewed as that full branch delta.
