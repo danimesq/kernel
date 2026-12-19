@@ -3777,8 +3777,7 @@ mod page_flags_width_tests {
                 map_flags,
                 |base, _flags, mapper, flusher| {
                     failed_base = Some(base);
-                    let _failpoint =
-                        crate::memory::PageTableAllocationFailpoint::after(2);
+                    let _failpoint = crate::memory::PageTableAllocationFailpoint::after(2);
                     Grant::borrow(
                         Arc::clone(&callee),
                         &mut *callee_guard,

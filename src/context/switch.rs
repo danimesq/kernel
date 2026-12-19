@@ -1556,11 +1556,7 @@ mod tests {
 
     #[test]
     fn wakeup_is_enqueued_and_selected_with_its_real_address_space() {
-        use crate::context::{
-            file::close_observer,
-            memory::AddrSpaceWrapper,
-            ContextRef,
-        };
+        use crate::context::{file::close_observer, memory::AddrSpaceWrapper, ContextRef};
 
         close_observer::install_mock_percpu();
         let percpu = PercpuBlock::current();
@@ -1659,11 +1655,12 @@ mod tests {
         );
 
         crate::context::contexts_mut(token.downgrade()).remove(&context_ref);
-        drop(
-            waiting
-                .write(token.token())
-                .set_addr_space(None, token.downgrade()),
-        );
+        let detached_addr_space = {
+            let mut lock_token = token.token();
+            let mut waiting_guard = waiting.write(lock_token.token());
+            waiting_guard.set_addr_space(None, lock_token.downgrade())
+        };
+        drop(detached_addr_space);
         drop(previous_guard);
         Arc::try_unwrap(address_space)
             .unwrap_or_else(|_| panic!("test must own the final address-space Arc"))

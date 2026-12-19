@@ -149,6 +149,7 @@ jobs:
         run: cargo test --bin kernel --no-default-features live_addrspace_fmap_borrow_rejects_unmap_until_borrower_releases_frame -- --test-threads=1 --nocapture
 
       - name: Run scheduler wakeup and address-space selection regression
+        if: always()
         run: cargo test --bin kernel --no-default-features context::switch::tests::wakeup_is_enqueued_and_selected_with_its_real_address_space -- --test-threads=1 --nocapture
 
       - name: Run kernel host tests (excluding isolated work-stealing crash)

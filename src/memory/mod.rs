@@ -15,8 +15,6 @@ pub use kernel_mapper::KernelMapper;
 use spin::{once::Once, Mutex};
 use syscall::NumaMemoryPolicy;
 
-#[cfg(all(test, target_arch = "x86_64"))]
-pub use rmm::emulate::EmulateArch as RmmA;
 #[cfg(not(all(test, target_arch = "x86_64")))]
 pub use crate::arch::CurrentRmmArch as RmmA;
 use crate::{
@@ -30,6 +28,8 @@ use crate::{
     sync::CleanLockToken,
     syscall::error::{Error, ENOMEM},
 };
+#[cfg(all(test, target_arch = "x86_64"))]
+pub use rmm::emulate::EmulateArch as RmmA;
 pub use rmm::{Arch as RmmArch, PageFlags, PhysicalAddress, TableKind, VirtualAddress};
 use rmm::{
     BumpAllocator, DiscontiguousMemoryArea, FrameAllocator, FrameCount, FrameUsage, MemoryArea,
@@ -1552,7 +1552,6 @@ unsafe impl FrameAllocator for TheFrameAllocator {
     }
 }
 
-
 // Test-only, thread-local failure injection for allocations performed by the
 // kernel's PageMapper. Keeping the state on the calling test thread prevents
 // unrelated parallel tests or other CPUs from consuming the failpoint.
@@ -1569,8 +1568,8 @@ fn consume_page_table_allocation_failure() -> bool {
             remaining.set(None);
             true
         }
-        Some(remaining) => {
-            remaining.set(Some(remaining - 1));
+        Some(remaining_count) => {
+            remaining.set(Some(remaining_count - 1));
             false
         }
         None => false,
