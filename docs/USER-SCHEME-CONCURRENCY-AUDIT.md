@@ -181,14 +181,20 @@ must be checked separately if it changes the branch tip.
 
 ## Remaining integration limits
 
-1. **Scheduler/address-space handoff:** `caller_stays_blocked_until_callee_unmap_commits`
-   still uses deterministic barriers around the real response state transition
-   and a real `ContextLock`; its unmap callback is injected. The new
-   `wakeup_is_enqueued_and_selected_with_its_real_address_space` test exercises
-   `unblock_context`, the production wakeup-queue drain, the real scheduler
-   candidate-selection path, and acquisition of the selected context's live
-   `AddrSpaceWrapper`. This is a single-CPU host scheduler test: it does not
-   execute the architecture context switch or claim multi-CPU hardware coverage.
+1. **Combined response/munmap/scheduler interleaving:**
+   `userscheme_response_real_munmap_and_scheduler_handoff_share_one_interleaving`
+   uses the shared `UserInner::respond_with_unmap` state machine. Its test-only
+   wrapper maps a real handler-owned page through `AddrSpaceWrapper`, calls
+   the real callee-side `munmap`, and pauses after the unmap commits but before
+   response publication. At that boundary it asserts that the request remains
+   `Responding` and the caller remains `Blocked`. It then allows the ordinary
+   notification/publication path to continue, observes the real
+   `unblock_context` wakeup, drains the production local wakeup list into the
+   scheduler run queue, and selects the same caller through
+   `select_next_context` while acquiring the caller's live `AddrSpaceWrapper`.
+   Barriers make the interleaving deterministic without sleeps or a simulated
+   scheduler. This is single-CPU host coverage; it does not execute the
+   architecture context-switch assembly or claim multi-CPU hardware coverage.
 2. **Transactional unmap failure and retry:** `failed_callee_unmap_preserves_request_for_retry`
    verifies the response state machine's injected `EBUSY` retry boundary.
    Separately, `live_addrspace_fmap_borrow_rejects_unmap_until_borrower_releases_frame`
@@ -202,17 +208,19 @@ must be checked separately if it changes the branch tip.
    frame reference and fmap pin are released, and intermediate page-table
    frames return to the allocator. The successful retry then verifies
    exactly-once external-unpin and successful kfunmap callback delivery.
-3. **Hardware concurrency:** the races use host `std::thread` instances
-   contending on the actual kernel state lock and response method. The new
-   scheduler test covers real queue selection on the host, not a multi-CPU
-   kernel scheduler run.
+3. **Hardware concurrency:** the ownership races use host `std::thread`
+   instances contending on the actual kernel state lock and response method.
+   The combined response/unmap/scheduler test uses deterministic barriers and
+   the real single-CPU host scheduler path. Neither test claims multi-CPU
+   kernel scheduling or an architecture context switch.
 4. **QEMU scope:** the ARMv7 run is a boot smoke test for entry, memory
    initialization, FDT, and serial output. It does not exercise UserScheme FD
    transfers in QEMU.
 
-The host tests now cover the real page-table rollback and scheduler-selection
-paths. Do not describe them as an end-to-end multi-CPU context switch: that
-hardware-level integration remains outside this test coverage.
+The host tests now cover real page-table rollback, response publication
+after a real callee `munmap`, and the scheduler handoff in one deterministic
+single-CPU interleaving. The architecture context-switch assembly and
+multi-CPU hardware scheduling remain outside this test coverage.
 
 
 ## Deferred final-owner cleanup follow-up
@@ -244,10 +252,13 @@ with the same layout; empty slices use a non-null aligned dangling pointer and
 skip deallocation. Tests verify 64-, 128-, and 256-byte alignment, as well as
 length, initialization, writes, and empty slices.
 
-The response-state machine now has deterministic barrier coverage, and the
-fmap pin/preflight path has real grant-registry coverage. The live kernel
-scheduler plus page-table reclamation/notification integration remains an
-acceptance criterion.
+The response-state machine, real callee-side unmap, and scheduler
+handoff are now exercised together by
+`userscheme_response_real_munmap_and_scheduler_handoff_share_one_interleaving`.
+The separate fmap pin/preflight and eager-borrow rollback tests continue to
+cover real grant-registry and page-table reclamation behavior. The remaining
+scheduler limitation is hardware-level coverage: this integration test uses
+the real single-CPU host scheduler path, not a hardware context switch or SMP.
 
 ## Wakeup/unmap protocol correction
 
@@ -259,14 +270,15 @@ re-blocks if it receives an unrelated wakeup while the request is in
 ownership (including its descriptor vector and `PageSpan`) is restored and
 the rejected response's descriptors are closed.
 
-A host regression covers the failure path with the real `respond` state
-transition and verifies that the state remains retryable and the caller is
-not made runnable. Separately, `wakeup_is_enqueued_and_selected_with_its_real_address_space`
-now covers publication through `unblock_context`, the production scheduler
-wakeup drain, candidate selection, and address-space acquisition. These remain
-separate host tests: no single test currently combines the response state
-machine, real callee `munmap`, and the scheduler handoff into one end-to-end
-interleaving.
+A host regression covers the failure path with the real response-state
+transition and verifies that the request remains retryable and the caller is
+not made runnable. The combined
+`userscheme_response_real_munmap_and_scheduler_handoff_share_one_interleaving`
+test now closes the previous integration gap: it drives the shared
+`respond_with_unmap` state machine, performs the real callee
+`AddrSpaceWrapper::munmap`, pauses at the post-unmap/pre-publication boundary,
+and then follows the actual wakeup queue, run queue, and scheduler selection
+path. It remains a single-CPU host test, not a hardware context switch.
 
 
 ## Additional lifecycle boundaries found during implementation
@@ -456,3 +468,41 @@ The QEMU run is a separate boot smoke test; it does not run this host
 `AddrSpace` test or exercise UserScheme transfers in the guest. CI #222
 covers the implementation commit above. This documentation-only update is
 not included in the workflow's path filters.
+
+## CI #232 and incremental PR checkpoint
+
+CI run [#232](https://github.com/danimesq/kernel/actions/runs/50550148327)
+validated the pre-integration audit-branch tip
+`7adc92301400e35e0f3620c4bd0aacb9d68da160` on 2026-12-19:
+
+- Rustfmt, the AArch32 syscall ABI check, RMM AArch32 check/build, complete
+  AArch32 kernel check, ELF link/metadata validation, and the Cortex-A7 QEMU
+  smoke boot passed.
+- RMM host tests: 15 passed.
+- Focused UserScheme/FD ownership and PipeScheme regressions passed.
+- The kernel host suite: 50 passed, 0 failed, with the known
+  `context::switch::tests::test_work_stealing` crash isolated and filtered.
+- The focused live-grant/unmap and scheduler wakeup/address-space tests passed.
+
+CI #232 predates the combined response/munmap/scheduler interleaving below.
+The later CI run for the integration commit must be used as the authoritative
+validation of that new test and its workflow wiring.
+
+**PR #13 is an incremental PR, not the final audit PR.** It merged the
+`audit/grant-borrow-rollback-wakeup-20261219` work into
+`audit/userscheme-concurrency-20261216` on 2026-12-19. It added real
+`Grant::borrow` allocation-failure rollback, successful kfunmap callback
+coverage, and the real scheduler wakeup/address-space selection regression.
+It did **not** target `main` and did **not** conclude the full UserScheme
+concurrency audit. The eventual final review PR is intended to use
+`audit/userscheme-concurrency-20261216` as its head and `main` as its base,
+only after this branch's final validation and diff review.
+
+## Parallel-branch policy
+
+This audit branch is an independent line of work. Do not rebase it onto,
+merge from, or otherwise synchronize it with ongoing upstream/base-branch
+development as a prerequisite for completing this audit. Preserve its commits
+and history. Reconciling this parallel history with upstream is a separate
+future task for the planned AI-assisted merge workflow; it is not part of this
+audit's acceptance criteria.
