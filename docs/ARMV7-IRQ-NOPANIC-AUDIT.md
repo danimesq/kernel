@@ -80,7 +80,8 @@ Invalid internal indices fail closed instead of indexing outside the relevant ta
 
 - QEMU production userspace smoke: bootloader workflow [49550920303](https://github.com/danimesq/bootloader/actions/runs/49550920303), full-kernel job [152564667990](https://github.com/danimesq/bootloader/actions/runs/49550920303/job/152564667990), passed on 2026-12-15. The production loader and real ARMv7 kernel booted a dedicated userspace ELF fixture through RedoxFS. The serial trace confirms User Mode entry, `SYS_WRITE`, `SYS_FMAP`, writable userspace stack access, ProcScheme lifecycle operations, worker-context termination and allocator reclamation.
 - This fixture is a targeted userspace test, not a normal Redox userspace distribution or proof of relibc/application compatibility. It is single-core QEMU `virt` evidence, not H3 hardware or SMP evidence.
-- After the MMIO follow-up, toolchain workflow [50578730383](https://github.com/danimesq/kernel/actions/runs/50578730383) passed. Kernel workflow [50578730409](https://github.com/danimesq/kernel/actions/runs/50578730409) is validating the exact follow-up commit; record its final conclusion before treating this checkpoint as green.
+- The code-bearing MMIO follow-up commit [465b425](https://github.com/danimesq/kernel/commit/465b425a51ab3374ba884582e59cced3ffa95104) passed the pinned ARMv7 toolchain audit [50578730383](https://github.com/danimesq/kernel/actions/runs/50578730383) and the full kernel workflow [50578730409](https://github.com/danimesq/kernel/actions/runs/50578730409). Every step succeeded, including host tests, complete AArch32 kernel check, ELF link/metadata validation and the Cortex-A7 QEMU smoke boot.
+- A later documentation-only refresh does not change the validated source. Its duplicate checks are useful repository hygiene, but the source-validation claim above is anchored to the exact code-bearing commit.
 
 ## 🌈 Remaining blockers
 
