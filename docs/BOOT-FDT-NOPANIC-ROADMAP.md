@@ -42,11 +42,11 @@ The first increment is now implemented on this branch:
 
 Implementation commits: [fb155d5](https://github.com/danimesq/kernel/commit/fb155d52000938d9025229e2f6ec00b4563b4392), [63c4a3d](https://github.com/danimesq/kernel/commit/63c4a3d92b20c756bb060991674a06b616305663), [f876591](https://github.com/danimesq/kernel/commit/f876591d01b289d4634c031e11714cc1b4635f86), [29f7880](https://github.com/danimesq/kernel/commit/29f7880d967aa90a782e3fe979934c9ce6c3c6c0) and [51a6573](https://github.com/danimesq/kernel/commit/51a65735d7a3f8bcc4ceda17a744d1c406184772).
 
-The target build and test workflow must still pass on the resulting source head. This migrates PSCI discovery only; it does not claim that every ARMv7 boot-time FDT consumer is migrated.
+The PSCI migration is included in the exact-head ARMv7 validation below. It migrates PSCI discovery only; it does not claim that every ARMv7 boot-time FDT consumer is migrated.
 
 ### 🌈 1. GICv2 MMIO and `reg` adversarial fixtures
 
-**Synthetic fixture matrix added; exact-head host/AArch32 workflow and production QEMU gate are running.** The GICv2 path calls the shared `first_two_fallible_reg_entries` helper before translating either MMIO window. The new fixture builder creates a real synthetic DTB with a complete `arm,gic-400` node, its two register windows and an ancestor bus `ranges` property.
+**Synthetic fixture matrix added and exact-head host/AArch32 validation passed.** The GICv2 path calls the shared `first_two_fallible_reg_entries` helper before translating either MMIO window. The new fixture builder creates a real synthetic DTB with a complete `arm,gic-400` node, its two register windows and an ancestor bus `ranges` property.
 
 The existing `mmio.dtb` coverage remains, and the synthetic GIC fixture now verifies:
 - both valid distributor and CPU-interface windows decode and translate through the production helpers;
@@ -63,19 +63,23 @@ The `PHYS_OFFSET` item is now covered by `translate_armv7_mmio_address_fallible`
 
 ### 🌈 2. FDT and IRQ graph adversarial fixtures
 
-Add synthetic DTB fixtures for:
+**Core IRQ graph and topology matrix implemented and passing on the host.** The production parser now lives in architecture-independent `src/dtb/irqgraph.rs`, while `src/dtb/irqchip.rs` retains controller integration and compatibility exports. CI runs the same production decoder without enabling an architecture-specific hardware backend.
 
-- invalid/truncated FDT headers and structure blocks;
-- malformed property headers, lengths and string-list termination;
-- missing, duplicate, reserved, conflicting and unresolved phandles;
-- absent, zero, greater-than-three and incorrectly encoded `#interrupt-cells`;
-- truncated `interrupts` and `interrupts-extended` records;
-- malformed or inherited `interrupt-parent` properties;
-- a parent that is not an interrupt controller;
-- self-parent edges, multi-node cycles and invalid graph references;
-- invalid translated virtual IRQs and controller indices.
+The synthetic DTB matrix currently covers:
+- valid inherited `interrupt-parent` with legacy `interrupts`;
+- valid explicit provider through `interrupts-extended`;
+- truncated, reserved and unresolved inherited parent references;
+- missing, conflicting and duplicate phandles;
+- missing, empty, zero, unsupported and malformed `#interrupt-cells`;
+- missing/non-empty interrupt-controller marker;
+- partial legacy and extended payloads;
+- legacy one-, two- and three-cell decoding;
+- malformed input returns `Err` without unwind, checked with `catch_unwind`.
 
-Assert the specific error/rejection outcome where practical. Do not merely assert that a generic error occurred when a more precise contract is available.
+The production topological-order algorithm is also tested for parent-before-child ordering, distinct multiple parents, disconnected roots, duplicate-edge de-duplication, invalid indices, self-edges and two-/three-node cycles.
+
+Remaining parser-level work is explicit: malformed FDT headers/structure blocks, malformed property/string-table encodings, a broader compatible-string list matrix, and additional multi-provider/nexus cases. The current tests are not a blanket proof for every malformed DTB.
+
 
 ### 🌈 3. Prove errors are returned instead of panics
 
@@ -87,7 +91,7 @@ Assert the specific error/rejection outcome where practical. Do not merely asser
 
 ### 🌈 4. Negative production QEMU gate
 
-**Implemented in bootloader PR [#3](https://github.com/danimesq/bootloader/pull/3); CI result pending.**
+**Implemented and passing in bootloader PR [#3](https://github.com/danimesq/bootloader/pull/3).**
 
 The new fixture generator dumps the QEMU `virt` device tree used by the production test, changes only the GICv2 node's `reg` property to retain a single register window, then recompiles the DTB for `-dtb`. This leaves the memory map, PL011, VirtIO and other QEMU-generated nodes intact.
 
@@ -97,7 +101,13 @@ The production kernel emits the stable serial marker `ARMV7: FDT IRQ CONTROLLER 
 - no `KERNEL PANIC`, unhandled ARMv7 data abort or successful `GICv2 initialized` marker;
 - the QEMU process to remain alive until the bounded timeout, so an early silent exit is not accepted as a pass.
 
-The valid-DTB production userspace smoke remains a separate required step in the same workflow. The workflow checks out the kernel revision containing the GIC fixtures and stable marker, then runs the positive and negative production-loader gates independently. Bootloader workflow [50581460504](https://github.com/danimesq/bootloader/actions/runs/50581460504) was still in progress at this documentation checkpoint, so this section is not yet marked passed.
+The valid-DTB production userspace smoke remains a separate required step in the same workflow. The initial run [50581460504](https://github.com/danimesq/bootloader/actions/runs/50581460504) exposed a test-harness ordering bug: the rejection marker was required after KMAIN even though GIC discovery correctly happens during device initialization. The gate now requires `DEVICES INIT < FDT IRQ CONTROLLER INIT REJECTED < DEVICES READY < KMAIN HANDOFF < KMAIN ENTERED`, rejects panic/data-abort/GIC-success markers, and requires QEMU to remain alive until its bounded timeout. Corrected workflow [50581727810](https://github.com/danimesq/bootloader/actions/runs/50581727810) passed all jobs, including the negative controlled-rejection step.
+
+### 🌈 Exact-head ARMv7 validation
+
+The expanded IRQ graph parser/topology fixtures, full ARMv7 kernel check, linked ELF and ELF metadata validation all passed on source head [fae5f76](https://github.com/danimesq/kernel/commit/fae5f766d02189fb59d76356bf6c051c86e2b598). Kernel workflow [50585747026](https://github.com/danimesq/kernel/actions/runs/50585747026) completed successfully, including the Cortex-A7 QEMU smoke, artifact upload and final gate enforcement. The pinned nightly/toolchain audit [50585747023](https://github.com/danimesq/kernel/actions/runs/50585747023) also passed.
+
+The corrected production-loader malformed-GIC QEMU gate passed in bootloader workflow [50581727810](https://github.com/danimesq/bootloader/actions/runs/50581727810). This validates rejection and continued initialization on QEMU, not physical-board behavior.
 
 ### 🌈 5. Separate architecture migrations
 
@@ -114,8 +124,8 @@ These are explicit future workstreams, not implied by the ARMv7 result. The sour
 Do not declare boot-time FDT parsing or the whole IRQ subsystem panic-free until:
 
 - ARMv7 PSCI and the targeted IRQ/GIC consumers use fallible discovery;
-- the GIC/MMIO and IRQ graph adversarial matrices pass;
-- malformed fixtures demonstrate returned errors rather than unwinds;
+- the GIC/MMIO and currently implemented IRQ graph/topology adversarial matrices pass;
+- malformed fixtures demonstrate returned errors rather than unwinds for the covered cases, while malformed FDT header/string-table and additional nexus cases remain open;
 - positive and negative production QEMU gates pass;
 - AArch64 GIC/BCM and RISC-V PLIC/HLIC have their own completed migrations and evidence;
 - legacy panic-mode entry points are either removed or demonstrably unreachable for untrusted boot-time DTB data.
