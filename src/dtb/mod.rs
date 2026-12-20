@@ -714,7 +714,11 @@ pub fn interrupt_parent<'a>(fdt: &Fdt<'a>, node: FdtNode<'a>) -> Option<FdtNode<
     // The FDT crate's parent() view intentionally contains only one level.
     // Reconstruct the real ancestor chain from the depth-first node iterator
     // so a root-level interrupt-parent is inherited by deeply nested devices.
-    let mut preceding = Vec::new();
+    // The FDT crate's all_nodes() iterator intentionally excludes "/".
+    // Add it explicitly because board-level interrupt-parent defaults are
+    // commonly declared at the root and inherited by every device below it.
+    let root = fdt.find_node("/")?;
+    let mut preceding = alloc::vec![(0usize, root)];
     let mut node_depth = None;
     for (depth, candidate) in fdt.all_nodes() {
         if candidate.id() == node.id() {
