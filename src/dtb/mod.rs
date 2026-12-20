@@ -609,6 +609,37 @@ pub fn get_mmio_address(
     Some(mapped_addr)
 }
 
+/// Translate an MMIO range and convert its physical address into the ARMv7
+/// direct-map virtual address using the target's 32-bit address ceiling.
+///
+/// The explicit ceiling matters in host tests: a 64-bit test process must not
+/// accidentally accept a virtual range that would wrap on AArch32.
+pub(crate) fn translate_armv7_mmio_address_fallible(
+    fdt: &FallibleFdt<'_>,
+    device: &FallibleFdtNode<'_>,
+    region: &RegEntry<usize, usize>,
+    phys_offset: usize,
+) -> Result<Option<usize>, FdtError> {
+    let Some(physical_address) = translate_mmio_address_fallible(fdt, device, region)? else {
+        return Ok(None);
+    };
+
+    let last_offset = region
+        .len
+        .checked_sub(1)
+        .ok_or(FdtError::InvalidPropertyValue)?;
+    let virtual_address = phys_offset
+        .checked_add(physical_address)
+        .filter(|address| *address <= u32::MAX as usize)
+        .ok_or(FdtError::InvalidPropertyValue)?;
+    virtual_address
+        .checked_add(last_offset)
+        .filter(|address| *address <= u32::MAX as usize)
+        .ok_or(FdtError::InvalidPropertyValue)?;
+
+    Ok(Some(virtual_address))
+}
+
 /// Translate an MMIO range using only the NoPanic FDT parser.
 ///
 /// Unlike the legacy helper, every node walk, property read and range decode
@@ -1032,8 +1063,9 @@ pub fn fill_env_data(dt: &Fdt, env_base: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::{
-        explicit_cell_sizes, translate_mmio_address, translate_mmio_address_fallible,
-        visit_fdt_memory_reservations, visit_fixed_reserved_memory_ranges, FallibleFdt, Fdt,
+        explicit_cell_sizes, translate_armv7_mmio_address_fallible, translate_mmio_address,
+        translate_mmio_address_fallible, visit_fdt_memory_reservations,
+        visit_fixed_reserved_memory_ranges, FallibleFdt, Fdt,
         FdtError,
     };
 
@@ -1323,6 +1355,56 @@ mod tests {
             translate_mmio_address_fallible(&fdt, &node, &cpu_interface).unwrap(),
             Some(0x0801_0000)
         );
+    }
+
+    #[test]
+    fn synthetic_gic_fixture_checks_armv7_phys_offset_and_virtual_span() {
+        use super::first_two_fallible_reg_entries;
+
+        const ARMV7_PHYS_OFFSET: usize = 0x8000_0000;
+        let translate_distributor = |parent_base: u32| -> Result<Option<usize>, FdtError> {
+            let ranges = encode_cells(&[
+                0, 0x0800_0000, // child-bus base
+                0, parent_base, // physical parent-bus base
+                0, 0x0001_0000, // complete 64 KiB GIC window
+            ]);
+            let words = synthetic_gic_words(&synthetic_gic_reg(), &ranges);
+            let fdt = fdt::Fdt::new_fallible(&words)?;
+            let node = fdt
+                .find_node("/soc/interrupt-controller@8000000")?
+                .ok_or(FdtError::MissingRequiredNode("synthetic GIC"))?;
+            let (distributor, _) = first_two_fallible_reg_entries(&node)?;
+
+            translate_armv7_mmio_address_fallible(
+                &fdt,
+                &node,
+                &distributor,
+                ARMV7_PHYS_OFFSET,
+            )
+        };
+
+        // The final byte lands exactly at 0xFFFF_FFFF and remains valid.
+        assert_eq!(translate_distributor(0x7FFF_0000).unwrap(), Some(0xFFFF_0000));
+
+        // Adding PHYS_OFFSET to 0x8000_0000 exceeds the AArch32 address space.
+        let base_overflow = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            translate_distributor(0x8000_0000)
+        }));
+        assert!(base_overflow.is_ok(), "PHYS_OFFSET overflow must return, not unwind");
+        assert!(matches!(
+            base_overflow.unwrap(),
+            Err(FdtError::InvalidPropertyValue)
+        ));
+
+        // The base still fits, but the last byte of the 64 KiB window does not.
+        let span_overflow = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            translate_distributor(0x7FFF_0001)
+        }));
+        assert!(span_overflow.is_ok(), "MMIO span overflow must return, not unwind");
+        assert!(matches!(
+            span_overflow.unwrap(),
+            Err(FdtError::InvalidPropertyValue)
+        ));
     }
 
     #[test]

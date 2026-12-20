@@ -8,7 +8,7 @@ use core::{
 use crate::{
     dtb::{
         irqchip::{InterruptController, InterruptHandler, IrqCell, IrqDesc},
-        translate_mmio_address_fallible, FallibleFdt, FallibleFdtNode, Fdt,
+        translate_armv7_mmio_address_fallible, FallibleFdt, FallibleFdtNode, Fdt,
     },
     sync::CleanLockToken,
 };
@@ -211,19 +211,22 @@ impl GicV2 {
             crate::dtb::first_two_fallible_reg_entries(&node)
                 .map_err(|_| Error::new(EINVAL))?;
 
-        let distributor = translate_mmio_address_fallible(fdt, &node, &distributor_entry)
-            .map_err(|_| Error::new(EINVAL))?
-            .ok_or_else(|| Error::new(EINVAL))?;
-        let cpu_interface = translate_mmio_address_fallible(fdt, &node, &cpu_interface_entry)
-            .map_err(|_| Error::new(EINVAL))?
-            .ok_or_else(|| Error::new(EINVAL))?;
-
-        let distributor = crate::PHYS_OFFSET
-            .checked_add(distributor)
-            .ok_or_else(|| Error::new(EINVAL))?;
-        let cpu_interface = crate::PHYS_OFFSET
-            .checked_add(cpu_interface)
-            .ok_or_else(|| Error::new(EINVAL))?;
+        let distributor = translate_armv7_mmio_address_fallible(
+            fdt,
+            &node,
+            &distributor_entry,
+            crate::PHYS_OFFSET,
+        )
+        .map_err(|_| Error::new(EINVAL))?
+        .ok_or_else(|| Error::new(EINVAL))?;
+        let cpu_interface = translate_armv7_mmio_address_fallible(
+            fdt,
+            &node,
+            &cpu_interface_entry,
+            crate::PHYS_OFFSET,
+        )
+        .map_err(|_| Error::new(EINVAL))?
+        .ok_or_else(|| Error::new(EINVAL))?;
 
         Ok((distributor, cpu_interface))
     }

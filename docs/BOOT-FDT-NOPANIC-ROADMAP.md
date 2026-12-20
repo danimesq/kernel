@@ -59,7 +59,7 @@ The pinned `fdt` crate's `RangesIter` stops when it reaches an incomplete final 
 
 Implementation commits: [17294c0](https://github.com/danimesq/kernel/commit/17294c0a2efd7d785bad1d779b4198af6e753ba5) and [564acc1](https://github.com/danimesq/kernel/commit/564acc1b756702447b2fa01fedf5ed70cff76d25). At this checkpoint, exact-head kernel workflow [50581340398](https://github.com/danimesq/kernel/actions/runs/50581340398) had passed host tests, AArch32 check/link and ELF metadata validation; its standalone Cortex-A7 smoke was still in progress.
 
-The remaining MMIO item on the current checklist is `PHYS_OFFSET` addition overflow. Keep child/parent range arithmetic and exact boundary cases in the broader translation regression matrix.
+The `PHYS_OFFSET` item is now covered by `translate_armv7_mmio_address_fallible`, which composes the production FDT range translator with the ARMv7 direct-map offset and enforces the 32-bit virtual-address ceiling for the entire MMIO window. Synthetic GIC coverage accepts a window ending exactly at `0xFFFF_FFFF` and rejects both base-address addition overflow and a last-byte overflow. Exact-head host/AArch32/QEMU validation remains the gate for this source update.
 
 ### 🌈 2. FDT and IRQ graph adversarial fixtures
 
