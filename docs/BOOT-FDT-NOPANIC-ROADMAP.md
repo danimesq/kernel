@@ -28,14 +28,20 @@ The code and scope boundary are recorded in [ARMV7-IRQ-NOPANIC-AUDIT.md](ARMV7-I
 
 ### 🌈 0. Adjacent ARMv7 boot consumer: PSCI
 
-- Replace `psci::init(&Fdt)` with discovery through the same global `FallibleFdt` used by the IRQ path.
-- Decode the `compatible` string list and `method` property as raw, bounded byte slices.
-- Reject malformed or ambiguous PSCI nodes and malformed/missing methods through a controlled unavailable state.
-- Add unit tests for valid `hvc` / `smc` strings, unterminated values and unsupported methods.
-- Keep PSCI firmware invocation behavior unchanged; this step hardens only DTB discovery.
-- Confirm the ARMv7 build and existing QEMU smoke remain green.
+<badge>Implementation added, CI pending</badge>
 
-This is intentionally a small, independent first increment. It does not claim that every ARMv7 boot-time FDT consumer is migrated.
+The first increment is now implemented on this branch:
+
+- `psci::init()` obtains the immutable boot DTB through `fallible_global_dtb()`.
+- Node traversal and `compatible` / `method` property reads use the NoPanic parser and bounded raw bytes.
+- Unterminated or malformed compatible lists, malformed/missing methods and duplicate PSCI nodes leave the conduit unavailable.
+- Exact `hvc\\0` and `smc\\0` values are accepted; prefixes, trailing bytes and unsupported methods are rejected.
+- The HVC/SMC firmware invocation and version negotiation are unchanged.
+- Three unit tests cover supported methods, compatible string lists and malformed values.
+
+Implementation commits: [fb155d5](https://github.com/danimesq/kernel/commit/fb155d52000938d9025229e2f6ec00b4563b4392) and [f876591](https://github.com/danimesq/kernel/commit/f876591d01b289d4634c031e11714cc1b4635f86). The call-site update is [63c4a3d](https://github.com/danimesq/kernel/commit/63c4a3d92b20c756bb060991674a06b616305663).
+
+The target build and test workflow must still pass on the resulting source head. This migrates PSCI discovery only; it does not claim that every ARMv7 boot-time FDT consumer is migrated.
 
 ### 🌈 1. GICv2 MMIO and `reg` adversarial fixtures
 
