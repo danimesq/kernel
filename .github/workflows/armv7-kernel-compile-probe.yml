@@ -108,9 +108,7 @@ jobs:
 
       - name: Run fallible IRQ graph adversarial tests
         if: always()
-        env:
-          RUSTFLAGS: --cfg dtb
-        run: cargo test --bin kernel --no-default-features irq_graph -- --test-threads=1 --nocapture
+        run: cargo test --bin kernel --no-default-features irqgraph -- --test-threads=1 --nocapture
 
       - name: Run focused FD ownership regressions
         if: always()
