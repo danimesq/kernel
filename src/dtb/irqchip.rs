@@ -78,14 +78,21 @@ fn irq_graph_error(message: &str) -> Error {
 }
 
 fn collect_nodes<'a>(fdt: &FallibleFdt<'a>) -> Result<Vec<(usize, FallibleFdtNode<'a>)>> {
+    let root = fdt
+        .find_node("/")
+        .map_err(|_| irq_graph_error("malformed FDT root node"))?
+        .ok_or_else(|| irq_graph_error("FDT root node is missing"))?;
     let iterator = fdt
         .all_nodes()
         .map_err(|_| irq_graph_error("malformed FDT node tree"))?;
     let mut nodes = Vec::new();
 
-    // Keep the traversal depth. FallibleFdtNode::parent() intentionally
-    // returns a direct-parent view without its own parent pointer, so walking
-    // parent() repeatedly cannot resolve inherited root-level properties.
+    // The pinned fdt crate's all_nodes() walks descendants but omits "/".
+    // Insert the root at depth zero so inherited properties declared there
+    // participate in the same ancestor-resolution algorithm as every other
+    // node. Node::parent() is only a one-level view and is not sufficient.
+    nodes.push((0, root));
+
     for entry in iterator {
         let (depth, node) =
             entry.map_err(|_| irq_graph_error("malformed FDT node tree"))?;
