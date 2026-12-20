@@ -80,20 +80,21 @@ The migration is present in commits [fb155d5](https://github.com/danimesq/kernel
 
 This is an adjacent boot-time parser hardening step, not part of the GIC adversarial fixture matrix and not proof that all ARMv7 boot-time FDT consumers are migrated.
 
-### 🌈 GICv2 register-pair validation: initial adversarial slice
+### 🌈 GICv2 register-pair and ancestor-ranges adversarial fixtures
 
-The GICv2 parser now uses `first_two_fallible_reg_entries` from the shared DTB module before translating or touching either register window.
+The GICv2 parser uses `first_two_fallible_reg_entries` from the shared DTB module before translating or touching either register window. The helper reads the first two `reg` entries through `FallibleFdtNode::reg()`, returns `FdtError` for missing or incomplete data, and performs no MMIO reads or writes.
 
-The helper reads the first two `reg` entries through `FallibleFdtNode::reg()` and returns `FdtError::InvalidPropertyValue` if the property is missing or incomplete. It performs no MMIO reads or writes.
+The existing `mmio.dtb` fixture continues to cover a valid pair, absent `reg` and a single region. A new synthetic FDT builder now creates a complete `/soc/interrupt-controller@8000000` node with `compatible = "arm,gic-400"`, the interrupt-controller properties, a two-window `reg`, and an ancestor `ranges` entry. The added tests exercise the production helpers, not a test-only decoder:
 
-Host tests use the existing `mmio.dtb` fixture to verify:
-- a valid pair of register regions;
-- rejection when `reg` is absent;
-- rejection when only one region is present.
+- valid distributor and CPU-interface windows both decode and translate;
+- truncated `reg` bytes, a single register window and a partial trailing cell return `FdtError::InvalidPropertyValue`;
+- a valid ancestor range followed by an incomplete trailing range record is rejected;
+- a complete but non-covering ancestor range returns `Ok(None)`, keeping “no mapping” distinct from malformed input;
+- malformed cases are wrapped in `catch_unwind` to assert that the helpers return instead of unwinding.
 
-Commits: [46758e6](https://github.com/danimesq/kernel/commit/46758e67dac9d6de002c865c27730e65a1439748) and [1d92bb8](https://github.com/danimesq/kernel/commit/1d92bb8aa2c227f8bedd5bf8536bef77f7c93c55).
+The pinned `fdt` crate's `RangesIter` can stop at an incomplete trailing record without reporting it. The production `translate_mmio_address_fallible` now validates the raw `ranges` byte length against the bus and parent cell geometry before iterating, closing that silent-truncation gap.
 
-This is intentionally partial. Host tests passed 59 cases with 0 failures (one pre-existing isolated test remains filtered), the full AArch32 kernel built and linked, ELF metadata validated, and the Cortex-A7 QEMU smoke passed in workflow [50580012980](https://github.com/danimesq/kernel/actions/runs/50580012980). Malformed/truncated property bytes, malformed ancestor `ranges`, non-covering ranges and `PHYS_OFFSET` overflow remain open.
+Implementation commits: [17294c0](https://github.com/danimesq/kernel/commit/17294c0a2efd7d785bad1d779b4198af6e753ba5) and [564acc1](https://github.com/danimesq/kernel/commit/564acc1b756702447b2fa01fedf5ed70cff76d25). The exact-head kernel workflow [50581340398](https://github.com/danimesq/kernel/actions/runs/50581340398) was still running at this document checkpoint; host tests, AArch32 check/link and ELF validation had passed, with the independent Cortex-A7 smoke step still in progress.
 
 ### 🌈 Runtime IRQ bounds
 
@@ -115,13 +116,15 @@ Invalid internal indices fail closed instead of indexing outside the relevant ta
 - The code-bearing MMIO follow-up commit [465b425](https://github.com/danimesq/kernel/commit/465b425a51ab3374ba884582e59cced3ffa95104) passed the pinned ARMv7 toolchain audit [50578730383](https://github.com/danimesq/kernel/actions/runs/50578730383) and the full kernel workflow [50578730409](https://github.com/danimesq/kernel/actions/runs/50578730409). Every step succeeded, including host tests, complete AArch32 kernel check, ELF link/metadata validation and the Cortex-A7 QEMU smoke boot.
 - PSCI NoPanic discovery and the shared host-tested FDT string decoders passed the full kernel workflow [50579820467](https://github.com/danimesq/kernel/actions/runs/50579820467).
 - For GICv2 register-pair decoding, 59 host tests passed with 0 failures (one pre-existing isolated test filtered), the complete AArch32 kernel check passed, the ELF linked and validated, and Cortex-A7 QEMU smoke passed on source commit [1d92bb8](https://github.com/danimesq/kernel/commit/1d92bb8aa2c227f8bedd5bf8536bef77f7c93c55): workflow [50580012980](https://github.com/danimesq/kernel/actions/runs/50580012980).
+- The new synthetic GIC fixture matrix and raw `ranges` alignment check are on source head [564acc1](https://github.com/danimesq/kernel/commit/564acc1b756702447b2fa01fedf5ed70cff76d25). Workflow [50581340398](https://github.com/danimesq/kernel/actions/runs/50581340398) had passed host tests, the AArch32 kernel check/link and ELF metadata validation; its Cortex-A7 smoke step was still running at the time of this document update.
+- The separate production-loader negative test is implemented in bootloader PR [#3](https://github.com/danimesq/bootloader/pull/3): it supplies a QEMU-generated DTB whose GIC node has only one `reg` window, and requires the kernel's stable IRQ-rejection marker without a panic or successful GIC initialization. Bootloader workflow [50581460504](https://github.com/danimesq/bootloader/actions/runs/50581460504) was still running; this is not yet recorded as a passing QEMU result.
 - The exact current PR head at the time of this document refresh passed toolchain audit [50580058779](https://github.com/danimesq/kernel/actions/runs/50580058779); its full kernel workflow [50580058768](https://github.com/danimesq/kernel/actions/runs/50580058768) was being repeated for the documentation-only refresh.
 
 ## 🌈 Remaining blockers
 
 1. **Adversarial FDT fixtures:** add malformed/truncated header, node and property fixtures; missing/duplicate/reserved phandles; malformed inherited parents; missing/zero/unsupported `#interrupt-cells`; truncated `interrupts` and `interrupts-extended`; and self/cyclic controller graphs. Assert explicit error outcomes. Use `catch_unwind` in host tests where unwind support is available to distinguish a returned error from an accidental panic.
-2. **Remaining GIC/MMIO negative fixtures:** absent `reg` and a one-entry `reg` are now covered. Still add malformed/truncated property bytes, malformed `ranges`, overflowing child/parent windows, non-covering ranges and `PHYS_OFFSET` overflow.
-3. **Negative QEMU gate:** boot a deliberately malformed IRQ-DTB fixture and require a controlled error/rejection without a kernel panic. A successful normal boot alone does not prove malformed input handling.
+2. **Remaining GIC/MMIO cases:** synthetic fixtures now cover truncated and incomplete `reg`, incomplete ancestor `ranges`, valid non-covering ranges and valid translation. Keep the separate `PHYS_OFFSET` addition-overflow case on the checklist and continue expanding controller-specific edge cases as needed.
+3. **Negative QEMU gate:** the production-loader test is implemented in bootloader PR [#3](https://github.com/danimesq/bootloader/pull/3), but the exact workflow run must pass before this gate is considered closed. A successful normal boot alone does not prove malformed input handling.
 4. **Other architectures:** AArch64 GIC/BCM and RISC-V PLIC/HLIC still use legacy panic-mode FDT/controller paths. A repository-wide no-panic claim requires separate migrations and tests.
 5. **Adjacent boot-time FDT consumers:** PSCI discovery is now migrated on this branch. Audit remaining ARMv7 boot-time consumers separately; do not infer a platform-wide guarantee from the PSCI change.
 
