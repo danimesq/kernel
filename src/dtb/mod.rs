@@ -5,6 +5,7 @@ pub mod serial;
 #[cfg(dtb)]
 use crate::dtb::irqchip::IrqCell;
 use crate::startup::memory::{register_memory_region, BootloaderMemoryKind};
+use alloc::vec::Vec;
 use core::slice;
 use fdt::{
     properties::{
