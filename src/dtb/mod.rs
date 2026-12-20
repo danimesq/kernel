@@ -728,6 +728,31 @@ pub(crate) fn translate_mmio_address_fallible(
     Ok(None)
 }
 
+/// Compare one complete, NUL-terminated FDT string property with an expected value.
+pub(crate) fn fdt_string_equals(value: &[u8], expected: &[u8]) -> bool {
+    value.strip_suffix(&[0]) == Some(expected)
+}
+
+/// Search a bounded, NUL-terminated FDT string list.
+///
+/// Returns `None` for an empty, unterminated or internally empty list so callers
+/// can reject malformed input instead of accepting a valid-looking prefix.
+pub(crate) fn fdt_string_list_contains(value: &[u8], expected: &[&[u8]]) -> Option<bool> {
+    let payload = value.strip_suffix(&[0])?;
+    if payload.is_empty() {
+        return None;
+    }
+
+    let mut found = false;
+    for entry in payload.split(|byte| *byte == 0) {
+        if entry.is_empty() {
+            return None;
+        }
+        found |= expected.contains(&entry);
+    }
+    Some(found)
+}
+
 /// Read a raw FDT property through the parser's fallible mode. This avoids
 /// routing malformed property data through the repository's panic-mode alias.
 pub(crate) fn fallible_raw_property_value<'a>(
@@ -1022,6 +1047,39 @@ mod tests {
             .next()
             .ok_or(FdtError::InvalidPropertyValue)??;
         translate_mmio_address_fallible(&fdt, &node, &region)
+    }
+
+    #[test]
+    fn parses_complete_fdt_string_properties() {
+        use super::fdt_string_equals;
+
+        assert!(fdt_string_equals(b"hvc\0", b"hvc"));
+        assert!(fdt_string_equals(b"smc\0", b"smc"));
+        assert!(!fdt_string_equals(b"hvc", b"hvc"));
+        assert!(!fdt_string_equals(b"hvc\0trailing", b"hvc"));
+        assert!(!fdt_string_equals(b"invalid\0", b"hvc"));
+    }
+
+    #[test]
+    fn parses_fdt_string_lists_and_rejects_malformed_lists() {
+        use super::fdt_string_list_contains;
+
+        let psci: &[&[u8]] = &[b"arm,psci-1.0", b"arm,psci-0.2"];
+        assert_eq!(
+            fdt_string_list_contains(b"vendor,platform\0arm,psci-1.0\0", psci),
+            Some(true)
+        );
+        assert_eq!(
+            fdt_string_list_contains(b"arm,psci-0.2\0", psci),
+            Some(true)
+        );
+        assert_eq!(
+            fdt_string_list_contains(b"vendor,platform\0", psci),
+            Some(false)
+        );
+        assert_eq!(fdt_string_list_contains(b"arm,psci-1.0", psci), None);
+        assert_eq!(fdt_string_list_contains(b"arm,psci-1.0\0\0", psci), None);
+        assert_eq!(fdt_string_list_contains(b"\0", psci), None);
     }
 
     #[cfg(dtb)]
