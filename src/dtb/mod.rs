@@ -626,21 +626,53 @@ pub(crate) fn translate_mmio_address_fallible(
         let Some(ranges) = bus.ranges()? else {
             return Ok(None);
         };
+        let size_last_offset = size
+            .checked_sub(1)
+            .ok_or(FdtError::InvalidPropertyValue)?;
 
         let mut saw_range = false;
         for range in ranges.iter::<usize, usize, usize>() {
             saw_range = true;
             let range = range.map_err(|_| FdtError::CollectCellsError)?;
+            let range_last_offset = range
+                .len
+                .checked_sub(1)
+                .ok_or(FdtError::InvalidPropertyValue)?;
+
+            // Reject address windows whose inclusive end cannot be represented.
+            range
+                .child_bus_address
+                .checked_add(range_last_offset)
+                .ok_or(FdtError::InvalidPropertyValue)?;
+            range
+                .parent_bus_address
+                .checked_add(range_last_offset)
+                .ok_or(FdtError::InvalidPropertyValue)?;
+
             let Some(offset) = address.checked_sub(range.child_bus_address) else {
                 continue;
             };
-            if offset < range.len && size.saturating_sub(1) < range.len - offset {
-                return Ok(range.parent_bus_address.checked_add(offset));
+            if offset > range_last_offset
+                || size_last_offset > range_last_offset - offset
+            {
+                continue;
             }
+
+            let translated = range
+                .parent_bus_address
+                .checked_add(offset)
+                .ok_or(FdtError::InvalidPropertyValue)?;
+            translated
+                .checked_add(size_last_offset)
+                .ok_or(FdtError::InvalidPropertyValue)?;
+            return Ok(Some(translated));
         }
 
         // An explicitly empty ranges property means identity translation.
         if !saw_range {
+            address
+                .checked_add(size_last_offset)
+                .ok_or(FdtError::InvalidPropertyValue)?;
             return Ok(Some(address));
         }
         Ok(None)
@@ -667,6 +699,15 @@ pub(crate) fn translate_mmio_address_fallible(
         }
         Ok(None)
     }
+
+    let size_last_offset = region
+        .len
+        .checked_sub(1)
+        .ok_or(FdtError::InvalidPropertyValue)?;
+    region
+        .address
+        .checked_add(size_last_offset)
+        .ok_or(FdtError::InvalidPropertyValue)?;
 
     let root = fdt
         .find_node("/")?
@@ -917,8 +958,9 @@ pub fn fill_env_data(dt: &Fdt, env_base: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::{
-        explicit_cell_sizes, translate_mmio_address, visit_fdt_memory_reservations,
-        visit_fixed_reserved_memory_ranges, Fdt,
+        explicit_cell_sizes, translate_mmio_address, translate_mmio_address_fallible,
+        visit_fdt_memory_reservations, visit_fixed_reserved_memory_ranges, FallibleFdt, Fdt,
+        FdtError,
     };
 
     #[cfg(dtb)]
@@ -938,6 +980,16 @@ mod tests {
                 .unwrap()
             }
         }
+
+        fn fallible_fdt(&self) -> FallibleFdt<'_> {
+            unsafe {
+                let data = core::slice::from_raw_parts(
+                    (&raw const self.0) as *const u32,
+                    N.div_ceil(4), // Keep the same aligned fixture representation as fdt().
+                );
+                fdt::Fdt::new_fallible(data).unwrap()
+            }
+        }
     }
 
     static MMIO_DTB: &AlignedDtb<1190> = &AlignedDtb(*include_bytes!("testdata/mmio.dtb"));
@@ -955,6 +1007,21 @@ mod tests {
             .unwrap()
             .unwrap();
         translate_mmio_address(&fdt, &node, &region)
+    }
+
+    fn fallible_translated(path: &str) -> Result<Option<usize>, FdtError> {
+        let fdt = MMIO_DTB.fallible_fdt();
+        let node = fdt
+            .find_node(path)?
+            .ok_or(FdtError::MissingRequiredNode("MMIO test device"))?;
+        let regions = node
+            .reg()?
+            .ok_or(FdtError::MissingRequiredNode("reg"))?;
+        let region = regions
+            .iter::<usize, usize>()
+            .next()
+            .ok_or(FdtError::InvalidPropertyValue)??;
+        translate_mmio_address_fallible(&fdt, &node, &region)
     }
 
     #[cfg(dtb)]
@@ -992,6 +1059,75 @@ mod tests {
     fn rejects_interrupt_specifier_indices_outside_the_property() {
         assert_eq!(decode_legacy_interrupt(&[0, 0, 0, 5], 1, 1), None);
         assert_eq!(decode_legacy_interrupt(&[0; 8], 2, usize::MAX), None);
+    }
+
+    #[test]
+    fn fallible_translation_matches_nested_and_empty_ranges() {
+        assert_eq!(
+            fallible_translated("/soc/bus@1000/serial@200").unwrap(),
+            Some(0x1200)
+        );
+        assert_eq!(
+            fallible_translated("/identity-bus/device@3000").unwrap(),
+            Some(0x3000)
+        );
+    }
+
+    #[test]
+    fn fallible_translation_accepts_exact_range_end() {
+        assert_eq!(
+            fallible_translated("/soc/bus@1000/device@ff0").unwrap(),
+            Some(0x1ff0)
+        );
+    }
+
+    #[test]
+    fn fallible_translation_rejects_crossing_range_end() {
+        assert_eq!(
+            fallible_translated("/soc/bus@1000/device@ff1").unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn fallible_translation_rejects_zero_length_regions() {
+        let fdt = MMIO_DTB.fallible_fdt();
+        let node = fdt
+            .find_node("/soc/bus@1000/serial@200")
+            .unwrap()
+            .unwrap();
+        let mut region = node
+            .reg()
+            .unwrap()
+            .unwrap()
+            .iter::<usize, usize>()
+            .next()
+            .unwrap()
+            .unwrap();
+        region.len = 0;
+
+        assert!(matches!(
+            translate_mmio_address_fallible(&fdt, &node, &region),
+            Err(FdtError::InvalidPropertyValue)
+        ));
+    }
+
+    #[test]
+    fn fallible_translation_rejects_address_span_overflow() {
+        let fdt = MMIO_DTB.fallible_fdt();
+        let node = fdt
+            .find_node("/soc/bus@1000/serial@200")
+            .unwrap()
+            .unwrap();
+        let region = fdt::properties::reg::RegEntry {
+            address: usize::MAX,
+            len: 2,
+        };
+
+        assert!(matches!(
+            translate_mmio_address_fallible(&fdt, &node, &region),
+            Err(FdtError::InvalidPropertyValue)
+        ));
     }
 
     #[test]
