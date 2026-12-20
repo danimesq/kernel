@@ -84,7 +84,7 @@ pub(crate) fn collect_nodes<'a>(fdt: &FallibleFdt<'a>) -> Result<Vec<FallibleFdt
     Ok(nodes)
 }
 
-fn raw_property<'a>(node: &FallibleFdtNode<'a>, name: &str) -> Result<Option<&'a [u8]>> {
+pub(crate) fn raw_property<'a>(node: &FallibleFdtNode<'a>, name: &str) -> Result<Option<&'a [u8]>> {
     node.raw_property(name)
         .map(|property| property.map(|property| property.value))
         .map_err(|_| irq_graph_error("malformed property encoding"))
@@ -158,7 +158,7 @@ fn require_interrupt_controller(node: &FallibleFdtNode<'_>) -> Result<()> {
     }
 }
 
-fn interrupt_cells(node: &FallibleFdtNode<'_>) -> Result<usize> {
+pub(crate) fn interrupt_cells(node: &FallibleFdtNode<'_>) -> Result<usize> {
     let cells = raw_u32_property(node, "#interrupt-cells")?
         .ok_or_else(|| irq_graph_error("interrupt controller has no valid #interrupt-cells"))?;
     let cells =
