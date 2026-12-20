@@ -93,7 +93,7 @@ Host tests use the existing `mmio.dtb` fixture to verify:
 
 Commits: [46758e6](https://github.com/danimesq/kernel/commit/46758e67dac9d6de002c865c27730e65a1439748) and [1d92bb8](https://github.com/danimesq/kernel/commit/1d92bb8aa2c227f8bedd5bf8536bef77f7c93c55).
 
-This is intentionally partial. Malformed/truncated property bytes, malformed ancestor `ranges`, non-covering ranges and `PHYS_OFFSET` overflow remain open.
+This is intentionally partial. Host tests passed 59 cases with 0 failures (one pre-existing isolated test remains filtered), the full AArch32 kernel built and linked, ELF metadata validated, and the Cortex-A7 QEMU smoke passed in workflow [50580012980](https://github.com/danimesq/kernel/actions/runs/50580012980). Malformed/truncated property bytes, malformed ancestor `ranges`, non-covering ranges and `PHYS_OFFSET` overflow remain open.
 
 ### 🌈 Runtime IRQ bounds
 
@@ -114,8 +114,8 @@ Invalid internal indices fail closed instead of indexing outside the relevant ta
 - This fixture is a targeted userspace test, not a normal Redox userspace distribution or proof of relibc/application compatibility. It is single-core QEMU `virt` evidence, not H3 hardware or SMP evidence.
 - The code-bearing MMIO follow-up commit [465b425](https://github.com/danimesq/kernel/commit/465b425a51ab3374ba884582e59cced3ffa95104) passed the pinned ARMv7 toolchain audit [50578730383](https://github.com/danimesq/kernel/actions/runs/50578730383) and the full kernel workflow [50578730409](https://github.com/danimesq/kernel/actions/runs/50578730409). Every step succeeded, including host tests, complete AArch32 kernel check, ELF link/metadata validation and the Cortex-A7 QEMU smoke boot.
 - PSCI NoPanic discovery and the shared host-tested FDT string decoders passed the full kernel workflow [50579820467](https://github.com/danimesq/kernel/actions/runs/50579820467).
-- For GICv2 register-pair decoding, host regression tests, complete AArch32 kernel check, ELF link and ELF metadata validation passed on source commit [1d92bb8](https://github.com/danimesq/kernel/commit/1d92bb8aa2c227f8bedd5bf8536bef77f7c93c55). Its Cortex-A7 QEMU smoke [50580012980](https://github.com/danimesq/kernel/actions/runs/50580012980) was still running at this checkpoint.
-- Exact current PR head passed the toolchain audit [50580058779](https://github.com/danimesq/kernel/actions/runs/50580058779). The exact-head kernel workflow [50580058768](https://github.com/danimesq/kernel/actions/runs/50580058768) was still in progress.
+- For GICv2 register-pair decoding, 59 host tests passed with 0 failures (one pre-existing isolated test filtered), the complete AArch32 kernel check passed, the ELF linked and validated, and Cortex-A7 QEMU smoke passed on source commit [1d92bb8](https://github.com/danimesq/kernel/commit/1d92bb8aa2c227f8bedd5bf8536bef77f7c93c55): workflow [50580012980](https://github.com/danimesq/kernel/actions/runs/50580012980).
+- The exact current PR head at the time of this document refresh passed toolchain audit [50580058779](https://github.com/danimesq/kernel/actions/runs/50580058779); its full kernel workflow [50580058768](https://github.com/danimesq/kernel/actions/runs/50580058768) was being repeated for the documentation-only refresh.
 
 ## 🌈 Remaining blockers
 
