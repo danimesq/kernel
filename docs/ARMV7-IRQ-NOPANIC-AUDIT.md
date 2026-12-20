@@ -1,28 +1,30 @@
 # 🌈 ARMv7 IRQ no-panic audit
 
-## 🌈 Audit checkpoint: 2026-12-19
+## 🌈 Audit checkpoint: 2026-12-20
 
-This document separates three different guarantees:
+This audit separates three guarantees that must not be conflated:
 
-1. FDT graph parsing rejects malformed input through fallible parsing and `Result`.
-2. Runtime IRQ dispatch rejects invalid descriptor/controller indices rather than indexing vectors unchecked.
-3. The entire controller-initialization path never invokes a panic-mode parser for untrusted FDT input.
+1. Malformed FDT IRQ graph data is rejected through fallible parsing and `Result`.
+2. ARMv7 controller discovery and initialization use the NoPanic FDT view end-to-end.
+3. Runtime IRQ dispatch rejects invalid descriptor and controller indices rather than panicking on unchecked access.
 
-The first guarantee was substantially implemented on 2026-12-13. This audit branch advances the second. The third is **not complete** and must remain an explicit blocker.
+The implementation for all three is now present on this audit branch. The remaining work is adversarial coverage and extending the audit beyond ARMv7. PR [#15](https://github.com/danimesq/kernel/pull/15) is still a draft and has not been merged into `main`.
 
-## 🌈 Work already present before this checkpoint
+## 🌈 Implemented on this branch
 
-The current `src/dtb/irqchip.rs` graph-discovery code uses `FallibleFdt` / `FallibleFdtNode` and propagates errors for:
+### 🌈 Fallible IRQ graph discovery
+
+`src/dtb/irqchip.rs` uses `FallibleFdt` and `FallibleFdtNode` for:
 
 - interrupt-controller markers, compatible strings and phandles;
-- duplicate, missing, malformed and unresolved controller phandles;
+- duplicate, missing, malformed, reserved and unresolved controller phandles;
 - `#interrupt-cells` validation;
 - legacy `interrupts` and `interrupts-extended` decoding, including truncation;
 - inherited `interrupt-parent` resolution;
 - controller self-edges, invalid graph indices and cycles;
 - controller translation failures and translated virtual IRQs outside the descriptor table.
 
-Relevant changes from 2026-12-13 include:
+Relevant earlier changes from 2026-12-13:
 
 - [2a4b653](https://github.com/danimesq/kernel/commit/2a4b65394abb74caf5365d4ff1ab2ef4dded424b) — controller graph validation.
 - [064471d](https://github.com/danimesq/kernel/commit/064471def14278d2f0fd72e716bd3cf85b354509) — fallible FDT decoding for ARMv7 IRQ setup.
@@ -30,81 +32,66 @@ Relevant changes from 2026-12-13 include:
 - [0ad1c88](https://github.com/danimesq/kernel/commit/0ad1c888c5baa03a8129757fa462ff0259930623) — preserve the FDT node lifetime while resolving IRQ providers.
 - [76a1d83](https://github.com/danimesq/kernel/commit/76a1d83d6c3037d23e3c0888ae1620149a01f51a) — tie ARMv7 interrupt lookup to the FDT lifetime.
 
-The graph builder itself no longer contains explicit `unwrap()`, `expect()` or `panic!()` calls. That fact alone does not make every backend or interrupt-dispatch path panic-free.
+The graph builder itself contains no explicit `unwrap()`, `expect()` or `panic!()` calls.
 
-## 🌈 Changes in this audit branch
+### 🌈 Fallible ARMv7 controller initialization
 
-The following runtime boundaries now use checked access:
+The controller trait keeps the legacy `irq_init(Option<&Fdt>, ...)` method for non-ARM backends, and adds `irq_init_fallible(Option<&FallibleFdt>, ...)`.
 
-- `IrqChipCore::irq_eoi`, `irq_enable` and `irq_disable` reject out-of-range virtual IRQs and missing controller indices.
-- `irq_to_virq` validates the controller index before calling the backend.
-- `trigger_virq` checks the descriptor and child-controller index before dispatch.
-- IRQ registration and reservation paths use checked descriptor access.
-- ARMv7 root-controller acknowledge/EOI no longer index the controller vector directly. A missing or stale root index is treated as no valid acknowledge source.
-- The architected timer validates the resolved controller index before translating its interrupt.
-- GIC descriptor-range setup clips to the available descriptor table and uses checked arithmetic.
+- The ARMv7 `init_inner3` path calls `irq_init_fallible`.
+- The non-ARM path retains the legacy callback until those architectures are migrated.
+- GICv2 rejects its legacy callback on ARMv7 and initializes through `parse_fallible`.
+- GIC node discovery, `reg` decoding, and register-window translation all use the fallible parser.
+- Root `interrupt-parent` discovery in `src/arch/armv7/device/mod.rs` uses `FallibleFdt`.
+- The architected generic timer discovers its node and interrupt specifier through the same global NoPanic FDT view, then validates the resolved controller and descriptor before use.
 
-These changes make malformed or inconsistent runtime indices fail closed instead of becoming an out-of-bounds panic.
+This closes the old audit document's specific ARMv7 GIC/timer/root-parser blockers. It does not make the legacy callbacks used by other architectures safe.
 
-## 🌈 Remaining blockers before claiming complete no-panic initialization
+### 🌈 Generic fallible MMIO translation
 
-The controller trait still exposes the legacy signature:
+`translate_mmio_address_fallible` walks the node tree from the CPU root to the target device and translates the complete `reg` span through each ancestor's `ranges` property.
 
-```rust
-fn irq_init(
-    &mut self,
-    fdt_opt: Option<&Fdt>,
-    irq_desc: &mut [IrqDesc; 1024],
-    ic_idx: usize,
-    irq_idx: &mut usize,
-) -> Result<()>;
-```
+Its contract is:
 
-`Fdt` is the panic-mode parser alias. The graph scan uses `FallibleFdt`, but the backend callback still receives the legacy parser. In the ARMv7 path, GIC discovery still calls `Fdt::all_nodes()`, and generic-timer discovery still calls `Fdt::all_compatible()`. Root-node lookup also uses the legacy `Fdt` API. The controller hook must be migrated before the entire initialization path can be called non-panicking.
+- missing `ranges`: no mapping is declared, so return `Ok(None)`;
+- explicitly empty `ranges`: identity translation;
+- malformed node/property/range data: return `Err(FdtError)`;
+- a valid but non-covering range: return `Ok(None)`;
+- zero-length or overflowing address spans: return `Err(FdtError::InvalidPropertyValue)`.
 
-Other architectures have independent legacy IRQ backends with panic-prone parsing as well. Examples visible in the current tree include AArch64 GIC/BCM controller parsing and RISC-V PLIC/HLIC setup. A repository-wide claim requires auditing those paths too; ARMv7-only evidence must not be generalized to them.
+GICv2 uses this helper for both the distributor and CPU-interface register windows.
 
-## 🌈 Completion plan
+The 2026-12-20 follow-up commit [465b425](https://github.com/danimesq/kernel/commit/465b425a51ab3374ba884582e59cced3ffa95104) hardens zero-length and overflow handling and adds five fallible-translation regression tests: nested/identity ranges, exact boundary, boundary crossing, zero-sized regions and address-span overflow.
 
-### 🌈 1. Make the parser contract fallible end-to-end
+### 🌈 Runtime IRQ bounds
 
-- Change the controller initialization contract to receive `Option<&FallibleFdt>`.
-- Keep the same FDT instance/lifetime for node lookup, parent resolution, register parsing and translation.
-- Convert each controller backend to `FallibleFdtNode` operations and explicit `Result` propagation.
-- Remove `unwrap()`, `expect()`, panic-mode typed property reads and unchecked indexes from every input-dependent initialization path.
-- Make GIC register decoding, bus-range translation, root-controller discovery and generic-timer discovery fallible.
-- Keep invariant panics, if any, clearly separate from failures caused by device-tree bytes.
+The audit branch uses checked access in:
 
-### 🌈 2. Add adversarial FDT fixtures
+- `IrqChipCore::irq_eoi`, `irq_enable` and `irq_disable`;
+- `irq_to_virq` and `trigger_virq`;
+- IRQ registration and reservation;
+- ARMv7 root-controller acknowledge/EOI;
+- generic-timer controller and descriptor lookup;
+- GIC descriptor allocation and virtual-IRQ arithmetic.
 
-Each malformed fixture must return a defined error and must not panic:
+Invalid internal indices fail closed instead of indexing outside the relevant table or vector.
 
-- malformed/truncated FDT node/property data;
-- missing, duplicate, reserved or malformed phandles;
-- missing, zero, greater-than-three or incorrectly encoded `#interrupt-cells`;
-- truncated legacy `interrupts` specifiers;
-- truncated `interrupts-extended` phandles/specifiers;
-- unresolved parents, non-controller parents and malformed inherited parents;
-- self-parent edges and multi-node graph cycles;
-- absent or malformed GIC `reg` data;
-- invalid `ranges` translations and out-of-window MMIO addresses;
-- missing root interrupt-parent and invalid root-controller indices;
-- virtual IRQ and controller indices at, below and above their valid boundaries.
+## 🌈 Validation evidence
 
-Tests should assert the precise error class where practical, not merely that the parser returned some error. Host tests should also wrap malformed-input cases in `catch_unwind` where unwind support is available, so an accidental panic is reported distinctly from a returned error.
+- QEMU production userspace smoke: bootloader workflow [49550920303](https://github.com/danimesq/bootloader/actions/runs/49550920303), full-kernel job [152564667990](https://github.com/danimesq/bootloader/actions/runs/49550920303/job/152564667990), passed on 2026-12-15. The production loader and real ARMv7 kernel booted a dedicated userspace ELF fixture through RedoxFS. The serial trace confirms User Mode entry, `SYS_WRITE`, `SYS_FMAP`, writable userspace stack access, ProcScheme lifecycle operations, worker-context termination and allocator reclamation.
+- This fixture is a targeted userspace test, not a normal Redox userspace distribution or proof of relibc/application compatibility. It is single-core QEMU `virt` evidence, not H3 hardware or SMP evidence.
+- After the MMIO follow-up, toolchain workflow [50578730383](https://github.com/danimesq/kernel/actions/runs/50578730383) passed. Kernel workflow [50578730409](https://github.com/danimesq/kernel/actions/runs/50578730409) is validating the exact follow-up commit; record its final conclusion before treating this checkpoint as green.
 
-### 🌈 3. Make CI prove the contract
+## 🌈 Remaining blockers
 
-Require all of the following before closing this audit:
+1. **Adversarial FDT fixtures:** add malformed/truncated header, node and property fixtures; missing/duplicate/reserved phandles; malformed inherited parents; missing/zero/unsupported `#interrupt-cells`; truncated `interrupts` and `interrupts-extended`; and self/cyclic controller graphs. Assert explicit error outcomes. Use `catch_unwind` in host tests where unwind support is available to distinguish a returned error from an accidental panic.
+2. **GIC/MMIO negative fixtures:** cover absent or malformed GIC `reg`, truncated register lists, malformed `ranges`, overflowing child/parent windows, and addresses outside every ancestor window.
+3. **Negative QEMU gate:** boot a deliberately malformed IRQ-DTB fixture and require a controlled error/rejection without a kernel panic. A successful normal boot alone does not prove malformed input handling.
+4. **Other architectures:** AArch64 GIC/BCM and RISC-V PLIC/HLIC still use legacy panic-mode FDT/controller paths. A repository-wide no-panic claim requires separate migrations and tests.
+5. **Adjacent PSCI path:** ARMv7 `psci::init` still uses the legacy `Fdt` API. This is outside the IRQ-controller path, but it remains a separate boot-time FDT hardening item.
 
-- host unit tests for valid and malformed FDT/IRQ graphs;
-- AArch32 kernel compilation with the fallible controller API;
-- target-gated tests for the ARMv7 GIC and generic timer decoder;
-- full production-loader QEMU boot with the existing userspace syscall/Proc lifecycle smoke;
-- a negative QEMU fixture proving that malformed IRQ metadata is rejected without reaching a kernel panic.
-
-The QEMU tests remain single-core. SMP interrupt routing and physical-board validation are separate evidence gates.
+SMP interrupt routing and physical Orange Pi validation remain separate evidence gates.
 
 ## 🌈 Completion rule
 
-Do not mark the whole IRQ path "panic-free" merely because `src/dtb/irqchip.rs` contains no explicit panic calls or because a normal QEMU boot passes. Close the audit only after the backend parser contract, all input-derived indices, adversarial fixtures and required CI jobs are covered.
+The ARMv7 IRQ implementation may be described as using a fallible parser path once its exact-commit CI is green. Do not call the entire IRQ subsystem, every architecture, or all boot-time FDT parsing panic-free until the adversarial fixtures, malformed-DTB QEMU gate and non-ARM backend migrations are complete.
