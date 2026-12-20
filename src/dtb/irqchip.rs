@@ -1,7 +1,7 @@
 use super::{FallibleFdt, Fdt};
 use super::irqgraph::{
     collect_nodes, first_compatible, irq_graph_error, node_phandle,
-    parse_controller_connections, IrqConnection,
+    parse_controller_connections, topological_order, IrqConnection,
 };
 pub use super::irqgraph::IrqCell;
 use crate::{
@@ -79,52 +79,6 @@ pub struct IrqDesc {
     pub handler: Option<Box<dyn InterruptHandler>>,
 }
 
-// Build a deterministic parent-before-child order. Each child is released only
-// after all of its distinct parent controllers have been initialized.
-fn topological_order(parent_indices: &[Vec<usize>]) -> Option<Vec<usize>> {
-    let count = parent_indices.len();
-    let mut indegree = Vec::with_capacity(count);
-    let mut children: Vec<Vec<usize>> = (0..count).map(|_| Vec::new()).collect();
-
-    for (child, parents) in parent_indices.iter().enumerate() {
-        let mut unique_parents = Vec::new();
-        for &parent in parents {
-            if parent >= count || parent == child {
-                return None;
-            }
-            if !unique_parents.contains(&parent) {
-                unique_parents.push(parent);
-                children.get_mut(parent)?.push(child);
-            }
-        }
-        indegree.push(unique_parents.len());
-    }
-
-    let mut queue = Vec::new();
-    for (index, degree) in indegree.iter().enumerate() {
-        if *degree == 0 {
-            queue.push(index);
-        }
-    }
-
-    let mut order = Vec::with_capacity(count);
-    let mut cursor = 0usize;
-    while cursor < queue.len() {
-        let current = queue[cursor];
-        order.push(current);
-        let current_children = children.get(current)?;
-        for &child in current_children {
-            let degree = indegree.get_mut(child)?;
-            *degree = degree.checked_sub(1)?;
-            if *degree == 0 {
-                queue.push(child);
-            }
-        }
-        cursor += 1;
-    }
-
-    (order.len() == count).then_some(order)
-}
 
 impl IrqChipList {
     fn init_inner1(&mut self, fdt: &FallibleFdt) -> Result<()> {
@@ -522,45 +476,9 @@ pub fn available_irqs_iter(_cpu_id: LogicalCpuId) -> impl Iterator<Item = u8> + 
 
 #[cfg(test)]
 mod tests {
-    use super::topological_order;
+    use super::IrqChipCore;
 
-    #[test]
-    fn parents_are_initialized_before_their_children() {
-        let parents = alloc::vec![alloc::vec![], alloc::vec![0], alloc::vec![1], alloc::vec![2]];
-        assert_eq!(topological_order(&parents), Some(alloc::vec![0, 1, 2, 3]));
-    }
-
-    #[test]
-    fn child_waits_for_all_distinct_parents() {
-        let parents = alloc::vec![alloc::vec![], alloc::vec![], alloc::vec![0, 1], alloc::vec![2]];
-        assert_eq!(topological_order(&parents), Some(alloc::vec![0, 1, 2, 3]));
-    }
-
-    #[test]
-    fn repeated_interrupts_from_one_parent_create_one_graph_edge() {
-        let parents = alloc::vec![alloc::vec![], alloc::vec![0, 0], alloc::vec![1]];
-        assert_eq!(topological_order(&parents), Some(alloc::vec![0, 1, 2]));
-    }
-
-    #[test]
-    fn rejects_parent_indices_outside_the_graph() {
-        let parents = alloc::vec![alloc::vec![2], alloc::vec![]];
-        assert_eq!(topological_order(&parents), None);
-    }
-
-    #[test]
-    fn rejects_self_parent_edges() {
-        let parents = alloc::vec![alloc::vec![0]];
-        assert_eq!(topological_order(&parents), None);
-    }
-
-    #[test]
-    fn rejects_cycles() {
-        let parents = alloc::vec![alloc::vec![1], alloc::vec![0]];
-        assert_eq!(topological_order(&parents), None);
-    }
-
-    #[test]
+#[test]
     fn runtime_irq_operations_reject_missing_or_invalid_controller_indices() {
         let mut core = super::IrqChipCore {
             irq_chip_list: super::IrqChipList {
@@ -585,4 +503,3 @@ mod tests {
         assert!(core.controller_mut(usize::MAX).is_none());
     }
 }
-
