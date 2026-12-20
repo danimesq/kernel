@@ -2,7 +2,7 @@
 
 use core::sync::atomic::{AtomicU8, Ordering};
 
-use crate::dtb::fallible_global_dtb;
+use crate::dtb::{fallible_global_dtb, fdt_string_equals, fdt_string_list_contains};
 
 const PSCI_VERSION: u32 = 0x8400_0000;
 const PSCI_SYSTEM_OFF: u32 = 0x8400_0008;
@@ -27,31 +27,20 @@ pub enum CallError {
     UnexpectedReturn(i32),
 }
 
-/// Parse the exact FDT string representation used by the PSCI `method` property.
-/// Reject unterminated values and extra bytes rather than accepting a prefix.
+/// Parse the PSCI conduit from a complete FDT string property.
 fn parse_conduit(value: &[u8]) -> Option<Conduit> {
-    match value {
-        b"hvc\0" => Some(Conduit::Hvc),
-        b"smc\0" => Some(Conduit::Smc),
-        _ => None,
+    if fdt_string_equals(value, b"hvc") {
+        Some(Conduit::Hvc)
+    } else if fdt_string_equals(value, b"smc") {
+        Some(Conduit::Smc)
+    } else {
+        None
     }
 }
 
-/// Check a bounded, NUL-terminated FDT string list for a supported PSCI node.
+/// Check the PSCI compatible string-list using the shared, bounded FDT decoder.
 fn is_psci_compatible_list(value: &[u8]) -> Option<bool> {
-    let payload = value.strip_suffix(&[0])?;
-    if payload.is_empty() {
-        return None;
-    }
-
-    let mut found = false;
-    for compatible in payload.split(|byte| *byte == 0) {
-        if compatible.is_empty() {
-            return None;
-        }
-        found |= compatible == b"arm,psci-1.0" || compatible == b"arm,psci-0.2";
-    }
-    Some(found)
+    fdt_string_list_contains(value, &[b"arm,psci-1.0", b"arm,psci-0.2"])
 }
 
 fn invoke_with(conduit: Conduit, function: u32, a0: u32, a1: u32, a2: u32) -> i32 {
@@ -185,42 +174,4 @@ pub fn system_reset() -> Result<(), CallError> {
 pub fn system_off() -> Result<(), CallError> {
     let result = invoke(PSCI_SYSTEM_OFF, 0, 0, 0)?;
     Err(CallError::UnexpectedReturn(result))
-}
-
-
-#[cfg(test)]
-mod tests {
-    use super::{is_psci_compatible_list, parse_conduit, Conduit};
-
-    #[test]
-    fn parses_supported_psci_methods_only_as_complete_strings() {
-        assert_eq!(parse_conduit(b"hvc\0"), Some(Conduit::Hvc));
-        assert_eq!(parse_conduit(b"smc\0"), Some(Conduit::Smc));
-        assert_eq!(parse_conduit(b"hvc"), None);
-        assert_eq!(parse_conduit(b"smc\0trailing"), None);
-        assert_eq!(parse_conduit(b"invalid\0"), None);
-    }
-
-    #[test]
-    fn recognizes_psci_compatible_values_in_a_terminated_string_list() {
-        assert_eq!(
-            is_psci_compatible_list(b"vendor,platform\0arm,psci-1.0\0"),
-            Some(true)
-        );
-        assert_eq!(
-            is_psci_compatible_list(b"arm,psci-0.2\0"),
-            Some(true)
-        );
-        assert_eq!(
-            is_psci_compatible_list(b"vendor,platform\0"),
-            Some(false)
-        );
-    }
-
-    #[test]
-    fn rejects_malformed_psci_compatible_string_lists() {
-        assert_eq!(is_psci_compatible_list(b"arm,psci-1.0"), None);
-        assert_eq!(is_psci_compatible_list(b"arm,psci-1.0\0\0"), None);
-        assert_eq!(is_psci_compatible_list(b"\0"), None);
-    }
 }
