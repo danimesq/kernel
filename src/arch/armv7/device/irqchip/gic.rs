@@ -207,20 +207,9 @@ impl GicV2 {
         }
 
         let node = gic_node.ok_or_else(|| Error::new(EINVAL))?;
-        let registers = node
-            .reg()
-            .map_err(|_| Error::new(EINVAL))?
-            .ok_or_else(|| Error::new(EINVAL))?;
-        let mut registers = registers.iter::<usize, usize>();
-
-        let distributor_entry = registers
-            .next()
-            .ok_or_else(|| Error::new(EINVAL))?
-            .map_err(|_| Error::new(EINVAL))?;
-        let cpu_interface_entry = registers
-            .next()
-            .ok_or_else(|| Error::new(EINVAL))?
-            .map_err(|_| Error::new(EINVAL))?;
+        let (distributor_entry, cpu_interface_entry) =
+            crate::dtb::first_two_fallible_reg_entries(&node)
+                .map_err(|_| Error::new(EINVAL))?;
 
         let distributor = translate_mmio_address_fallible(fdt, &node, &distributor_entry)
             .map_err(|_| Error::new(EINVAL))?
