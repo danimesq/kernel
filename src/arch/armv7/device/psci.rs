@@ -2,7 +2,7 @@
 
 use core::sync::atomic::{AtomicU8, Ordering};
 
-use crate::dtb::Fdt;
+use crate::dtb::{fallible_global_dtb, fdt_string_equals, fdt_string_list_contains};
 
 const PSCI_VERSION: u32 = 0x8400_0000;
 const PSCI_SYSTEM_OFF: u32 = 0x8400_0008;
@@ -25,6 +25,22 @@ pub enum CallError {
     Unavailable,
     Firmware(i32),
     UnexpectedReturn(i32),
+}
+
+/// Parse the PSCI conduit from a complete FDT string property.
+fn parse_conduit(value: &[u8]) -> Option<Conduit> {
+    if fdt_string_equals(value, b"hvc") {
+        Some(Conduit::Hvc)
+    } else if fdt_string_equals(value, b"smc") {
+        Some(Conduit::Smc)
+    } else {
+        None
+    }
+}
+
+/// Check the PSCI compatible string-list using the shared, bounded FDT decoder.
+fn is_psci_compatible_list(value: &[u8]) -> Option<bool> {
+    fdt_string_list_contains(value, &[b"arm,psci-1.0", b"arm,psci-0.2"])
 }
 
 fn invoke_with(conduit: Conduit, function: u32, a0: u32, a1: u32, a2: u32) -> i32 {
@@ -64,25 +80,75 @@ fn invoke(function: u32, a0: u32, a1: u32, a2: u32) -> Result<i32, CallError> {
     Ok(invoke_with(conduit, function, a0, a1, a2))
 }
 
-pub fn init(fdt: &Fdt<'_>) {
-    let Some(node) = fdt
-        .all_compatible(&["arm,psci-1.0", "arm,psci-0.2"])
-        .next()
-    else {
+pub fn init() {
+    let Some(Ok(fdt)) = fallible_global_dtb() else {
+        warn!("PSCI cannot access a valid NoPanic FDT; reset and power-off unavailable");
+        return;
+    };
+
+    let nodes = match fdt.all_nodes() {
+        Ok(nodes) => nodes,
+        Err(_) => {
+            warn!("PSCI cannot walk a malformed FDT node tree");
+            return;
+        }
+    };
+
+    let mut psci_node = None;
+    for entry in nodes {
+        let (_, node) = match entry {
+            Ok(entry) => entry,
+            Err(_) => {
+                warn!("PSCI discovery stopped at a malformed FDT node");
+                return;
+            }
+        };
+
+        let compatible = match node.raw_property("compatible") {
+            Ok(Some(property)) => property.value,
+            Ok(None) => continue,
+            Err(_) => {
+                warn!("PSCI discovery encountered a malformed compatible property");
+                return;
+            }
+        };
+        let is_psci = match is_psci_compatible_list(compatible) {
+            Some(matches) => matches,
+            None => {
+                warn!("PSCI discovery encountered an invalid compatible string list");
+                return;
+            }
+        };
+        if !is_psci {
+            continue;
+        }
+
+        if psci_node.is_some() {
+            warn!("multiple PSCI nodes found; reset and power-off unavailable");
+            return;
+        }
+        psci_node = Some(node);
+    }
+
+    let Some(node) = psci_node else {
         warn!("PSCI v0.2+ node not found; ARMv7 reset and power-off unavailable");
         return;
     };
 
-    let method = node
-        .raw_property("method")
-        .and_then(|property| property.as_value::<&str>().ok());
-    let conduit = match method {
-        Some("hvc") => Conduit::Hvc,
-        Some("smc") => Conduit::Smc,
-        _ => {
-            warn!("PSCI node has unsupported or missing method");
+    let method = match node.raw_property("method") {
+        Ok(Some(property)) => property.value,
+        Ok(None) => {
+            warn!("PSCI node has no method property");
             return;
         }
+        Err(_) => {
+            warn!("PSCI node has a malformed method property");
+            return;
+        }
+    };
+    let Some(conduit) = parse_conduit(method) else {
+        warn!("PSCI node has an unsupported or malformed method");
+        return;
     };
 
     let version = invoke_with(conduit, PSCI_VERSION, 0, 0, 0);

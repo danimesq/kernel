@@ -1,8 +1,10 @@
 # 🌈 ARMv7 M3: full Redox kernel boot on QEMU
 
-> Status: the single-core QEMU production handoff gate is verified; first userspace execution and physical-board validation remain open.
+> Status: the single-core QEMU production handoff and targeted ARMv7 userspace syscall/Proc lifecycle smoke are verified; a complete Redox userspace runtime, SMP and physical-board validation remain open.
 
-> **Verified update (2026-12-13):** M3's single-core QEMU production handoff gate has passed. Bootloader workflow [49064183863](https://github.com/danimesq/bootloader/actions/runs/49064183863) passed all seven jobs on bootloader HEAD `4d976f0ed3ebb24888f55403f362fb76c769ac31`; it builds the paired kernel branch and requires the real kernel's `ARMV7: KMAIN ENTERED` marker. Kernel HEAD `665cdd60182d0c820af3b9d9c5ef4c68b7791615` also passed its AArch32 build/ELF workflow [49065577582](https://github.com/danimesq/kernel/actions/runs/49065577582). The serial trace confirms TLBIALL completion, active kernel page tables, memory/per-CPU/allocator/logger/device initialization, kmain entry and scheduler entry. This remains QEMU `virt` evidence only. The 8-byte initfs fixture is not a valid bootstrap executable, so first userspace execution is a separate open gate. Orange Pi One/H3, SMP and physical-board support are not established by this milestone. Historical investigation steps below are retained as development history and are superseded where they describe the producer, QEMU handoff or kmain gate as still pending.
+> **Verified update (2026-12-15):** The production ARMv7 QEMU workflow [49550920303](https://github.com/danimesq/bootloader/actions/runs/49550920303) passed. Its full-kernel job [152564667990](https://github.com/danimesq/bootloader/actions/runs/49550920303/job/152564667990) built the production loader and real kernel ELF, assembled a dedicated ARM userspace fixture, packed it into an initfs, and booted it through RedoxFS on QEMU `virt`. The serial log confirms User Mode entry, `SYS_WRITE`, `SYS_FMAP`, writable userspace stack access, ProcScheme operations, three worker-context create/start/ForceKill/close cycles, final self-termination of the initial context, and physical allocator reclamation. This is a real, targeted userspace execution/lifecycle smoke, not merely a kernel marker.
+>
+> **Evidence boundary:** the userspace payload is the dedicated fixture in `tests/armv7-userspace-smoke.S`; it is not a normal Redox userspace distribution or a proof of relibc/application compatibility. The test is single-core QEMU only. H3/Orange Pi hardware, SMP-wide reclamation and physical-board support are not established. The 2026-12-13 paragraph below is historical and its statement that first userspace execution remained open was superseded by this 2026-12-15 result.
 
 ## 🌈 Context
 
@@ -250,7 +252,7 @@ The last active task was **instrumenting entry into `startup::kmain` on ARMv7**.
 - `src/log.rs::Writer::new` acquires the global log, graphical-debug display and architecture serial writer. The ARM writer uses `arch::device::serial::COM1`. Before adding early prints, verify that `COM1` has been initialized and that taking these locks is safe at that point. For milestones before normal logging is ready, prefer a small ARM early-console helper that writes directly to the already initialized serial device; do not accidentally deadlock by recursively entering the logger.
 - The current `println!` macro routes through the global `log::Writer`; it is not automatically safe at every point in `start`.
 
-The investigation and instrumentation described above have since progressed: the real kernel reaches `kmain` and the scheduler in the paired production QEMU test. The minimal initfs still lacks a valid bootstrap executable, so first userspace execution remains unproven.
+The investigation and instrumentation described above have since progressed: the real kernel reaches `kmain`, enters User Mode and executes the dedicated userspace fixture in the paired production QEMU test. The earlier 8-byte initfs fixture did not contain a valid bootstrap executable; the 2026-12-15 test replaced it with a purpose-built ARM ELF fixture. A complete Redox userspace environment and ordinary application/runtime compatibility remain unproven.
 
 ### Exact next implementation steps
 
@@ -277,7 +279,7 @@ Use distinct strings so CI can assert the exact progress boundary:
 - `ARMV7: BOOTSTRAP PROCESS RUNNABLE`
 - `ARMV7: USERMODE BOOTSTRAP ENTERED`
 
-A test that sees only the first few markers is useful diagnostic evidence, but it is not a successful M3 boot. The M3 full-kernel criterion remains the real kernel reaching `KMAIN ENTERED`; first userspace execution is a stronger subsequent milestone.
+A test that sees only the first few markers is useful diagnostic evidence, but it is not a successful M3 boot. The full-kernel criterion is the real kernel reaching `KMAIN ENTERED`; the stronger 2026-12-15 userspace smoke additionally verifies actual User Mode syscalls and Proc lifecycle behavior. A complete Redox userspace environment remains a subsequent milestone.
 
 ### Scope guard
 
@@ -285,7 +287,7 @@ Do not expand PR #7 into Rust compiler upstreaming, the `armv7-unknown-redox` us
 
 ## 🌈 Current evidence boundary
 
-Current evidence: the paired production QEMU test boots the real Redox kernel through `kstart`, `start`, `startup::kmain` and scheduler entry on single-core QEMU `virt`/Cortex-A7. It does **not** prove first userspace execution, H3 QEMU board support, Orange Pi One hardware boot, SMP, or SD/MMC operation.
+Current evidence: the paired production QEMU test boots the real Redox kernel through `kstart`, `start`, `startup::kmain` and scheduler entry, then executes a dedicated userspace ELF fixture on single-core QEMU `virt`/Cortex-A7. It proves selected User Mode syscalls, ProcScheme context lifecycle and allocator reclamation. It does **not** prove a complete Redox userspace distribution, general application/runtime compatibility, H3 QEMU board support, Orange Pi One hardware boot, SMP, or SD/MMC operation.
 
 
 ## 🌈 H3 is a separate, not-yet-passed kernel handoff

@@ -106,6 +106,10 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y nasm
 
+      - name: Run fallible IRQ graph adversarial tests
+        if: always()
+        run: cargo test --bin kernel --no-default-features irqgraph -- --test-threads=1 --nocapture
+
       - name: Run focused FD ownership regressions
         if: always()
         id: fd_ownership_tests

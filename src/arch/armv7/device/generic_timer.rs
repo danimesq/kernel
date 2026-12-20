@@ -5,7 +5,11 @@ use spin::Once;
 use crate::{
     arch::{device::irqchip, time},
     context::{self, timeout},
-    dtb::{get_interrupt, irqchip::IRQ_CHIP, Fdt},
+    dtb::{
+        fallible_global_dtb,
+        irqchip::{interrupt_specifier_fallible, IRQ_CHIP},
+        FallibleFdt, FallibleFdtNode,
+    },
     scheme::irq::irq_trigger,
     sync::CleanLockToken,
 };
@@ -33,34 +37,68 @@ pub(crate) fn ready() -> bool {
     TIMER.get().is_some()
 }
 
-pub unsafe fn init(fdt: &Fdt<'_>) {
+pub unsafe fn init() {
     let frequency = time::counter_frequency();
     if frequency == 0 {
         error!("ARM architected timer reports zero frequency");
         return;
     }
 
-    let Some(node) = fdt
-        .all_compatible(&["arm,armv7-timer", "arm,armv8-timer"])
-        .next()
-    else {
+    let Some(Ok(fdt)) = fallible_global_dtb() else {
+        error!("ARM architected timer cannot access a valid NoPanic FDT");
+        return;
+    };
+
+    let Ok(nodes) = fdt.all_nodes() else {
+        error!("ARM architected timer FDT node tree is malformed");
+        return;
+    };
+    let mut timer_node: Option<FallibleFdtNode<'_>> = None;
+    for entry in nodes {
+        let Ok((_, node)) = entry else {
+            error!("ARM architected timer FDT node tree is malformed");
+            return;
+        };
+        let Ok(Some(compatible)) = node.raw_property("compatible") else {
+            continue;
+        };
+        if compatible.value.last() != Some(&0) {
+            continue;
+        }
+        let is_timer = compatible.value.split(|byte| *byte == 0).any(|entry| {
+            entry == b"arm,armv7-timer" || entry == b"arm,armv8-timer"
+        });
+        if is_timer {
+            timer_node = Some(node);
+            break;
+        }
+    }
+    let Some(node) = timer_node else {
         warn!("ARM architected timer not found in device tree");
         return;
     };
 
     // The non-secure physical timer is interrupt index 1 in the ARM timer
-    // binding. Do not silently choose the secure or virtual timer.
-    let Some(interrupt) = get_interrupt(fdt, &node, 1) else {
-        error!("ARM architected timer has no non-secure physical interrupt");
+    // binding. Decode it with the same FallibleFdt rules as the IRQ graph.
+    let Ok((parent_phandle, interrupt)) =
+        interrupt_specifier_fallible(&fdt, node, 1)
+    else {
+        error!("ARM architected timer has no valid non-secure physical interrupt");
         return;
     };
-    let Some(ic_index) = irqchip::ic_for_chip(fdt, &node) else {
+    let Some(ic_index) = (unsafe { IRQ_CHIP.phandle_to_ic_idx(parent_phandle) }) else {
         error!("failed to find the ARM timer interrupt parent");
         return;
     };
-    let Ok(virq) = (unsafe {
-        IRQ_CHIP.irq_chip_list.chips[ic_index].ic.irq_xlate(interrupt)
-    }) else {
+    let virq_result = unsafe {
+        IRQ_CHIP
+            .irq_chip_list
+            .chips
+            .get(ic_index)
+            .ok_or_else(|| Error::new(EINVAL))
+            .and_then(|controller| controller.ic.irq_xlate(interrupt))
+    };
+    let Ok(virq) = virq_result else {
         error!("failed to translate ARM architected timer interrupt");
         return;
     };

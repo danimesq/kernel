@@ -54,10 +54,21 @@ pub(crate) fn acknowledge_root() -> (u32, u32, Option<usize>) {
     }
 
     unsafe {
-        let index = super::ROOT_IC_IDX.load(core::sync::atomic::Ordering::Acquire);
-        let controller = &mut IRQ_CHIP.irq_chip_list.chips[index].ic;
-        let raw = controller.irq_ack();
-        (raw, raw, controller.irq_to_virq(raw))
+        use core::sync::atomic::Ordering;
+
+        if super::ROOT_IC_IDX_IS_SET.load(Ordering::Acquire) == 0 {
+            // Treat a missing root controller as a spurious interrupt. There
+            // is no valid controller from which an acknowledge value can be read.
+            return (1023, 1023, None);
+        }
+
+        let index = super::ROOT_IC_IDX.load(Ordering::Acquire);
+        let Some(controller) = IRQ_CHIP.irq_chip_list.chips.get_mut(index) else {
+            super::ROOT_IC_IDX_IS_SET.store(0, Ordering::Release);
+            return (1023, 1023, None);
+        };
+        let raw = controller.ic.irq_ack();
+        (raw, raw, controller.ic.irq_to_virq(raw))
     }
 }
 
@@ -66,8 +77,18 @@ pub(crate) fn end_root(raw_iar: u32) {
         return;
     }
     unsafe {
-        let index = super::ROOT_IC_IDX.load(core::sync::atomic::Ordering::Acquire);
-        IRQ_CHIP.irq_chip_list.chips[index].ic.irq_eoi(raw_iar);
+        use core::sync::atomic::Ordering;
+
+        if super::ROOT_IC_IDX_IS_SET.load(Ordering::Acquire) == 0 {
+            return;
+        }
+
+        let index = super::ROOT_IC_IDX.load(Ordering::Acquire);
+        let Some(controller) = IRQ_CHIP.irq_chip_list.chips.get_mut(index) else {
+            super::ROOT_IC_IDX_IS_SET.store(0, Ordering::Release);
+            return;
+        };
+        controller.ic.irq_eoi(raw_iar);
     }
 }
 

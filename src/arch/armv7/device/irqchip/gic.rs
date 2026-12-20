@@ -8,7 +8,7 @@ use core::{
 use crate::{
     dtb::{
         irqchip::{InterruptController, InterruptHandler, IrqCell, IrqDesc},
-        translate_mmio_address, Fdt,
+        translate_armv7_mmio_address_fallible, FallibleFdt, FallibleFdtNode, Fdt,
     },
     sync::CleanLockToken,
 };
@@ -179,45 +179,56 @@ impl GicV2 {
         Self { irq_range: (0, 0) }
     }
 
-    fn parse(fdt: &Fdt<'_>) -> Result<(usize, usize)> {
-        let node = fdt
-            .all_nodes()
-            .find_map(|(_, node)| {
-                let compatible = crate::dtb::raw_property_value(&node, "compatible")?;
-                if compatible.last() != Some(&0) {
-                    return None;
-                }
+    fn parse_fallible(fdt: &FallibleFdt<'_>) -> Result<(usize, usize)> {
+        let nodes = fdt.all_nodes().map_err(|_| Error::new(EINVAL))?;
+        let mut gic_node: Option<FallibleFdtNode<'_>> = None;
 
-                compatible
-                    .split(|byte| *byte == 0)
-                    .any(|entry| {
-                        entry == b"arm,cortex-a15-gic"
-                            || entry == b"arm,gic-400"
-                            || entry == b"arm,arm11mp-gic"
-                    })
-                    .then_some(node)
-            })
-            .ok_or_else(|| Error::new(EINVAL))?;
-        let registers = node
-            .fallible()
-            .reg()
-            .map_err(|_| Error::new(EINVAL))?
-            .ok_or_else(|| Error::new(EINVAL))?;
-        let mut registers = registers.iter::<usize, usize>();
-        let distributor = registers
-            .next()
-            .and_then(|entry| entry.ok())
-            .and_then(|entry| translate_mmio_address(fdt, &node, &entry))
-            .ok_or_else(|| Error::new(EINVAL))?;
-        let cpu_interface = registers
-            .next()
-            .and_then(|entry| entry.ok())
-            .and_then(|entry| translate_mmio_address(fdt, &node, &entry))
-            .ok_or_else(|| Error::new(EINVAL))?;
-        Ok((
-            crate::PHYS_OFFSET + distributor,
-            crate::PHYS_OFFSET + cpu_interface,
-        ))
+        for entry in nodes {
+            let (_, node) = entry.map_err(|_| Error::new(EINVAL))?;
+            let Some(compatible) = node
+                .raw_property("compatible")
+                .map_err(|_| Error::new(EINVAL))?
+            else {
+                continue;
+            };
+            if compatible.value.last() != Some(&0) {
+                continue;
+            }
+
+            let is_gic = compatible.value.split(|byte| *byte == 0).any(|entry| {
+                entry == b"arm,cortex-a15-gic"
+                    || entry == b"arm,gic-400"
+                    || entry == b"arm,arm11mp-gic"
+            });
+            if is_gic {
+                gic_node = Some(node);
+                break;
+            }
+        }
+
+        let node = gic_node.ok_or_else(|| Error::new(EINVAL))?;
+        let (distributor_entry, cpu_interface_entry) =
+            crate::dtb::first_two_fallible_reg_entries(&node)
+                .map_err(|_| Error::new(EINVAL))?;
+
+        let distributor = translate_armv7_mmio_address_fallible(
+            fdt,
+            &node,
+            &distributor_entry,
+            crate::PHYS_OFFSET,
+        )
+        .map_err(|_| Error::new(EINVAL))?
+        .ok_or_else(|| Error::new(EINVAL))?;
+        let cpu_interface = translate_armv7_mmio_address_fallible(
+            fdt,
+            &node,
+            &cpu_interface_entry,
+            crate::PHYS_OFFSET,
+        )
+        .map_err(|_| Error::new(EINVAL))?
+        .ok_or_else(|| Error::new(EINVAL))?;
+
+        Ok((distributor, cpu_interface))
     }
 }
 
@@ -228,13 +239,25 @@ impl InterruptHandler for GicV2 {
 impl InterruptController for GicV2 {
     fn irq_init(
         &mut self,
-        fdt_opt: Option<&Fdt>,
+        _fdt_opt: Option<&Fdt>,
+        _irq_desc: &mut [IrqDesc; 1024],
+        _ic_idx: usize,
+        _irq_idx: &mut usize,
+    ) -> Result<()> {
+        // The ARMv7 path must never initialize the GIC through the legacy
+        // panic-mode parser hook.
+        Err(Error::new(EINVAL))
+    }
+
+    fn irq_init_fallible(
+        &mut self,
+        fdt_opt: Option<&FallibleFdt>,
         irq_desc: &mut [IrqDesc; 1024],
         ic_idx: usize,
         irq_idx: &mut usize,
     ) -> Result<()> {
         let fdt = fdt_opt.ok_or_else(|| Error::new(EINVAL))?;
-        let (distributor, cpu_interface) = Self::parse(fdt)?;
+        let (distributor, cpu_interface) = Self::parse_fallible(fdt)?;
 
         GICD_BASE.store(distributor, Ordering::Release);
         GICC_BASE.store(cpu_interface, Ordering::Release);
@@ -264,18 +287,27 @@ impl InterruptController for GicV2 {
         write32(distributor, GICD_CTLR, 0x3);
 
         let start = *irq_idx;
-        let count = irq_count as usize;
-        for hwirq in 0..count {
-            if start + hwirq >= irq_desc.len() {
-                break;
-            }
-            irq_desc[start + hwirq].basic.ic_idx = ic_idx;
-            irq_desc[start + hwirq].basic.ic_irq = hwirq as u32;
-            irq_desc[start + hwirq].basic.used = true;
+        if start > irq_desc.len() {
+            return Err(Error::new(EINVAL));
         }
-        self.irq_range = (start, (start + count).min(irq_desc.len()));
+        let count = (irq_count as usize).min(irq_desc.len() - start);
+        let end = start
+            .checked_add(count)
+            .ok_or_else(|| Error::new(EINVAL))?;
+        for hwirq in 0..count {
+            let virq = start
+                .checked_add(hwirq)
+                .ok_or_else(|| Error::new(EINVAL))?;
+            let desc = irq_desc
+                .get_mut(virq)
+                .ok_or_else(|| Error::new(EINVAL))?;
+            desc.basic.ic_idx = ic_idx;
+            desc.basic.ic_irq = hwirq as u32;
+            desc.basic.used = true;
+        }
+        self.irq_range = (start, end);
         IRQ_BASE.store(start, Ordering::Release);
-        *irq_idx = self.irq_range.1;
+        *irq_idx = end;
 
         init_current_cpu()?;
         info!(
@@ -330,6 +362,9 @@ impl InterruptController for GicV2 {
             _ => return Err(Error::new(EINVAL)),
         };
         let distributor = GICD_BASE.load(Ordering::Acquire);
+        if distributor == 0 {
+            return Err(Error::new(EINVAL));
+        }
         let offset = GICD_ICFGR + (hwirq / 16) * 4;
         let shift = (hwirq % 16) * 2;
         let mut value = read32(distributor, offset);
@@ -351,13 +386,22 @@ impl InterruptController for GicV2 {
         if hwirq >= IRQ_COUNT.load(Ordering::Acquire) as u32 {
             return Err(Error::new(EINVAL));
         }
-        Ok(self.irq_range.0 + hwirq as usize)
+        self.irq_range
+            .0
+            .checked_add(hwirq as usize)
+            .filter(|virq| *virq < self.irq_range.1)
+            .ok_or_else(|| Error::new(EINVAL))
     }
 
     fn irq_to_virq(&self, hwirq: u32) -> Option<usize> {
         let hwirq = hwirq & 0x3FF;
-        (hwirq < IRQ_COUNT.load(Ordering::Acquire) as u32)
-            .then_some(self.irq_range.0 + hwirq as usize)
+        if hwirq >= IRQ_COUNT.load(Ordering::Acquire) as u32 {
+            return None;
+        }
+        self.irq_range
+            .0
+            .checked_add(hwirq as usize)
+            .filter(|virq| *virq < self.irq_range.1)
     }
 }
 
@@ -371,6 +415,16 @@ impl InterruptController for Null {
     fn irq_init(
         &mut self,
         _fdt_opt: Option<&Fdt>,
+        _irq_desc: &mut [IrqDesc; 1024],
+        _ic_idx: usize,
+        _irq_idx: &mut usize,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    fn irq_init_fallible(
+        &mut self,
+        _fdt_opt: Option<&FallibleFdt>,
         _irq_desc: &mut [IrqDesc; 1024],
         _ic_idx: usize,
         _irq_idx: &mut usize,

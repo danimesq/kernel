@@ -1,9 +1,11 @@
 #[cfg(dtb)]
 pub mod irqchip;
+#[cfg(any(dtb, test))]
+pub mod irqgraph;
 pub mod serial;
 
 #[cfg(dtb)]
-use crate::dtb::irqchip::IrqCell;
+use crate::dtb::irqgraph::IrqCell;
 use crate::startup::memory::{register_memory_region, BootloaderMemoryKind};
 use core::slice;
 use fdt::{
@@ -609,6 +611,230 @@ pub fn get_mmio_address(
     Some(mapped_addr)
 }
 
+/// Translate an MMIO range and convert its physical address into the ARMv7
+/// direct-map virtual address using the target's 32-bit address ceiling.
+///
+/// The explicit ceiling matters in host tests: a 64-bit test process must not
+/// accidentally accept a virtual range that would wrap on AArch32.
+pub(crate) fn translate_armv7_mmio_address_fallible(
+    fdt: &FallibleFdt<'_>,
+    device: &FallibleFdtNode<'_>,
+    region: &RegEntry<usize, usize>,
+    phys_offset: usize,
+) -> Result<Option<usize>, FdtError> {
+    let Some(physical_address) = translate_mmio_address_fallible(fdt, device, region)? else {
+        return Ok(None);
+    };
+
+    let last_offset = region
+        .len
+        .checked_sub(1)
+        .ok_or(FdtError::InvalidPropertyValue)?;
+    let virtual_address = phys_offset
+        .checked_add(physical_address)
+        .filter(|address| *address <= u32::MAX as usize)
+        .ok_or(FdtError::InvalidPropertyValue)?;
+    virtual_address
+        .checked_add(last_offset)
+        .filter(|address| *address <= u32::MAX as usize)
+        .ok_or(FdtError::InvalidPropertyValue)?;
+
+    Ok(Some(virtual_address))
+}
+
+/// Translate an MMIO range using only the NoPanic FDT parser.
+///
+/// Unlike the legacy helper, every node walk, property read and range decode
+/// returns an error instead of entering the FDT crate's panic mode.
+pub(crate) fn translate_mmio_address_fallible(
+    fdt: &FallibleFdt<'_>,
+    device: &FallibleFdtNode<'_>,
+    region: &RegEntry<usize, usize>,
+) -> Result<Option<usize>, FdtError> {
+    fn translate_bus(
+        bus: FallibleFdtNode<'_>,
+        address: usize,
+        size: usize,
+    ) -> Result<Option<usize>, FdtError> {
+        // Validate the complete raw property before using RangesIter. The
+        // pinned fdt crate stops iteration at an incomplete trailing record,
+        // which could otherwise make malformed input look like a shorter,
+        // valid ranges table.
+        let Some(raw_ranges) = bus.raw_property("ranges")? else {
+            return Ok(None);
+        };
+        let child_cells = bus.property::<CellSizes>()?.unwrap_or_default();
+        let parent = bus.parent().ok_or(FdtError::MissingParent)?;
+        let parent_address_cells = parent
+            .property::<AddressCells>()?
+            .unwrap_or_default()
+            .0;
+        let cells_per_entry = child_cells
+            .address_cells
+            .checked_add(parent_address_cells)
+            .and_then(|cells| cells.checked_add(child_cells.size_cells))
+            .ok_or(FdtError::InvalidPropertyValue)?;
+        let bytes_per_entry = cells_per_entry
+            .checked_mul(4)
+            .filter(|bytes| *bytes != 0)
+            .ok_or(FdtError::InvalidPropertyValue)?;
+        if raw_ranges.value.len() % bytes_per_entry != 0 {
+            return Err(FdtError::InvalidPropertyValue);
+        }
+
+        let ranges = bus
+            .ranges()?
+            .ok_or(FdtError::InvalidPropertyValue)?;
+        let size_last_offset = size
+            .checked_sub(1)
+            .ok_or(FdtError::InvalidPropertyValue)?;
+
+        let mut saw_range = false;
+        for range in ranges.iter::<usize, usize, usize>() {
+            saw_range = true;
+            let range = range.map_err(|_| FdtError::CollectCellsError)?;
+            let range_last_offset = range
+                .len
+                .checked_sub(1)
+                .ok_or(FdtError::InvalidPropertyValue)?;
+
+            // Reject address windows whose inclusive end cannot be represented.
+            range
+                .child_bus_address
+                .checked_add(range_last_offset)
+                .ok_or(FdtError::InvalidPropertyValue)?;
+            range
+                .parent_bus_address
+                .checked_add(range_last_offset)
+                .ok_or(FdtError::InvalidPropertyValue)?;
+
+            let Some(offset) = address.checked_sub(range.child_bus_address) else {
+                continue;
+            };
+            if offset > range_last_offset
+                || size_last_offset > range_last_offset - offset
+            {
+                continue;
+            }
+
+            let translated = range
+                .parent_bus_address
+                .checked_add(offset)
+                .ok_or(FdtError::InvalidPropertyValue)?;
+            translated
+                .checked_add(size_last_offset)
+                .ok_or(FdtError::InvalidPropertyValue)?;
+            return Ok(Some(translated));
+        }
+
+        // An explicitly empty ranges property means identity translation.
+        if !saw_range {
+            address
+                .checked_add(size_last_offset)
+                .ok_or(FdtError::InvalidPropertyValue)?;
+            return Ok(Some(address));
+        }
+        Ok(None)
+    }
+
+    fn translate_subtree(
+        bus_or_device: FallibleFdtNode<'_>,
+        target: FallibleFdtNode<'_>,
+        address: usize,
+        size: usize,
+    ) -> Result<Option<usize>, FdtError> {
+        if bus_or_device.id() == target.id() {
+            return Ok(Some(address));
+        }
+
+        let children = bus_or_device.children()?;
+        for child in children.iter() {
+            let child = child?;
+            if let Some(child_address) =
+                translate_subtree(child, target, address, size)?
+            {
+                return translate_bus(bus_or_device, child_address, size);
+            }
+        }
+        Ok(None)
+    }
+
+    let size_last_offset = region
+        .len
+        .checked_sub(1)
+        .ok_or(FdtError::InvalidPropertyValue)?;
+    region
+        .address
+        .checked_add(size_last_offset)
+        .ok_or(FdtError::InvalidPropertyValue)?;
+
+    let root = fdt
+        .find_node("/")?
+        .ok_or(FdtError::MissingRequiredNode("/"))?;
+
+    for child in root.children()?.iter() {
+        let child = child?;
+        if let Some(address) =
+            translate_subtree(child, *device, region.address, region.len)?
+        {
+            address
+                .checked_add(region.len.saturating_sub(1))
+                .ok_or(FdtError::InvalidPropertyValue)?;
+            return Ok(Some(address));
+        }
+    }
+
+    Ok(None)
+}
+
+/// Read the first two register regions from a node using only fallible FDT decoding.
+///
+/// GICv2 needs at least the distributor and CPU-interface regions. Keep this
+/// parser helper free of MMIO access so valid and malformed `reg` layouts can
+/// be exercised by host tests.
+pub(crate) fn first_two_fallible_reg_entries(
+    node: &FallibleFdtNode<'_>,
+) -> Result<(RegEntry<usize, usize>, RegEntry<usize, usize>), FdtError> {
+    let registers = node
+        .reg()?
+        .ok_or(FdtError::InvalidPropertyValue)?;
+    let mut registers = registers.iter::<usize, usize>();
+
+    let distributor = registers
+        .next()
+        .ok_or(FdtError::InvalidPropertyValue)??;
+    let cpu_interface = registers
+        .next()
+        .ok_or(FdtError::InvalidPropertyValue)??;
+
+    Ok((distributor, cpu_interface))
+}
+
+/// Compare one complete, NUL-terminated FDT string property with an expected value.
+pub(crate) fn fdt_string_equals(value: &[u8], expected: &[u8]) -> bool {
+    value.strip_suffix(&[0]) == Some(expected)
+}
+
+/// Search a bounded, NUL-terminated FDT string list.
+///
+/// Returns `None` for an empty, unterminated or internally empty list so callers
+/// can reject malformed input instead of accepting a valid-looking prefix.
+pub(crate) fn fdt_string_list_contains(value: &[u8], expected: &[&[u8]]) -> Option<bool> {
+    let payload = value.strip_suffix(&[0])?;
+    if payload.is_empty() {
+        return None;
+    }
+
+    let mut found = false;
+    for entry in payload.split(|byte| *byte == 0) {
+        if entry.is_empty() {
+            return None;
+        }
+        found |= expected.contains(&entry);
+    }
+    Some(found)
+}
+
 /// Read a raw FDT property through the parser's fallible mode. This avoids
 /// routing malformed property data through the repository's panic-mode alias.
 pub(crate) fn fallible_raw_property_value<'a>(
@@ -745,36 +971,6 @@ pub(crate) fn interrupt_parent_phandle<'a>(
 }
 
 #[cfg(dtb)]
-pub(crate) fn decode_legacy_interrupt(bytes: &[u8], cells: usize, idx: usize) -> Option<IrqCell> {
-    if !(1..=3).contains(&cells) {
-        return None;
-    }
-    let specifier_size = cells.checked_mul(core::mem::size_of::<u32>())?;
-    if bytes.len() % specifier_size != 0 {
-        return None;
-    }
-
-    let start = idx.checked_mul(specifier_size)?;
-    let specifier = bytes.get(start..start.checked_add(specifier_size)?)?;
-    let read_cell = |cell: usize| {
-        let offset = cell.checked_mul(4)?;
-        let bytes: [u8; 4] = specifier.get(offset..offset.checked_add(4)?)?.try_into().ok()?;
-        Some(u32::from_be_bytes(bytes))
-    };
-
-    match cells {
-        1 => Some(IrqCell::L1(read_cell(0)?)),
-        2 => Some(IrqCell::L2(read_cell(0)?, read_cell(1)?)),
-        3 => Some(IrqCell::L3(
-            read_cell(0)?,
-            read_cell(1)?,
-            read_cell(2)?,
-        )),
-        _ => None,
-    }
-}
-
-#[cfg(dtb)]
 pub fn get_interrupt<'a>(fdt: &Fdt<'a>, node: &FdtNode<'a>, idx: usize) -> Option<IrqCell> {
     // interrupts-extended has its own per-entry phandles and takes precedence
     // over the legacy property. This ARMv7 timer path does not decode it yet.
@@ -790,7 +986,7 @@ pub fn get_interrupt<'a>(fdt: &Fdt<'a>, node: &FdtNode<'a>, idx: usize) -> Optio
         return None;
     }
     let cells = usize::try_from(raw_u32_property(&parent, "#interrupt-cells")?).ok()?;
-    decode_legacy_interrupt(interrupts, cells, idx)
+    irqgraph::decode_legacy_interrupt(interrupts, cells, idx)
 }
 
 pub fn diag_uart_node<'a>(dtb: &Fdt<'a>) -> Option<FdtNode<'a>> {
@@ -839,8 +1035,10 @@ pub fn fill_env_data(dt: &Fdt, env_base: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::{
-        explicit_cell_sizes, translate_mmio_address, visit_fdt_memory_reservations,
-        visit_fixed_reserved_memory_ranges, Fdt,
+        explicit_cell_sizes, translate_armv7_mmio_address_fallible, translate_mmio_address,
+        translate_mmio_address_fallible, visit_fdt_memory_reservations,
+        visit_fixed_reserved_memory_ranges, FallibleFdt, Fdt,
+        FdtError,
     };
 
     #[cfg(dtb)]
@@ -860,11 +1058,181 @@ mod tests {
                 .unwrap()
             }
         }
+
+        fn fallible_fdt(&self) -> FallibleFdt<'_> {
+            unsafe {
+                let data = core::slice::from_raw_parts(
+                    (&raw const self.0) as *const u32,
+                    N.div_ceil(4), // Keep the same aligned fixture representation as fdt().
+                );
+                fdt::Fdt::new_fallible(data).unwrap()
+            }
+        }
     }
 
     static MMIO_DTB: &AlignedDtb<1190> = &AlignedDtb(*include_bytes!("testdata/mmio.dtb"));
     static INVALID_RESERVED_MEMORY_DTB: &AlignedDtb<302> =
         &AlignedDtb(*include_bytes!("testdata/invalid-reserved-memory.dtb"));
+
+    // Build a small real FDT blob around a GICv2 node. Keeping the fixture
+    // synthetic makes it possible to corrupt exact property byte lengths while
+    // still exercising the production FallibleFdt helpers.
+    fn append_be32(bytes: &mut Vec<u8>, value: u32) {
+        bytes.extend_from_slice(&value.to_be_bytes());
+    }
+
+    fn align_fdt_block(bytes: &mut Vec<u8>) {
+        while bytes.len() % 4 != 0 {
+            bytes.push(0);
+        }
+    }
+
+    fn append_node_start(structure: &mut Vec<u8>, name: &str) {
+        append_be32(structure, 1); // FDT_BEGIN_NODE
+        structure.extend_from_slice(name.as_bytes());
+        structure.push(0);
+        align_fdt_block(structure);
+    }
+
+    fn append_node_end(structure: &mut Vec<u8>) {
+        append_be32(structure, 2); // FDT_END_NODE
+    }
+
+    fn append_property(
+        structure: &mut Vec<u8>,
+        strings: &mut Vec<u8>,
+        name: &str,
+        value: &[u8],
+    ) {
+        let mut nul_name = name.as_bytes().to_vec();
+        nul_name.push(0);
+        let name_offset = strings
+            .windows(nul_name.len())
+            .position(|candidate| candidate == nul_name)
+            .map(|offset| offset as u32)
+            .unwrap_or_else(|| {
+                let offset = strings.len() as u32;
+                strings.extend_from_slice(&nul_name);
+                offset
+            });
+
+        append_be32(structure, 3); // FDT_PROP
+        append_be32(structure, value.len() as u32);
+        append_be32(structure, name_offset);
+        structure.extend_from_slice(value);
+        align_fdt_block(structure);
+    }
+
+    fn encode_cells(cells: &[u32]) -> Vec<u8> {
+        cells.iter().flat_map(|cell| cell.to_be_bytes()).collect()
+    }
+
+    fn synthetic_gic_words(reg: &[u8], ranges: &[u8]) -> Vec<u32> {
+        let mut structure = Vec::new();
+        let mut strings = Vec::new();
+
+        append_node_start(&mut structure, "");
+        append_property(
+            &mut structure,
+            &mut strings,
+            "#address-cells",
+            &encode_cells(&[2]),
+        );
+        append_property(
+            &mut structure,
+            &mut strings,
+            "#size-cells",
+            &encode_cells(&[2]),
+        );
+
+        append_node_start(&mut structure, "soc");
+        append_property(
+            &mut structure,
+            &mut strings,
+            "#address-cells",
+            &encode_cells(&[2]),
+        );
+        append_property(
+            &mut structure,
+            &mut strings,
+            "#size-cells",
+            &encode_cells(&[2]),
+        );
+        append_property(&mut structure, &mut strings, "ranges", ranges);
+
+        append_node_start(&mut structure, "interrupt-controller@8000000");
+        append_property(
+            &mut structure,
+            &mut strings,
+            "compatible",
+            b"arm,gic-400\\0",
+        );
+        append_property(
+            &mut structure,
+            &mut strings,
+            "interrupt-controller",
+            &[],
+        );
+        append_property(
+            &mut structure,
+            &mut strings,
+            "#interrupt-cells",
+            &encode_cells(&[3]),
+        );
+        append_property(&mut structure, &mut strings, "reg", reg);
+        append_node_end(&mut structure); // GIC node
+        append_node_end(&mut structure); // soc
+        append_node_end(&mut structure); // root
+        append_be32(&mut structure, 9); // FDT_END
+
+        const HEADER_SIZE: usize = 40;
+        const RESERVE_MAP_SIZE: usize = 16;
+        let structure_offset = HEADER_SIZE + RESERVE_MAP_SIZE;
+        let strings_offset = structure_offset + structure.len();
+        let total_size = strings_offset + strings.len();
+
+        let mut blob = Vec::with_capacity(total_size);
+        for field in [
+            0xD00D_FEED,
+            total_size as u32,
+            structure_offset as u32,
+            strings_offset as u32,
+            HEADER_SIZE as u32,
+            17,
+            16,
+            0,
+            strings.len() as u32,
+            structure.len() as u32,
+        ] {
+            append_be32(&mut blob, field);
+        }
+        blob.extend_from_slice(&[0; RESERVE_MAP_SIZE]);
+        blob.extend_from_slice(&structure);
+        blob.extend_from_slice(&strings);
+
+        blob.chunks(4)
+            .map(|chunk| {
+                let mut word = [0; 4];
+                word[..chunk.len()].copy_from_slice(chunk);
+                u32::from_ne_bytes(word)
+            })
+            .collect()
+    }
+
+    fn synthetic_gic_reg() -> Vec<u8> {
+        encode_cells(&[
+            0, 0x0800_0000, 0, 0x0001_0000,
+            0, 0x0801_0000, 0, 0x0001_0000,
+        ])
+    }
+
+    fn synthetic_gic_ranges() -> Vec<u8> {
+        encode_cells(&[
+            0, 0x0800_0000,
+            0, 0x0800_0000,
+            0, 0x0010_0000,
+        ])
+    }
 
     fn translated(path: &str) -> Option<usize> {
         let fdt = MMIO_DTB.fdt();
@@ -879,41 +1247,319 @@ mod tests {
         translate_mmio_address(&fdt, &node, &region)
     }
 
-    #[cfg(dtb)]
+    fn fallible_translated(path: &str) -> Result<Option<usize>, FdtError> {
+        let fdt = MMIO_DTB.fallible_fdt();
+        let node = fdt
+            .find_node(path)?
+            .ok_or(FdtError::MissingRequiredNode("MMIO test device"))?;
+        let regions = node
+            .reg()?
+            .ok_or(FdtError::MissingRequiredNode("reg"))?;
+        let region = regions
+            .iter::<usize, usize>()
+            .next()
+            .ok_or(FdtError::InvalidPropertyValue)??;
+        translate_mmio_address_fallible(&fdt, &node, &region)
+    }
+
     #[test]
-    fn decodes_legacy_interrupt_specifiers_with_one_two_and_three_cells() {
+    fn decodes_the_first_two_register_regions_from_fallible_fdt() {
+        use super::first_two_fallible_reg_entries;
+
+        let fdt = MMIO_DTB.fallible_fdt();
+        let node = fdt
+            .find_node("/reserved-memory/buffers@3000")
+            .unwrap()
+            .unwrap();
+        let (distributor, cpu_interface) =
+            first_two_fallible_reg_entries(&node).unwrap();
+
+        assert_eq!(distributor.address, 0x3000);
+        assert_eq!(distributor.len, 0x80);
+        assert_eq!(cpu_interface.address, 0x4000);
+        assert_eq!(cpu_interface.len, 0x40);
+    }
+
+    #[test]
+    fn rejects_missing_or_incomplete_fallible_reg_regions() {
+        use super::first_two_fallible_reg_entries;
+
+        let fdt = MMIO_DTB.fallible_fdt();
+
+        let root = fdt.find_node("/").unwrap().unwrap();
+        assert!(matches!(
+            first_two_fallible_reg_entries(&root),
+            Err(super::FdtError::InvalidPropertyValue)
+        ));
+
+        let single_region = fdt
+            .find_node("/soc/bus@1000/serial@200")
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            first_two_fallible_reg_entries(&single_region),
+            Err(super::FdtError::InvalidPropertyValue)
+        ));
+    }
+
+    #[test]
+    fn synthetic_gic_fixture_decodes_and_translates_both_register_windows() {
+        use super::first_two_fallible_reg_entries;
+
+        let words = synthetic_gic_words(&synthetic_gic_reg(), &synthetic_gic_ranges());
+        let fdt = fdt::Fdt::new_fallible(&words).unwrap();
+        let node = fdt
+            .find_node("/soc/interrupt-controller@8000000")
+            .unwrap()
+            .unwrap();
+        let (distributor, cpu_interface) =
+            first_two_fallible_reg_entries(&node).unwrap();
+
+        assert_eq!(distributor.address, 0x0800_0000);
+        assert_eq!(distributor.len, 0x1_0000);
+        assert_eq!(cpu_interface.address, 0x0801_0000);
+        assert_eq!(cpu_interface.len, 0x1_0000);
         assert_eq!(
-            decode_legacy_interrupt(&[0, 0, 0, 5], 1, 0),
-            Some(super::IrqCell::L1(5))
+            translate_mmio_address_fallible(&fdt, &node, &distributor).unwrap(),
+            Some(0x0800_0000)
         );
         assert_eq!(
-            decode_legacy_interrupt(&[0, 0, 0, 5, 0, 0, 0, 4], 2, 0),
-            Some(super::IrqCell::L2(5, 4))
-        );
-        assert_eq!(
-            decode_legacy_interrupt(
-                &[0, 0, 0, 0, 0, 0, 0, 9, 0, 0, 0, 4],
-                3,
-                0
-            ),
-            Some(super::IrqCell::L3(0, 9, 4))
+            translate_mmio_address_fallible(&fdt, &node, &cpu_interface).unwrap(),
+            Some(0x0801_0000)
         );
     }
 
-    #[cfg(dtb)]
     #[test]
-    fn rejects_unsupported_or_truncated_interrupt_specifiers() {
-        assert_eq!(decode_legacy_interrupt(&[], 0, 0), None);
-        assert_eq!(decode_legacy_interrupt(&[0; 16], 4, 0), None);
-        assert_eq!(decode_legacy_interrupt(&[0; 5], 1, 0), None);
-        assert_eq!(decode_legacy_interrupt(&[0; 4], 2, 0), None);
+    fn synthetic_gic_fixture_checks_armv7_phys_offset_and_virtual_span() {
+        use super::first_two_fallible_reg_entries;
+
+        const ARMV7_PHYS_OFFSET: usize = 0x8000_0000;
+        let translate_distributor = |parent_base: u32| -> Result<Option<usize>, FdtError> {
+            let ranges = encode_cells(&[
+                0, 0x0800_0000, // child-bus base
+                0, parent_base, // physical parent-bus base
+                0, 0x0001_0000, // complete 64 KiB GIC window
+            ]);
+            let words = synthetic_gic_words(&synthetic_gic_reg(), &ranges);
+            let fdt = fdt::Fdt::new_fallible(&words)?;
+            let node = fdt
+                .find_node("/soc/interrupt-controller@8000000")?
+                .ok_or(FdtError::MissingRequiredNode("synthetic GIC"))?;
+            let (distributor, _) = first_two_fallible_reg_entries(&node)?;
+
+            translate_armv7_mmio_address_fallible(
+                &fdt,
+                &node,
+                &distributor,
+                ARMV7_PHYS_OFFSET,
+            )
+        };
+
+        // The final byte lands exactly at 0xFFFF_FFFF and remains valid.
+        assert_eq!(translate_distributor(0x7FFF_0000).unwrap(), Some(0xFFFF_0000));
+
+        // Adding PHYS_OFFSET to 0x8000_0000 exceeds the AArch32 address space.
+        let base_overflow = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            translate_distributor(0x8000_0000)
+        }));
+        assert!(base_overflow.is_ok(), "PHYS_OFFSET overflow must return, not unwind");
+        assert!(matches!(
+            base_overflow.unwrap(),
+            Err(FdtError::InvalidPropertyValue)
+        ));
+
+        // The base still fits, but the last byte of the 64 KiB window does not.
+        let span_overflow = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            translate_distributor(0x7FFF_0001)
+        }));
+        assert!(span_overflow.is_ok(), "MMIO span overflow must return, not unwind");
+        assert!(matches!(
+            span_overflow.unwrap(),
+            Err(FdtError::InvalidPropertyValue)
+        ));
     }
 
-    #[cfg(dtb)]
     #[test]
-    fn rejects_interrupt_specifier_indices_outside_the_property() {
-        assert_eq!(decode_legacy_interrupt(&[0, 0, 0, 5], 1, 1), None);
-        assert_eq!(decode_legacy_interrupt(&[0; 8], 2, usize::MAX), None);
+    fn synthetic_gic_fixture_rejects_truncated_or_incomplete_reg_without_panicking() {
+        use super::first_two_fallible_reg_entries;
+
+        let valid_reg = synthetic_gic_reg();
+        let malformed_regs = [
+            valid_reg[..31].to_vec(), // two entries truncated by one byte
+            valid_reg[..16].to_vec(), // only the distributor entry
+            {
+                let mut value = valid_reg.clone();
+                value.push(0xAA); // an otherwise valid pair plus a partial cell
+                value
+            },
+        ];
+
+        for malformed_reg in malformed_regs {
+            let words = synthetic_gic_words(&malformed_reg, &synthetic_gic_ranges());
+            let fdt = fdt::Fdt::new_fallible(&words).unwrap();
+            let node = fdt
+                .find_node("/soc/interrupt-controller@8000000")
+                .unwrap()
+                .unwrap();
+
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                first_two_fallible_reg_entries(&node)
+            }));
+            assert!(outcome.is_ok(), "malformed GIC reg must return, not unwind");
+            assert!(matches!(
+                outcome.unwrap(),
+                Err(FdtError::InvalidPropertyValue)
+            ));
+        }
+    }
+
+    #[test]
+    fn synthetic_gic_fixture_rejects_incomplete_ancestor_ranges_without_panicking() {
+        use super::first_two_fallible_reg_entries;
+
+        let mut malformed_ranges = synthetic_gic_ranges();
+        malformed_ranges.extend_from_slice(&[0, 0, 0, 1]); // trailing partial entry
+        let words = synthetic_gic_words(&synthetic_gic_reg(), &malformed_ranges);
+        let fdt = fdt::Fdt::new_fallible(&words).unwrap();
+        let node = fdt
+            .find_node("/soc/interrupt-controller@8000000")
+            .unwrap()
+            .unwrap();
+        let (distributor, _) = first_two_fallible_reg_entries(&node).unwrap();
+
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            translate_mmio_address_fallible(&fdt, &node, &distributor)
+        }));
+        assert!(outcome.is_ok(), "malformed GIC ranges must return, not unwind");
+        assert!(matches!(
+            outcome.unwrap(),
+            Err(FdtError::InvalidPropertyValue)
+        ));
+    }
+
+    #[test]
+    fn synthetic_gic_fixture_distinguishes_valid_non_covering_ranges() {
+        use super::first_two_fallible_reg_entries;
+
+        let non_covering_ranges = encode_cells(&[
+            0, 0x0900_0000,
+            0, 0x0900_0000,
+            0, 0x0010_0000,
+        ]);
+        let words = synthetic_gic_words(&synthetic_gic_reg(), &non_covering_ranges);
+        let fdt = fdt::Fdt::new_fallible(&words).unwrap();
+        let node = fdt
+            .find_node("/soc/interrupt-controller@8000000")
+            .unwrap()
+            .unwrap();
+        let (distributor, _) = first_two_fallible_reg_entries(&node).unwrap();
+
+        assert_eq!(
+            translate_mmio_address_fallible(&fdt, &node, &distributor).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn parses_complete_fdt_string_properties() {
+        use super::fdt_string_equals;
+
+        assert!(fdt_string_equals(b"hvc\0", b"hvc"));
+        assert!(fdt_string_equals(b"smc\0", b"smc"));
+        assert!(!fdt_string_equals(b"hvc", b"hvc"));
+        assert!(!fdt_string_equals(b"hvc\0trailing", b"hvc"));
+        assert!(!fdt_string_equals(b"invalid\0", b"hvc"));
+    }
+
+    #[test]
+    fn parses_fdt_string_lists_and_rejects_malformed_lists() {
+        use super::fdt_string_list_contains;
+
+        let psci: &[&[u8]] = &[b"arm,psci-1.0", b"arm,psci-0.2"];
+        assert_eq!(
+            fdt_string_list_contains(b"vendor,platform\0arm,psci-1.0\0", psci),
+            Some(true)
+        );
+        assert_eq!(
+            fdt_string_list_contains(b"arm,psci-0.2\0", psci),
+            Some(true)
+        );
+        assert_eq!(
+            fdt_string_list_contains(b"vendor,platform\0", psci),
+            Some(false)
+        );
+        assert_eq!(fdt_string_list_contains(b"arm,psci-1.0", psci), None);
+        assert_eq!(fdt_string_list_contains(b"arm,psci-1.0\0\0", psci), None);
+        assert_eq!(fdt_string_list_contains(b"\0", psci), None);
+    }
+
+    #[test]
+    fn fallible_translation_matches_nested_and_empty_ranges() {
+        assert_eq!(
+            fallible_translated("/soc/bus@1000/serial@200").unwrap(),
+            Some(0x1200)
+        );
+        assert_eq!(
+            fallible_translated("/identity-bus/device@3000").unwrap(),
+            Some(0x3000)
+        );
+    }
+
+    #[test]
+    fn fallible_translation_accepts_exact_range_end() {
+        assert_eq!(
+            fallible_translated("/soc/bus@1000/device@ff0").unwrap(),
+            Some(0x1ff0)
+        );
+    }
+
+    #[test]
+    fn fallible_translation_rejects_crossing_range_end() {
+        assert_eq!(
+            fallible_translated("/soc/bus@1000/device@ff1").unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn fallible_translation_rejects_zero_length_regions() {
+        let fdt = MMIO_DTB.fallible_fdt();
+        let node = fdt
+            .find_node("/soc/bus@1000/serial@200")
+            .unwrap()
+            .unwrap();
+        let mut region = node
+            .reg()
+            .unwrap()
+            .unwrap()
+            .iter::<usize, usize>()
+            .next()
+            .unwrap()
+            .unwrap();
+        region.len = 0;
+
+        assert!(matches!(
+            translate_mmio_address_fallible(&fdt, &node, &region),
+            Err(FdtError::InvalidPropertyValue)
+        ));
+    }
+
+    #[test]
+    fn fallible_translation_rejects_address_span_overflow() {
+        let fdt = MMIO_DTB.fallible_fdt();
+        let node = fdt
+            .find_node("/soc/bus@1000/serial@200")
+            .unwrap()
+            .unwrap();
+        let region = fdt::properties::reg::RegEntry {
+            address: usize::MAX,
+            len: 2,
+        };
+
+        assert!(matches!(
+            translate_mmio_address_fallible(&fdt, &node, &region),
+            Err(FdtError::InvalidPropertyValue)
+        ));
     }
 
     #[test]
