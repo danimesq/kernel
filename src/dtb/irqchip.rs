@@ -77,16 +77,19 @@ fn irq_graph_error(message: &str) -> Error {
     Error::new(EINVAL)
 }
 
-fn collect_nodes<'a>(fdt: &FallibleFdt<'a>) -> Result<Vec<FallibleFdtNode<'a>>> {
+fn collect_nodes<'a>(fdt: &FallibleFdt<'a>) -> Result<Vec<(usize, FallibleFdtNode<'a>)>> {
     let iterator = fdt
         .all_nodes()
         .map_err(|_| irq_graph_error("malformed FDT node tree"))?;
     let mut nodes = Vec::new();
 
+    // Keep the traversal depth. FallibleFdtNode::parent() intentionally
+    // returns a direct-parent view without its own parent pointer, so walking
+    // parent() repeatedly cannot resolve inherited root-level properties.
     for entry in iterator {
-        let (_, node) =
+        let (depth, node) =
             entry.map_err(|_| irq_graph_error("malformed FDT node tree"))?;
-        nodes.push(node);
+        nodes.push((depth, node));
     }
 
     Ok(nodes)
@@ -124,7 +127,7 @@ fn node_phandle(node: &FallibleFdtNode<'_>) -> Result<Option<u32>> {
 }
 
 fn resolve_phandle<'a>(
-    nodes: &[FallibleFdtNode<'a>],
+    nodes: &[(usize, FallibleFdtNode<'a>)],
     phandle: u32,
 ) -> Result<FallibleFdtNode<'a>> {
     if phandle == 0 || phandle == u32::MAX {
@@ -132,7 +135,7 @@ fn resolve_phandle<'a>(
     }
 
     let mut resolved = None;
-    for candidate in nodes {
+    for (_, candidate) in nodes {
         if node_phandle(candidate)? == Some(phandle) {
             if resolved.is_some() {
                 return Err(irq_graph_error("duplicate phandle in FDT"));
@@ -193,32 +196,54 @@ fn interrupt_cells(node: &FallibleFdtNode<'_>) -> Result<usize> {
 }
 
 fn inherited_interrupt_parent<'a>(
-    nodes: &[FallibleFdtNode<'a>],
-    node: FallibleFdtNode<'a>,
+    nodes: &[(usize, FallibleFdtNode<'a>)],
+    node_index: usize,
 ) -> Result<FallibleFdtNode<'a>> {
-    let mut candidate = Some(node);
-    while let Some(current) = candidate {
-        if let Some(value) = raw_property(&current, "interrupt-parent")? {
+    let (node_depth, node) = nodes
+        .get(node_index)
+        .copied()
+        .ok_or_else(|| irq_graph_error("interrupt node index is out of range"))?;
+
+    // FDT all_nodes() is a depth-first pre-order walk. Walk the previously
+    // visited nodes at successively smaller depths to inspect every ancestor,
+    // including the root's default interrupt-parent property.
+    let mut ancestor_depth = node_depth;
+    let mut direct_parent = None;
+    for (ancestor_index, (depth, ancestor)) in nodes[..node_index].iter().enumerate().rev() {
+        if *depth >= ancestor_depth {
+            continue;
+        }
+        if ancestor_depth == node_depth && direct_parent.is_none() {
+            direct_parent = Some(*ancestor);
+        }
+        if let Some(value) = raw_property(ancestor, "interrupt-parent")? {
             let bytes: [u8; 4] = value
                 .try_into()
                 .map_err(|_| irq_graph_error("interrupt-parent must contain one cell"))?;
-            return resolve_phandle(nodes, u32::from_be_bytes(bytes));
+            let phandle = u32::from_be_bytes(bytes);
+            return resolve_phandle(nodes, phandle);
         }
-        candidate = current.parent();
+        ancestor_depth = *depth;
+        let _ = ancestor_index;
+    }
+
+    // The Device Tree default also permits a direct parent interrupt
+    // controller when no inherited interrupt-parent property is declared.
+    if let Some(parent) = direct_parent {
+        if raw_property(&parent, "interrupt-controller")?.is_some() {
+            return Ok(parent);
+        }
     }
 
     let child_name = node.name().map(|value| value.name).unwrap_or("<invalid-node-name>");
-    let fallback_parent = node.parent();
-    let parent_name = fallback_parent
-        .as_ref()
-        .and_then(|parent| parent.name().ok())
-        .map(|value| value.name)
+    let parent_name = direct_parent
+        .and_then(|parent| parent.name().ok().map(|name| name.name))
         .unwrap_or("<no-parent>");
     error!(
-        "FDT IRQ parent fallback: source_node={}, direct_parent={}, no inherited interrupt-parent property was found",
+        "FDT IRQ parent unresolved: source_node={}, direct_parent={}, no interrupt-parent property or direct interrupt controller was found",
         child_name, parent_name
     );
-    fallback_parent.ok_or_else(|| irq_graph_error("interrupt has no parent controller"))
+    Err(irq_graph_error("interrupt has no inherited interrupt controller"))
 }
 
 fn gate_interrupt_address(addr: IrqCell) -> Option<IrqCell> {
@@ -234,9 +259,13 @@ fn decode_irq_specifier(bytes: &[u8], cells: usize) -> Result<IrqCell> {
 }
 
 fn parse_controller_connections<'a>(
-    nodes: &[FallibleFdtNode<'a>],
-    node: FallibleFdtNode<'a>,
+    nodes: &[(usize, FallibleFdtNode<'a>)],
+    node_index: usize,
 ) -> Result<Vec<IrqConnection>> {
+    let (_, node) = nodes
+        .get(node_index)
+        .copied()
+        .ok_or_else(|| irq_graph_error("IRQ controller node index is out of range"))?;
     let mut connections = Vec::new();
 
     // interrupts-extended takes precedence and carries a phandle before each
@@ -293,10 +322,19 @@ fn parse_controller_connections<'a>(
         return Ok(connections);
     }
 
-    let parent = inherited_interrupt_parent(nodes, node)?;
+    let parent = inherited_interrupt_parent(nodes, node_index)?;
     require_interrupt_controller(&parent)?;
     let parent_phandle = node_phandle(&parent)?
         .ok_or_else(|| irq_graph_error("interrupt parent has no valid phandle"))?;
+
+    // The H3 GIC advertises its own maintenance PPI while the root node also
+    // inherits interrupt-parent = <&gic>. That PPI is intrinsic to the root
+    // controller, not a cascade edge from the GIC to itself.
+    if node_phandle(&node)? == Some(parent_phandle)
+        && first_compatible(&node)? == "arm,gic-400"
+    {
+        return Ok(connections);
+    }
     let cells = interrupt_cells(&parent)?;
     let specifier_size = cells
         .checked_mul(core::mem::size_of::<u32>())
@@ -378,7 +416,7 @@ impl IrqChipList {
         self.chips.clear();
         let nodes = collect_nodes(fdt)?;
 
-        for node in nodes.iter().copied() {
+        for (node_index, (_, node)) in nodes.iter().copied().enumerate() {
             let Some(marker) = raw_property(&node, "interrupt-controller")? else {
                 continue;
             };
@@ -400,7 +438,7 @@ impl IrqChipList {
             // Validate this even for root controllers. A malformed interrupt
             // domain must not be allowed to participate in later translation.
             let _ = interrupt_cells(&node)?;
-            let parents = parse_controller_connections(&nodes, node)?;
+            let parents = parse_controller_connections(&nodes, node_index)?;
             let ic = new_irqchip(compatible)
                 .ok_or_else(|| irq_graph_error("no interrupt-controller implementation"))?;
 
