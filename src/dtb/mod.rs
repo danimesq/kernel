@@ -728,6 +728,29 @@ pub(crate) fn translate_mmio_address_fallible(
     Ok(None)
 }
 
+/// Read the first two register regions from a node using only fallible FDT decoding.
+///
+/// GICv2 needs at least the distributor and CPU-interface regions. Keep this
+/// parser helper free of MMIO access so valid and malformed `reg` layouts can
+/// be exercised by host tests.
+pub(crate) fn first_two_fallible_reg_entries(
+    node: &FallibleFdtNode<'_>,
+) -> Result<(RegEntry<usize, usize>, RegEntry<usize, usize>), FdtError> {
+    let registers = node
+        .reg()?
+        .ok_or(FdtError::InvalidPropertyValue)?;
+    let mut registers = registers.iter::<usize, usize>();
+
+    let distributor = registers
+        .next()
+        .ok_or(FdtError::InvalidPropertyValue)??;
+    let cpu_interface = registers
+        .next()
+        .ok_or(FdtError::InvalidPropertyValue)??;
+
+    Ok((distributor, cpu_interface))
+}
+
 /// Compare one complete, NUL-terminated FDT string property with an expected value.
 pub(crate) fn fdt_string_equals(value: &[u8], expected: &[u8]) -> bool {
     value.strip_suffix(&[0]) == Some(expected)
@@ -1047,6 +1070,46 @@ mod tests {
             .next()
             .ok_or(FdtError::InvalidPropertyValue)??;
         translate_mmio_address_fallible(&fdt, &node, &region)
+    }
+
+    #[test]
+    fn decodes_the_first_two_register_regions_from_fallible_fdt() {
+        use super::first_two_fallible_reg_entries;
+
+        let fdt = MMIO_DTB.fallible_fdt();
+        let node = fdt
+            .find_node("/reserved-memory/buffers@3000")
+            .unwrap()
+            .unwrap();
+        let (distributor, cpu_interface) =
+            first_two_fallible_reg_entries(&node).unwrap();
+
+        assert_eq!(distributor.address, 0x3000);
+        assert_eq!(distributor.len, 0x80);
+        assert_eq!(cpu_interface.address, 0x4000);
+        assert_eq!(cpu_interface.len, 0x40);
+    }
+
+    #[test]
+    fn rejects_missing_or_incomplete_fallible_reg_regions() {
+        use super::first_two_fallible_reg_entries;
+
+        let fdt = MMIO_DTB.fallible_fdt();
+
+        let root = fdt.find_node("/").unwrap().unwrap();
+        assert!(matches!(
+            first_two_fallible_reg_entries(&root),
+            Err(super::FdtError::InvalidPropertyValue)
+        ));
+
+        let single_region = fdt
+            .find_node("/soc/bus@1000/serial@200")
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            first_two_fallible_reg_entries(&single_region),
+            Err(super::FdtError::InvalidPropertyValue)
+        ));
     }
 
     #[test]
