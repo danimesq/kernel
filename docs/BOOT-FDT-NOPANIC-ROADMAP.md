@@ -28,14 +28,14 @@ The code and scope boundary are recorded in [ARMV7-IRQ-NOPANIC-AUDIT.md](ARMV7-I
 
 ### 🌈 0. Adjacent ARMv7 boot consumer: PSCI
 
-<badge>Implementation added, CI pending</badge>
+**Status: implementation added; exact-head CI pending.**
 
 The first increment is now implemented on this branch:
 
 - `psci::init()` obtains the immutable boot DTB through `fallible_global_dtb()`.
 - Node traversal and `compatible` / `method` property reads use the NoPanic parser and bounded raw bytes.
 - Unterminated or malformed compatible lists, malformed/missing methods and duplicate PSCI nodes leave the conduit unavailable.
-- Exact `hvc\\0` and `smc\\0` values are accepted; prefixes, trailing bytes and unsupported methods are rejected.
+- Exact `hvc\0` and `smc\0` values are accepted; prefixes, trailing bytes and unsupported methods are rejected.
 - The HVC/SMC firmware invocation and version negotiation are unchanged.
 - Three unit tests cover supported methods, compatible string lists and malformed values.
 
