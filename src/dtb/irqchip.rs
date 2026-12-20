@@ -1,9 +1,9 @@
 use super::{FallibleFdt, Fdt};
 use super::irqgraph::{
-    collect_nodes, first_compatible, irq_graph_error, node_phandle,
-    parse_controller_connections, topological_order, IrqConnection,
+    collect_nodes, first_compatible, interrupt_cells, irq_graph_error, node_phandle,
+    parse_controller_connections, raw_property, topological_order, IrqConnection,
 };
-pub use super::irqgraph::IrqCell;
+pub use super::irqgraph::{interrupt_specifier_fallible, IrqCell};
 use crate::{
     arch::device::irqchip::new_irqchip, cpu_set::LogicalCpuId, scheme::irq::irq_trigger,
     sync::CleanLockToken,
