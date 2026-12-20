@@ -209,7 +209,7 @@ fn inherited_interrupt_parent<'a>(
     // including the root's default interrupt-parent property.
     let mut ancestor_depth = node_depth;
     let mut direct_parent = None;
-    for (ancestor_index, (depth, ancestor)) in nodes[..node_index].iter().enumerate().rev() {
+    for (depth, ancestor) in nodes[..node_index].iter().rev() {
         if *depth >= ancestor_depth {
             continue;
         }
@@ -224,7 +224,6 @@ fn inherited_interrupt_parent<'a>(
             return resolve_phandle(nodes, phandle);
         }
         ancestor_depth = *depth;
-        let _ = ancestor_index;
     }
 
     // The Device Tree default also permits a direct parent interrupt
@@ -435,12 +434,23 @@ impl IrqChipList {
                 return Err(irq_graph_error("duplicate interrupt-controller phandle"));
             }
 
-            // Validate this even for root controllers. A malformed interrupt
-            // domain must not be allowed to participate in later translation.
+            // Build only the interrupt domains that have a real implementation.
+            // The H3 R_INTC and PIO nexus nodes are valid FDT controllers, but
+            // their cascaded GPIO/RTC interrupt paths are not implemented yet.
+            // Skipping them keeps the real GIC root and architected timer usable
+            // without pretending that Null is a functioning cascade.
+            let Some(ic) = new_irqchip(compatible) else {
+                warn!(
+                    "ignoring unsupported interrupt controller: node={}, compatible={}, phandle={:#010x}",
+                    node.name().map(|value| value.name).unwrap_or("<invalid-node-name>"),
+                    compatible,
+                    phandle
+                );
+                continue;
+            };
+
             let _ = interrupt_cells(&node)?;
             let parents = parse_controller_connections(&nodes, node_index)?;
-            let ic = new_irqchip(compatible)
-                .ok_or_else(|| irq_graph_error("no interrupt-controller implementation"))?;
 
             self.chips.push(IrqChipItem {
                 phandle: PHandle::new(phandle),
