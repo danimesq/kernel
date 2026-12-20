@@ -46,7 +46,18 @@ The target build and test workflow must still pass on the resulting source head.
 
 ### 🌈 1. GICv2 MMIO and `reg` adversarial fixtures
 
-Start with the concrete register-decoding boundary before expanding the entire IRQ graph:
+**Initial implementation added; exact-head CI pending.** The GICv2 path now calls the shared `first_two_fallible_reg_entries` helper before translating either MMIO window. The helper returns a parsing error when `reg` is missing or has fewer than two entries, and performs no MMIO access.
+
+The existing `mmio.dtb` fixture now exercises:
+- a valid two-entry `reg` property at `/reserved-memory/buffers@3000`;
+- a node with no `reg` property;
+- a node with only one `reg` entry.
+
+The implementation is recorded in [46758e6](https://github.com/danimesq/kernel/commit/46758e67dac9d6de002c865c27730e65a1439748) and [1d92bb8](https://github.com/danimesq/kernel/commit/1d92bb8aa2c227f8bedd5bf8536bef77f7c93c55). This is the first adversarial slice, not the complete matrix.
+
+Next expand into malformed/truncated `reg` bytes, malformed ancestor `ranges`, non-covering windows and `PHYS_OFFSET` overflow.
+
+Start with the remaining concrete register-decoding cases before expanding the entire IRQ graph:
 
 - no GIC `reg` property;
 - malformed or truncated `reg` property;
