@@ -17,6 +17,53 @@ pub struct IrqConnection {
     pub parent_interrupt: Option<IrqCell>,
 }
 
+// Build a deterministic parent-before-child order. Each child is released only
+// after all of its distinct parent controllers have been initialized.
+pub(crate) fn topological_order(parent_indices: &[Vec<usize>]) -> Option<Vec<usize>> {
+    let count = parent_indices.len();
+    let mut indegree = Vec::with_capacity(count);
+    let mut children: Vec<Vec<usize>> = (0..count).map(|_| Vec::new()).collect();
+
+    for (child, parents) in parent_indices.iter().enumerate() {
+        let mut unique_parents = Vec::new();
+        for &parent in parents {
+            if parent >= count || parent == child {
+                return None;
+            }
+            if !unique_parents.contains(&parent) {
+                unique_parents.push(parent);
+                children.get_mut(parent)?.push(child);
+            }
+        }
+        indegree.push(unique_parents.len());
+    }
+
+    let mut queue = Vec::new();
+    for (index, degree) in indegree.iter().enumerate() {
+        if *degree == 0 {
+            queue.push(index);
+        }
+    }
+
+    let mut order = Vec::with_capacity(count);
+    let mut cursor = 0usize;
+    while cursor < queue.len() {
+        let current = queue[cursor];
+        order.push(current);
+        let current_children = children.get(current)?;
+        for &child in current_children {
+            let degree = indegree.get_mut(child)?;
+            *degree = degree.checked_sub(1)?;
+            if *degree == 0 {
+                queue.push(child);
+            }
+        }
+        cursor += 1;
+    }
+
+    (order.len() == count).then_some(order)
+}
+
 pub(crate) fn irq_graph_error(message: &str) -> Error {
     error!("invalid FDT IRQ controller graph: {}", message);
     Error::new(EINVAL)
@@ -672,6 +719,70 @@ mod tests {
     fn rejects_interrupt_specifier_indices_outside_the_property() {
         assert_eq!(decode_legacy_interrupt(&[0, 0, 0, 5], 1, 1), None);
         assert_eq!(decode_legacy_interrupt(&[0; 8], 2, usize::MAX), None);
+    }
+
+
+    #[test]
+    fn parents_are_initialized_before_their_children() {
+        let parents = alloc::vec![alloc::vec![], alloc::vec![0], alloc::vec![1], alloc::vec![2]];
+        assert_eq!(topological_order(&parents), Some(alloc::vec![0, 1, 2, 3]));
+    }
+
+    #[test]
+    fn child_waits_for_all_distinct_parents() {
+        let parents = alloc::vec![alloc::vec![], alloc::vec![], alloc::vec![0, 1], alloc::vec![2]];
+        assert_eq!(topological_order(&parents), Some(alloc::vec![0, 1, 2, 3]));
+    }
+
+    #[test]
+    fn repeated_interrupts_from_one_parent_create_one_graph_edge() {
+        let parents = alloc::vec![alloc::vec![], alloc::vec![0, 0], alloc::vec![1]];
+        assert_eq!(topological_order(&parents), Some(alloc::vec![0, 1, 2]));
+    }
+
+    #[test]
+    fn rejects_parent_indices_outside_the_graph() {
+        let parents = alloc::vec![alloc::vec![2], alloc::vec![]];
+        assert_eq!(topological_order(&parents), None);
+    }
+
+    #[test]
+    fn rejects_self_parent_edges() {
+        let parents = alloc::vec![alloc::vec![0]];
+        assert_eq!(topological_order(&parents), None);
+    }
+
+    #[test]
+    fn rejects_two_node_and_longer_cycles() {
+        assert_eq!(
+            topological_order(&[alloc::vec![1], alloc::vec![0]]),
+            None
+        );
+        assert_eq!(
+            topological_order(&[
+                alloc::vec![2],
+                alloc::vec![0],
+                alloc::vec![1],
+            ]),
+            None
+        );
+    }
+
+    #[test]
+    fn preserves_disconnected_roots_and_multi_parent_ordering() {
+        let parents = [
+            alloc::vec![],
+            alloc::vec![0],
+            alloc::vec![],
+            alloc::vec![1, 2],
+            alloc::vec![3],
+        ];
+        let order = topological_order(&parents).expect("acyclic IRQ graph");
+        let position = |node| order.iter().position(|value| *value == node).unwrap();
+        assert!(position(0) < position(1));
+        assert!(position(1) < position(3));
+        assert!(position(2) < position(3));
+        assert!(position(3) < position(4));
     }
 
 }
