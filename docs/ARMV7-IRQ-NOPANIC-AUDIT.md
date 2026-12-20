@@ -73,9 +73,10 @@ PSCI discovery has also been migrated on this branch:
 - `compatible` and `method` are inspected as raw bounded bytes, not through panic-mode typed properties.
 - Unterminated string lists, malformed properties, missing/unsupported methods and duplicate PSCI nodes leave PSCI unavailable instead of panicking.
 - The HVC/SMC firmware call and version negotiation logic is unchanged.
-- Three unit tests cover supported and malformed string representations.
+- Shared bounded string-decoding helpers live in `src/dtb/mod.rs`, allowing their tests to run in the host-tested DTB module.
+- Two host unit tests cover complete string properties, supported PSCI compatible lists, unterminated values, suffix bytes and empty list entries.
 
-The migration is present in commits [fb155d5](https://github.com/danimesq/kernel/commit/fb155d52000938d9025229e2f6ec00b4563b4392), [63c4a3d](https://github.com/danimesq/kernel/commit/63c4a3d92b20c756bb060991674a06b616305663) and [f876591](https://github.com/danimesq/kernel/commit/f876591d01b289d4634c031e11714cc1b4635f86). Exact-head ARMv7 validation is pending.
+The migration is present in commits [fb155d5](https://github.com/danimesq/kernel/commit/fb155d52000938d9025229e2f6ec00b4563b4392), [63c4a3d](https://github.com/danimesq/kernel/commit/63c4a3d92b20c756bb060991674a06b616305663), [f876591](https://github.com/danimesq/kernel/commit/f876591d01b289d4634c031e11714cc1b4635f86), [29f7880](https://github.com/danimesq/kernel/commit/29f7880d967aa90a782e3fe979934c9ce6c3c6c0) and [51a6573](https://github.com/danimesq/kernel/commit/51a65735d7a3f8bcc4ceda17a744d1c406184772). Exact-head ARMv7 validation is pending.
 
 This is an adjacent boot-time parser hardening step, not part of the GIC adversarial fixture matrix and not proof that all ARMv7 boot-time FDT consumers are migrated.
 
