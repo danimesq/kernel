@@ -101,7 +101,8 @@ The valid-DTB production userspace smoke remains a separate required step in the
 
 ### 🌈 5. Separate architecture migrations
 
-These are explicit future workstreams, not implied by the ARMv7 result:
+These are explicit future workstreams, not implied by the ARMv7 result. The source-level inventory, exact legacy call sites and recommended implementation order are recorded in [FDT-IRQ-ARCHITECTURE-MIGRATIONS.md](FDT-IRQ-ARCHITECTURE-MIGRATIONS.md).
+
 
 - **AArch64 GIC / BCM:** migrate GIC and BCM controller discovery, register parsing, interrupt-parent resolution and controller initialization from panic-mode `Fdt` APIs to `FallibleFdt`; add controller-specific malformed-DTB tests.
 - **RISC-V PLIC / HLIC:** migrate PLIC/HLIC discovery, register/range parsing, interrupt-cell decoding and controller initialization to the fallible parser contract; add malformed-DTB and invalid-index tests.
