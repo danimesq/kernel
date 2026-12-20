@@ -2,6 +2,8 @@
 
 ## 🌈 Audit checkpoint: 2026-12-20
 
+This audit is paired with [BOOT-FDT-NOPANIC-ROADMAP.md](BOOT-FDT-NOPANIC-ROADMAP.md), which tracks the broader boot-time FDT hardening sequence and separate AArch64/RISC-V migrations.
+
 This audit separates three guarantees that must not be conflated:
 
 1. Malformed FDT IRQ graph data is rejected through fallible parsing and `Result`.
@@ -63,6 +65,20 @@ GICv2 uses this helper for both the distributor and CPU-interface register windo
 
 The 2026-12-20 follow-up commit [465b425](https://github.com/danimesq/kernel/commit/465b425a51ab3374ba884582e59cced3ffa95104) hardens zero-length and overflow handling and adds five fallible-translation regression tests: nested/identity ranges, exact boundary, boundary crossing, zero-sized regions and address-span overflow.
 
+### 🌈 Adjacent ARMv7 boot-time FDT consumer: PSCI
+
+PSCI discovery has also been migrated on this branch:
+
+- `psci::init()` now uses `fallible_global_dtb()` and `FallibleFdt::all_nodes()`.
+- `compatible` and `method` are inspected as raw bounded bytes, not through panic-mode typed properties.
+- Unterminated string lists, malformed properties, missing/unsupported methods and duplicate PSCI nodes leave PSCI unavailable instead of panicking.
+- The HVC/SMC firmware call and version negotiation logic is unchanged.
+- Three unit tests cover supported and malformed string representations.
+
+The migration is present in commits [fb155d5](https://github.com/danimesq/kernel/commit/fb155d52000938d9025229e2f6ec00b4563b4392), [63c4a3d](https://github.com/danimesq/kernel/commit/63c4a3d92b20c756bb060991674a06b616305663) and [f876591](https://github.com/danimesq/kernel/commit/f876591d01b289d4634c031e11714cc1b4635f86). Exact-head ARMv7 validation is pending.
+
+This is an adjacent boot-time parser hardening step, not part of the GIC adversarial fixture matrix and not proof that all ARMv7 boot-time FDT consumers are migrated.
+
 ### 🌈 Runtime IRQ bounds
 
 The audit branch uses checked access in:
@@ -89,7 +105,7 @@ Invalid internal indices fail closed instead of indexing outside the relevant ta
 2. **GIC/MMIO negative fixtures:** cover absent or malformed GIC `reg`, truncated register lists, malformed `ranges`, overflowing child/parent windows, and addresses outside every ancestor window.
 3. **Negative QEMU gate:** boot a deliberately malformed IRQ-DTB fixture and require a controlled error/rejection without a kernel panic. A successful normal boot alone does not prove malformed input handling.
 4. **Other architectures:** AArch64 GIC/BCM and RISC-V PLIC/HLIC still use legacy panic-mode FDT/controller paths. A repository-wide no-panic claim requires separate migrations and tests.
-5. **Adjacent PSCI path:** ARMv7 `psci::init` still uses the legacy `Fdt` API. This is outside the IRQ-controller path, but it remains a separate boot-time FDT hardening item.
+5. **Adjacent boot-time FDT consumers:** PSCI discovery is now migrated on this branch. Audit remaining ARMv7 boot-time consumers separately; do not infer a platform-wide guarantee from the PSCI change.
 
 SMP interrupt routing and physical Orange Pi validation remain separate evidence gates.
 
