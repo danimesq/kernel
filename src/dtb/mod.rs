@@ -1250,6 +1250,7 @@ mod tests {
     // Build an IRQ graph fixture independently of MMIO layout. Property bytes
     // are supplied verbatim so malformed phandles and interrupt records reach
     // the exact production graph decoder under test.
+    #[cfg(dtb)]
     fn synthetic_irq_graph_words(
         controller_properties: &[(&str, &[u8])],
         inherited_properties: &[(&str, &[u8])],
@@ -1328,6 +1329,7 @@ mod tests {
             .collect()
     }
 
+    #[cfg(dtb)]
     fn synthetic_irq_specifier(
         controller_properties: &[(&str, &[u8])],
         inherited_properties: &[(&str, &[u8])],
@@ -1350,6 +1352,7 @@ mod tests {
         Ok((parent.as_u32(), specifier))
     }
 
+    #[cfg(dtb)]
     fn assert_synthetic_irq_rejected(
         controller_properties: &[(&str, &[u8])],
         inherited_properties: &[(&str, &[u8])],
@@ -1642,6 +1645,7 @@ mod tests {
         assert_eq!(fdt_string_list_contains(b"\0", psci), None);
     }
 
+    #[cfg(dtb)]
     #[test]
     fn fallible_irq_graph_decodes_inherited_and_extended_specifiers() {
         let phandle = encode_cells(&[1]);
@@ -1681,6 +1685,7 @@ mod tests {
         );
     }
 
+    #[cfg(dtb)]
     #[test]
     fn malformed_irq_graph_properties_return_errors_without_panicking() {
         let phandle = encode_cells(&[1]);
