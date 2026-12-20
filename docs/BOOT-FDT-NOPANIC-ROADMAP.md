@@ -37,9 +37,10 @@ The first increment is now implemented on this branch:
 - Unterminated or malformed compatible lists, malformed/missing methods and duplicate PSCI nodes leave the conduit unavailable.
 - Exact `hvc\0` and `smc\0` values are accepted; prefixes, trailing bytes and unsupported methods are rejected.
 - The HVC/SMC firmware invocation and version negotiation are unchanged.
-- Three unit tests cover supported methods, compatible string lists and malformed values.
+- The bounded string decoders are shared in `src/dtb/mod.rs`, so their unit tests are part of the host-tested DTB module rather than hidden behind the ARM-only architecture module.
+- Two host unit tests cover complete NUL-terminated strings, valid compatible lists, unterminated values, extra suffix bytes and empty list entries.
 
-Implementation commits: [fb155d5](https://github.com/danimesq/kernel/commit/fb155d52000938d9025229e2f6ec00b4563b4392) and [f876591](https://github.com/danimesq/kernel/commit/f876591d01b289d4634c031e11714cc1b4635f86). The call-site update is [63c4a3d](https://github.com/danimesq/kernel/commit/63c4a3d92b20c756bb060991674a06b616305663).
+Implementation commits: [fb155d5](https://github.com/danimesq/kernel/commit/fb155d52000938d9025229e2f6ec00b4563b4392), [63c4a3d](https://github.com/danimesq/kernel/commit/63c4a3d92b20c756bb060991674a06b616305663), [f876591](https://github.com/danimesq/kernel/commit/f876591d01b289d4634c031e11714cc1b4635f86), [29f7880](https://github.com/danimesq/kernel/commit/29f7880d967aa90a782e3fe979934c9ce6c3c6c0) and [51a6573](https://github.com/danimesq/kernel/commit/51a65735d7a3f8bcc4ceda17a744d1c406184772).
 
 The target build and test workflow must still pass on the resulting source head. This migrates PSCI discovery only; it does not claim that every ARMv7 boot-time FDT consumer is migrated.
 
