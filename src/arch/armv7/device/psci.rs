@@ -31,8 +31,8 @@ pub enum CallError {
 /// Reject unterminated values and extra bytes rather than accepting a prefix.
 fn parse_conduit(value: &[u8]) -> Option<Conduit> {
     match value {
-        b"hvc\\0" => Some(Conduit::Hvc),
-        b"smc\\0" => Some(Conduit::Smc),
+        b"hvc\0" => Some(Conduit::Hvc),
+        b"smc\0" => Some(Conduit::Smc),
         _ => None,
     }
 }
@@ -194,25 +194,25 @@ mod tests {
 
     #[test]
     fn parses_supported_psci_methods_only_as_complete_strings() {
-        assert_eq!(parse_conduit(b"hvc\\0"), Some(Conduit::Hvc));
-        assert_eq!(parse_conduit(b"smc\\0"), Some(Conduit::Smc));
+        assert_eq!(parse_conduit(b"hvc\0"), Some(Conduit::Hvc));
+        assert_eq!(parse_conduit(b"smc\0"), Some(Conduit::Smc));
         assert_eq!(parse_conduit(b"hvc"), None);
-        assert_eq!(parse_conduit(b"smc\\0trailing"), None);
-        assert_eq!(parse_conduit(b"invalid\\0"), None);
+        assert_eq!(parse_conduit(b"smc\0trailing"), None);
+        assert_eq!(parse_conduit(b"invalid\0"), None);
     }
 
     #[test]
     fn recognizes_psci_compatible_values_in_a_terminated_string_list() {
         assert_eq!(
-            is_psci_compatible_list(b"vendor,platform\\0arm,psci-1.0\\0"),
+            is_psci_compatible_list(b"vendor,platform\0arm,psci-1.0\0"),
             Some(true)
         );
         assert_eq!(
-            is_psci_compatible_list(b"arm,psci-0.2\\0"),
+            is_psci_compatible_list(b"arm,psci-0.2\0"),
             Some(true)
         );
         assert_eq!(
-            is_psci_compatible_list(b"vendor,platform\\0"),
+            is_psci_compatible_list(b"vendor,platform\0"),
             Some(false)
         );
     }
@@ -220,7 +220,7 @@ mod tests {
     #[test]
     fn rejects_malformed_psci_compatible_string_lists() {
         assert_eq!(is_psci_compatible_list(b"arm,psci-1.0"), None);
-        assert_eq!(is_psci_compatible_list(b"arm,psci-1.0\\0\\0"), None);
-        assert_eq!(is_psci_compatible_list(b"\\0"), None);
+        assert_eq!(is_psci_compatible_list(b"arm,psci-1.0\0\0"), None);
+        assert_eq!(is_psci_compatible_list(b"\0"), None);
     }
 }
