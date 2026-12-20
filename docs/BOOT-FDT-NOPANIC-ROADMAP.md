@@ -28,7 +28,7 @@ The code and scope boundary are recorded in [ARMV7-IRQ-NOPANIC-AUDIT.md](ARMV7-I
 
 ### 🌈 0. Adjacent ARMv7 boot consumer: PSCI
 
-**Status: implementation added; exact-head CI pending.**
+**Status: PSCI source and host-tested string decoders validated; exact current branch-head recheck pending.**
 
 The first increment is now implemented on this branch:
 
@@ -46,7 +46,7 @@ The target build and test workflow must still pass on the resulting source head.
 
 ### 🌈 1. GICv2 MMIO and `reg` adversarial fixtures
 
-**Initial implementation added; exact-head CI pending.** The GICv2 path now calls the shared `first_two_fallible_reg_entries` helper before translating either MMIO window. The helper returns a parsing error when `reg` is missing or has fewer than two entries, and performs no MMIO access.
+**Initial implementation added; host and AArch32 checks passed, QEMU smoke pending.** The GICv2 path now calls the shared `first_two_fallible_reg_entries` helper before translating either MMIO window. The helper returns a parsing error when `reg` is missing or has fewer than two entries, and performs no MMIO access. On code commit [1d92bb8](https://github.com/danimesq/kernel/commit/1d92bb8aa2c227f8bedd5bf8536bef77f7c93c55), host regression tests, the complete AArch32 kernel check, ELF linking and metadata validation passed. QEMU smoke remains in progress in [50580012980](https://github.com/danimesq/kernel/actions/runs/50580012980). The exact current PR head passed toolchain audit [50580058779](https://github.com/danimesq/kernel/actions/runs/50580058779); its full kernel build [50580058768](https://github.com/danimesq/kernel/actions/runs/50580058768) is also still in progress.
 
 The existing `mmio.dtb` fixture now exercises:
 - a valid two-entry `reg` property at `/reserved-memory/buffers@3000`;
