@@ -722,6 +722,11 @@ pub static mut IRQ_CHIP: IrqChipCore = IrqChipCore {
 pub fn init(fdt: &Fdt) {
     let result = unsafe { IRQ_CHIP.init(Some(fdt)) };
     if let Err(error) = result {
+        // Keep a stable serial marker for the production malformed-DTB QEMU
+        // gate. This is emitted only after the fallible controller path has
+        // returned an error, before normal logging or later device setup.
+        #[cfg(target_arch = "arm")]
+        crate::arch::armv7::debug::early_marker(b"FDT IRQ CONTROLLER INIT REJECTED");
         error!("FDT IRQ controller initialization was rejected: {:?}", error);
     }
 }
