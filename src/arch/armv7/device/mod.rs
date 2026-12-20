@@ -61,7 +61,7 @@ pub unsafe fn init_devicetree(fdt: &Fdt<'_>) {
             warn!("ARMv7 device tree has no root interrupt-parent");
         }
 
-        psci::init(fdt);
+        psci::init();
         generic_timer::init();
     }
 }
