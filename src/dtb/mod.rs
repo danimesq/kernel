@@ -1,9 +1,11 @@
 #[cfg(dtb)]
 pub mod irqchip;
+#[cfg(any(dtb, test))]
+pub mod irqgraph;
 pub mod serial;
 
 #[cfg(dtb)]
-use crate::dtb::irqchip::IrqCell;
+use crate::dtb::irqgraph::IrqCell;
 use crate::startup::memory::{register_memory_region, BootloaderMemoryKind};
 use core::slice;
 use fdt::{
@@ -969,36 +971,6 @@ pub(crate) fn interrupt_parent_phandle<'a>(
 }
 
 #[cfg(dtb)]
-pub(crate) fn decode_legacy_interrupt(bytes: &[u8], cells: usize, idx: usize) -> Option<IrqCell> {
-    if !(1..=3).contains(&cells) {
-        return None;
-    }
-    let specifier_size = cells.checked_mul(core::mem::size_of::<u32>())?;
-    if bytes.len() % specifier_size != 0 {
-        return None;
-    }
-
-    let start = idx.checked_mul(specifier_size)?;
-    let specifier = bytes.get(start..start.checked_add(specifier_size)?)?;
-    let read_cell = |cell: usize| {
-        let offset = cell.checked_mul(4)?;
-        let bytes: [u8; 4] = specifier.get(offset..offset.checked_add(4)?)?.try_into().ok()?;
-        Some(u32::from_be_bytes(bytes))
-    };
-
-    match cells {
-        1 => Some(IrqCell::L1(read_cell(0)?)),
-        2 => Some(IrqCell::L2(read_cell(0)?, read_cell(1)?)),
-        3 => Some(IrqCell::L3(
-            read_cell(0)?,
-            read_cell(1)?,
-            read_cell(2)?,
-        )),
-        _ => None,
-    }
-}
-
-#[cfg(dtb)]
 pub fn get_interrupt<'a>(fdt: &Fdt<'a>, node: &FdtNode<'a>, idx: usize) -> Option<IrqCell> {
     // interrupts-extended has its own per-entry phandles and takes precedence
     // over the legacy property. This ARMv7 timer path does not decode it yet.
@@ -1014,7 +986,7 @@ pub fn get_interrupt<'a>(fdt: &Fdt<'a>, node: &FdtNode<'a>, idx: usize) -> Optio
         return None;
     }
     let cells = usize::try_from(raw_u32_property(&parent, "#interrupt-cells")?).ok()?;
-    decode_legacy_interrupt(interrupts, cells, idx)
+    irqgraph::decode_legacy_interrupt(interrupts, cells, idx)
 }
 
 pub fn diag_uart_node<'a>(dtb: &Fdt<'a>) -> Option<FdtNode<'a>> {
@@ -1245,130 +1217,6 @@ mod tests {
                 u32::from_ne_bytes(word)
             })
             .collect()
-    }
-
-    // Build an IRQ graph fixture independently of MMIO layout. Property bytes
-    // are supplied verbatim so malformed phandles and interrupt records reach
-    // the exact production graph decoder under test.
-    #[cfg(dtb)]
-    fn synthetic_irq_graph_words(
-        controller_properties: &[(&str, &[u8])],
-        inherited_properties: &[(&str, &[u8])],
-        device_properties: &[(&str, &[u8])],
-        duplicate_controller: bool,
-    ) -> Vec<u32> {
-        let mut structure = Vec::new();
-        let mut strings = Vec::new();
-
-        append_node_start(&mut structure, "");
-        append_node_start(&mut structure, "soc");
-        for (name, value) in inherited_properties {
-            append_property(&mut structure, &mut strings, name, value);
-        }
-
-        let append_controller = |name: &str,
-                                 structure: &mut Vec<u8>,
-                                 strings: &mut Vec<u8>| {
-            append_node_start(structure, name);
-            append_property(structure, strings, "compatible", b"arm,gic-400\0");
-            for (property, value) in controller_properties {
-                append_property(structure, strings, property, value);
-            }
-            append_node_end(structure);
-        };
-
-        append_controller("interrupt-controller@0", &mut structure, &mut strings);
-        if duplicate_controller {
-            append_controller(
-                "duplicate-interrupt-controller@1",
-                &mut structure,
-                &mut strings,
-            );
-        }
-
-        append_node_start(&mut structure, "device@0");
-        for (name, value) in device_properties {
-            append_property(&mut structure, &mut strings, name, value);
-        }
-        append_node_end(&mut structure);
-        append_node_end(&mut structure); // soc
-        append_node_end(&mut structure); // root
-        append_be32(&mut structure, 9); // FDT_END
-
-        const HEADER_SIZE: usize = 40;
-        const RESERVE_MAP_SIZE: usize = 16;
-        let structure_offset = HEADER_SIZE + RESERVE_MAP_SIZE;
-        let strings_offset = structure_offset + structure.len();
-        let total_size = strings_offset + strings.len();
-
-        let mut blob = Vec::with_capacity(total_size);
-        for field in [
-            0xD00D_FEED,
-            total_size as u32,
-            structure_offset as u32,
-            strings_offset as u32,
-            HEADER_SIZE as u32,
-            17,
-            16,
-            0,
-            strings.len() as u32,
-            structure.len() as u32,
-        ] {
-            append_be32(&mut blob, field);
-        }
-        blob.extend_from_slice(&[0; RESERVE_MAP_SIZE]);
-        blob.extend_from_slice(&structure);
-        blob.extend_from_slice(&strings);
-
-        blob.chunks(4)
-            .map(|chunk| {
-                let mut word = [0; 4];
-                word[..chunk.len()].copy_from_slice(chunk);
-                u32::from_ne_bytes(word)
-            })
-            .collect()
-    }
-
-    #[cfg(dtb)]
-    fn synthetic_irq_specifier(
-        controller_properties: &[(&str, &[u8])],
-        inherited_properties: &[(&str, &[u8])],
-        device_properties: &[(&str, &[u8])],
-        duplicate_controller: bool,
-    ) -> syscall::Result<(u32, super::IrqCell)> {
-        let words = synthetic_irq_graph_words(
-            controller_properties,
-            inherited_properties,
-            device_properties,
-            duplicate_controller,
-        );
-        let fdt = fdt::Fdt::new_fallible(&words).expect("synthetic IRQ DTB header is valid");
-        let node = fdt
-            .find_node("/soc/device@0")
-            .expect("synthetic IRQ device path is valid")
-            .expect("synthetic IRQ device exists");
-        let (parent, specifier) =
-            super::irqchip::interrupt_specifier_fallible(&fdt, node, 0)?;
-        Ok((parent.as_u32(), specifier))
-    }
-
-    #[cfg(dtb)]
-    fn assert_synthetic_irq_rejected(
-        controller_properties: &[(&str, &[u8])],
-        inherited_properties: &[(&str, &[u8])],
-        device_properties: &[(&str, &[u8])],
-        duplicate_controller: bool,
-    ) {
-        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            synthetic_irq_specifier(
-                controller_properties,
-                inherited_properties,
-                device_properties,
-                duplicate_controller,
-            )
-        }));
-        assert!(outcome.is_ok(), "malformed IRQ graph must return, not unwind");
-        assert!(outcome.unwrap().is_err(), "malformed IRQ graph must be rejected");
     }
 
     fn synthetic_gic_reg() -> Vec<u8> {
@@ -1643,214 +1491,6 @@ mod tests {
         assert_eq!(fdt_string_list_contains(b"arm,psci-1.0", psci), None);
         assert_eq!(fdt_string_list_contains(b"arm,psci-1.0\0\0", psci), None);
         assert_eq!(fdt_string_list_contains(b"\0", psci), None);
-    }
-
-    #[cfg(dtb)]
-    #[test]
-    fn fallible_irq_graph_decodes_inherited_and_extended_specifiers() {
-        let phandle = encode_cells(&[1]);
-        let interrupt_cells = encode_cells(&[3]);
-        let marker: &[u8] = &[];
-        let inherited_parent = encode_cells(&[1]);
-        let legacy_interrupt = encode_cells(&[0, 37, 4]);
-        let controller = [
-            ("phandle", phandle.as_slice()),
-            ("interrupt-controller", marker),
-            ("#interrupt-cells", interrupt_cells.as_slice()),
-        ];
-
-        assert_eq!(
-            synthetic_irq_specifier(
-                &controller,
-                &[("interrupt-parent", inherited_parent.as_slice())],
-                &[("interrupts", legacy_interrupt.as_slice())],
-                false,
-            )
-            .unwrap(),
-            (1, super::IrqCell::L3(0, 37, 4))
-        );
-
-        // interrupts-extended has precedence and resolves its own provider,
-        // independently of an inherited interrupt-parent property.
-        let extended_interrupt = encode_cells(&[1, 0, 45, 8]);
-        assert_eq!(
-            synthetic_irq_specifier(
-                &controller,
-                &[],
-                &[("interrupts-extended", extended_interrupt.as_slice())],
-                false,
-            )
-            .unwrap(),
-            (1, super::IrqCell::L3(0, 45, 8))
-        );
-    }
-
-    #[cfg(dtb)]
-    #[test]
-    fn malformed_irq_graph_properties_return_errors_without_panicking() {
-        let phandle = encode_cells(&[1]);
-        let interrupt_cells = encode_cells(&[3]);
-        let marker: &[u8] = &[];
-        let inherited_parent = encode_cells(&[1]);
-        let valid_interrupt = encode_cells(&[0, 37, 4]);
-        let valid_controller = [
-            ("phandle", phandle.as_slice()),
-            ("interrupt-controller", marker),
-            ("#interrupt-cells", interrupt_cells.as_slice()),
-        ];
-
-        // Truncated, reserved and unresolved inherited provider references.
-        for bad_parent in [
-            vec![0, 0, 1],
-            encode_cells(&[0]),
-            encode_cells(&[u32::MAX]),
-            encode_cells(&[99]),
-        ] {
-            assert_synthetic_irq_rejected(
-                &valid_controller,
-                &[("interrupt-parent", bad_parent.as_slice())],
-                &[("interrupts", valid_interrupt.as_slice())],
-                false,
-            );
-        }
-
-        // Missing, conflicting, duplicate and malformed controller phandles.
-        assert_synthetic_irq_rejected(
-            &[
-                ("interrupt-controller", marker),
-                ("#interrupt-cells", interrupt_cells.as_slice()),
-            ],
-            &[("interrupt-parent", inherited_parent.as_slice())],
-            &[("interrupts", valid_interrupt.as_slice())],
-            false,
-        );
-        let conflicting_legacy = encode_cells(&[2]);
-        assert_synthetic_irq_rejected(
-            &[
-                ("phandle", phandle.as_slice()),
-                ("linux,phandle", conflicting_legacy.as_slice()),
-                ("interrupt-controller", marker),
-                ("#interrupt-cells", interrupt_cells.as_slice()),
-            ],
-            &[("interrupt-parent", inherited_parent.as_slice())],
-            &[("interrupts", valid_interrupt.as_slice())],
-            false,
-        );
-        assert_synthetic_irq_rejected(
-            &valid_controller,
-            &[("interrupt-parent", inherited_parent.as_slice())],
-            &[("interrupts", valid_interrupt.as_slice())],
-            true,
-        );
-
-        // Malformed and unsupported #interrupt-cells encodings.
-        for cell_property in [
-            None,
-            Some(Vec::new()),
-            Some(encode_cells(&[0])),
-            Some(encode_cells(&[4])),
-            Some(vec![0, 0, 0]),
-        ] {
-            let mut controller = vec![
-                ("phandle", phandle.as_slice()),
-                ("interrupt-controller", marker),
-            ];
-            if let Some(value) = cell_property.as_ref() {
-                controller.push(("#interrupt-cells", value.as_slice()));
-            }
-            assert_synthetic_irq_rejected(
-                &controller,
-                &[("interrupt-parent", inherited_parent.as_slice())],
-                &[("interrupts", valid_interrupt.as_slice())],
-                false,
-            );
-        }
-
-        // The provider marker must be present and empty.
-        assert_synthetic_irq_rejected(
-            &[
-                ("phandle", phandle.as_slice()),
-                ("#interrupt-cells", interrupt_cells.as_slice()),
-            ],
-            &[("interrupt-parent", inherited_parent.as_slice())],
-            &[("interrupts", valid_interrupt.as_slice())],
-            false,
-        );
-        assert_synthetic_irq_rejected(
-            &[
-                ("phandle", phandle.as_slice()),
-                ("interrupt-controller", &[1]),
-                ("#interrupt-cells", interrupt_cells.as_slice()),
-            ],
-            &[("interrupt-parent", inherited_parent.as_slice())],
-            &[("interrupts", valid_interrupt.as_slice())],
-            false,
-        );
-
-        // Legacy and extended payloads reject partial cells and truncated
-        // phandle/specifier records rather than silently ignoring a suffix.
-        let mut partial_legacy = valid_interrupt.clone();
-        partial_legacy.push(0xAA);
-        assert_synthetic_irq_rejected(
-            &valid_controller,
-            &[("interrupt-parent", inherited_parent.as_slice())],
-            &[("interrupts", partial_legacy.as_slice())],
-            false,
-        );
-        for malformed_extended in [
-            Vec::new(),
-            vec![0, 0, 1],
-            {
-                let mut value = phandle.clone();
-                value.extend_from_slice(&valid_interrupt[..11]);
-                value
-            },
-            encode_cells(&[99, 0, 37, 4]),
-        ] {
-            assert_synthetic_irq_rejected(
-                &valid_controller,
-                &[],
-                &[("interrupts-extended", malformed_extended.as_slice())],
-                false,
-            );
-        }
-    }
-
-    #[cfg(dtb)]
-    #[test]
-    fn decodes_legacy_interrupt_specifiers_with_one_two_and_three_cells() {
-        assert_eq!(
-            decode_legacy_interrupt(&[0, 0, 0, 5], 1, 0),
-            Some(super::IrqCell::L1(5))
-        );
-        assert_eq!(
-            decode_legacy_interrupt(&[0, 0, 0, 5, 0, 0, 0, 4], 2, 0),
-            Some(super::IrqCell::L2(5, 4))
-        );
-        assert_eq!(
-            decode_legacy_interrupt(
-                &[0, 0, 0, 0, 0, 0, 0, 9, 0, 0, 0, 4],
-                3,
-                0
-            ),
-            Some(super::IrqCell::L3(0, 9, 4))
-        );
-    }
-
-    #[cfg(dtb)]
-    #[test]
-    fn rejects_unsupported_or_truncated_interrupt_specifiers() {
-        assert_eq!(decode_legacy_interrupt(&[], 0, 0), None);
-        assert_eq!(decode_legacy_interrupt(&[0; 16], 4, 0), None);
-        assert_eq!(decode_legacy_interrupt(&[0; 5], 1, 0), None);
-        assert_eq!(decode_legacy_interrupt(&[0; 4], 2, 0), None);
-    }
-
-    #[cfg(dtb)]
-    #[test]
-    fn rejects_interrupt_specifier_indices_outside_the_property() {
-        assert_eq!(decode_legacy_interrupt(&[0, 0, 0, 5], 1, 1), None);
-        assert_eq!(decode_legacy_interrupt(&[0; 8], 2, usize::MAX), None);
     }
 
     #[test]
