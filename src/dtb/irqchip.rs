@@ -159,10 +159,25 @@ fn first_compatible<'a>(node: &FallibleFdtNode<'a>) -> Result<&'a str> {
 }
 
 fn require_interrupt_controller(node: &FallibleFdtNode<'_>) -> Result<()> {
+    let name = node.name().map(|value| value.name).unwrap_or("<invalid-node-name>");
+    let compatible = first_compatible(node).unwrap_or("<missing-or-invalid-compatible>");
+    let phandle = node_phandle(node).unwrap_or(None).unwrap_or(u32::MAX);
     match raw_property(node, "interrupt-controller")? {
         Some(value) if value.is_empty() => Ok(()),
-        Some(_) => Err(irq_graph_error("interrupt-controller marker is not empty")),
-        None => Err(irq_graph_error("interrupt parent is not an interrupt controller")),
+        Some(value) => {
+            error!(
+                "FDT IRQ parent candidate rejected: node={}, compatible={}, phandle={:#010x}, marker_len={}",
+                name, compatible, phandle, value.len()
+            );
+            Err(irq_graph_error("interrupt-controller marker is not empty"))
+        }
+        None => {
+            error!(
+                "FDT IRQ parent candidate rejected: node={}, compatible={}, phandle={:#010x}, missing interrupt-controller marker",
+                name, compatible, phandle
+            );
+            Err(irq_graph_error("interrupt parent is not an interrupt controller"))
+        }
     }
 }
 
