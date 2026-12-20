@@ -46,30 +46,20 @@ The target build and test workflow must still pass on the resulting source head.
 
 ### 🌈 1. GICv2 MMIO and `reg` adversarial fixtures
 
-**Initial implementation added; host and AArch32 checks passed, QEMU smoke pending.** The GICv2 path now calls the shared `first_two_fallible_reg_entries` helper before translating either MMIO window. The helper returns a parsing error when `reg` is missing or has fewer than two entries, and performs no MMIO access. On code commit [1d92bb8](https://github.com/danimesq/kernel/commit/1d92bb8aa2c227f8bedd5bf8536bef77f7c93c55), host regression tests passed (59 passed, 0 failed, 1 pre-existing isolated test filtered), as did the complete AArch32 kernel check, ELF link/metadata validation and Cortex-A7 QEMU smoke. The full workflow [50580012980](https://github.com/danimesq/kernel/actions/runs/50580012980) completed successfully. A documentation-only refresh triggered another exact-head run; the latest toolchain audit [50580058779](https://github.com/danimesq/kernel/actions/runs/50580058779) passed, while the full kernel recheck [50580058768](https://github.com/danimesq/kernel/actions/runs/50580058768) was still in progress at this checkpoint.
+**Synthetic fixture matrix added; exact-head host/AArch32 workflow and production QEMU gate are running.** The GICv2 path calls the shared `first_two_fallible_reg_entries` helper before translating either MMIO window. The new fixture builder creates a real synthetic DTB with a complete `arm,gic-400` node, its two register windows and an ancestor bus `ranges` property.
 
-The existing `mmio.dtb` fixture now exercises:
-- a valid two-entry `reg` property at `/reserved-memory/buffers@3000`;
-- a node with no `reg` property;
-- a node with only one `reg` entry.
+The existing `mmio.dtb` coverage remains, and the synthetic GIC fixture now verifies:
+- both valid distributor and CPU-interface windows decode and translate through the production helpers;
+- truncated `reg` bytes, a single window and a partial trailing cell return an error;
+- an ancestor `ranges` property with a valid record plus an incomplete trailing record is rejected;
+- a complete, valid but non-covering range returns `Ok(None)`, distinct from malformed input;
+- malformed cases return through `Result` under `catch_unwind`, with no panic.
 
-The implementation is recorded in [46758e6](https://github.com/danimesq/kernel/commit/46758e67dac9d6de002c865c27730e65a1439748) and [1d92bb8](https://github.com/danimesq/kernel/commit/1d92bb8aa2c227f8bedd5bf8536bef77f7c93c55). This is the first adversarial slice, not the complete matrix.
+The pinned `fdt` crate's `RangesIter` stops when it reaches an incomplete final record. The production `translate_mmio_address_fallible` now checks the raw `ranges` byte length against the child bus and parent address-cell geometry before invoking that iterator.
 
-Next expand into malformed/truncated `reg` bytes, malformed ancestor `ranges`, non-covering windows and `PHYS_OFFSET` overflow.
+Implementation commits: [17294c0](https://github.com/danimesq/kernel/commit/17294c0a2efd7d785bad1d779b4198af6e753ba5) and [564acc1](https://github.com/danimesq/kernel/commit/564acc1b756702447b2fa01fedf5ed70cff76d25). At this checkpoint, exact-head kernel workflow [50581340398](https://github.com/danimesq/kernel/actions/runs/50581340398) had passed host tests, AArch32 check/link and ELF metadata validation; its standalone Cortex-A7 smoke was still in progress.
 
-Start with the remaining concrete register-decoding cases before expanding the entire IRQ graph:
-
-- no GIC `reg` property;
-- malformed or truncated `reg` property;
-- no register entries;
-- only one register entry when distributor and CPU interface are both required;
-- malformed/truncated `ranges` at each ancestor;
-- valid ranges that do not cover the complete register window;
-- child and parent range-end arithmetic overflow;
-- `PHYS_OFFSET` addition overflow;
-- exact-end and one-byte-over boundary cases.
-
-Tests must exercise the production parsing/translation helpers, not a test-only reimplementation. Keep MMIO register reads/writes out of host parser tests; malformed DTB input must be rejected before hardware access.
+The remaining MMIO item on the current checklist is `PHYS_OFFSET` addition overflow. Keep child/parent range arithmetic and exact boundary cases in the broader translation regression matrix.
 
 ### 🌈 2. FDT and IRQ graph adversarial fixtures
 
@@ -97,18 +87,17 @@ Assert the specific error/rejection outcome where practical. Do not merely asser
 
 ### 🌈 4. Negative production QEMU gate
 
-Add a test-only malformed DTB fixture to the production-loader QEMU path.
+**Implemented in bootloader PR [#3](https://github.com/danimesq/bootloader/pull/3); CI result pending.**
 
-Acceptance criteria:
+The new fixture generator dumps the QEMU `virt` device tree used by the production test, changes only the GICv2 node's `reg` property to retain a single register window, then recompiles the DTB for `-dtb`. This leaves the memory map, PL011, VirtIO and other QEMU-generated nodes intact.
 
-- the real loader passes the intentionally malformed DTB to the real kernel;
-- the relevant FDT/IRQ initialization path emits a stable rejection marker;
-- the path does not emit a kernel panic marker or enter a panic handler;
-- initialization does not report the affected controller as successfully initialized;
-- the test distinguishes controlled rejection from an early silent halt or a QEMU timeout;
-- the existing valid-DTB production QEMU smoke remains a required independent positive gate.
+The production kernel emits the stable serial marker `ARMV7: FDT IRQ CONTROLLER INIT REJECTED` only after the fallible IRQ initialization path returns an error. The full-kernel QEMU runner has a separate `negative-gic-reg` mode and requires:
+- production-loader entry and handoff markers;
+- real kernel `KMAIN` entry followed by the IRQ rejection marker;
+- no `KERNEL PANIC`, unhandled ARMv7 data abort or successful `GICv2 initialized` marker;
+- the QEMU process to remain alive until the bounded timeout, so an early silent exit is not accepted as a pass.
 
-The negative fixture must target a failure that can be injected without relying on arbitrary memory corruption. Prefer a malformed GIC `reg` or IRQ-controller property over an invalid top-level pointer.
+The valid-DTB production userspace smoke remains a separate required step in the same workflow. The workflow checks out the kernel revision containing the GIC fixtures and stable marker, then runs the positive and negative production-loader gates independently. Bootloader workflow [50581460504](https://github.com/danimesq/bootloader/actions/runs/50581460504) was still in progress at this documentation checkpoint, so this section is not yet marked passed.
 
 ### 🌈 5. Separate architecture migrations
 
