@@ -449,7 +449,7 @@ mod tests {
             .expect("synthetic IRQ device path is valid")
             .expect("synthetic IRQ device exists");
         let (parent, specifier) =
-            super::irqchip::interrupt_specifier_fallible(&fdt, node, 0)?;
+            super::interrupt_specifier_fallible(&fdt, node, 0)?;
         Ok((parent.as_u32(), specifier))
     }
 
@@ -471,7 +471,6 @@ mod tests {
         assert!(outcome.unwrap().is_err(), "malformed IRQ graph must be rejected");
     }
 
-#[cfg(dtb)]
     #[test]
     fn fallible_irq_graph_decodes_inherited_and_extended_specifiers() {
         let phandle = encode_cells(&[1]);
@@ -641,7 +640,6 @@ mod tests {
         }
     }
 
-#[cfg(dtb)]
     #[test]
     fn decodes_legacy_interrupt_specifiers_with_one_two_and_three_cells() {
         assert_eq!(
