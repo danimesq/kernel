@@ -207,8 +207,18 @@ fn inherited_interrupt_parent<'a>(
         candidate = current.parent();
     }
 
-    node.parent()
-        .ok_or_else(|| irq_graph_error("interrupt has no parent controller"))
+    let child_name = node.name().map(|value| value.name).unwrap_or("<invalid-node-name>");
+    let fallback_parent = node.parent();
+    let parent_name = fallback_parent
+        .as_ref()
+        .and_then(|parent| parent.name().ok())
+        .map(|value| value.name)
+        .unwrap_or("<no-parent>");
+    error!(
+        "FDT IRQ parent fallback: source_node={}, direct_parent={}, no inherited interrupt-parent property was found",
+        child_name, parent_name
+    );
+    fallback_parent.ok_or_else(|| irq_graph_error("interrupt has no parent controller"))
 }
 
 fn gate_interrupt_address(addr: IrqCell) -> Option<IrqCell> {
