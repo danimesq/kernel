@@ -80,6 +80,21 @@ The migration is present in commits [fb155d5](https://github.com/danimesq/kernel
 
 This is an adjacent boot-time parser hardening step, not part of the GIC adversarial fixture matrix and not proof that all ARMv7 boot-time FDT consumers are migrated.
 
+### 🌈 GICv2 register-pair validation: initial adversarial slice
+
+The GICv2 parser now uses `first_two_fallible_reg_entries` from the shared DTB module before translating or touching either register window.
+
+The helper reads the first two `reg` entries through `FallibleFdtNode::reg()` and returns `FdtError::InvalidPropertyValue` if the property is missing or incomplete. It performs no MMIO reads or writes.
+
+Host tests use the existing `mmio.dtb` fixture to verify:
+- a valid pair of register regions;
+- rejection when `reg` is absent;
+- rejection when only one region is present.
+
+Commits: [46758e6](https://github.com/danimesq/kernel/commit/46758e67dac9d6de002c865c27730e65a1439748) and [1d92bb8](https://github.com/danimesq/kernel/commit/1d92bb8aa2c227f8bedd5bf8536bef77f7c93c55).
+
+This is intentionally partial. Malformed/truncated property bytes, malformed ancestor `ranges`, non-covering ranges and `PHYS_OFFSET` overflow remain open.
+
 ### 🌈 Runtime IRQ bounds
 
 The audit branch uses checked access in:
@@ -103,7 +118,7 @@ Invalid internal indices fail closed instead of indexing outside the relevant ta
 ## 🌈 Remaining blockers
 
 1. **Adversarial FDT fixtures:** add malformed/truncated header, node and property fixtures; missing/duplicate/reserved phandles; malformed inherited parents; missing/zero/unsupported `#interrupt-cells`; truncated `interrupts` and `interrupts-extended`; and self/cyclic controller graphs. Assert explicit error outcomes. Use `catch_unwind` in host tests where unwind support is available to distinguish a returned error from an accidental panic.
-2. **GIC/MMIO negative fixtures:** cover absent or malformed GIC `reg`, truncated register lists, malformed `ranges`, overflowing child/parent windows, and addresses outside every ancestor window.
+2. **Remaining GIC/MMIO negative fixtures:** absent `reg` and a one-entry `reg` are now covered. Still add malformed/truncated property bytes, malformed `ranges`, overflowing child/parent windows, non-covering ranges and `PHYS_OFFSET` overflow.
 3. **Negative QEMU gate:** boot a deliberately malformed IRQ-DTB fixture and require a controlled error/rejection without a kernel panic. A successful normal boot alone does not prove malformed input handling.
 4. **Other architectures:** AArch64 GIC/BCM and RISC-V PLIC/HLIC still use legacy panic-mode FDT/controller paths. A repository-wide no-panic claim requires separate migrations and tests.
 5. **Adjacent boot-time FDT consumers:** PSCI discovery is now migrated on this branch. Audit remaining ARMv7 boot-time consumers separately; do not infer a platform-wide guarantee from the PSCI change.
