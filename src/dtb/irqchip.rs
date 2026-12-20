@@ -1,4 +1,9 @@
-use super::{FallibleFdt, FallibleFdtNode, Fdt};
+use super::{FallibleFdt, Fdt};
+use super::irqgraph::{
+    collect_nodes, first_compatible, irq_graph_error, node_phandle,
+    parse_controller_connections, IrqConnection,
+};
+pub use super::irqgraph::IrqCell;
 use crate::{
     arch::device::irqchip::new_irqchip, cpu_set::LogicalCpuId, scheme::irq::irq_trigger,
     sync::CleanLockToken,
@@ -9,14 +14,6 @@ use syscall::{Error, Result, EINVAL};
 
 pub trait InterruptHandler {
     fn irq_handler(&mut self, irq: u32, token: &mut CleanLockToken);
-}
-
-#[derive(Debug, Copy, Clone, PartialEq, Eq)]
-#[allow(dead_code)]
-pub enum IrqCell {
-    L1(u32),
-    L2(u32, u32),
-    L3(u32, u32, u32),
 }
 
 pub trait InterruptController: InterruptHandler {
@@ -58,12 +55,6 @@ pub trait InterruptController: InterruptHandler {
     fn irq_to_virq(&self, hwirq: u32) -> Option<usize>;
 }
 
-pub struct IrqConnection {
-    pub parent_phandle: PHandle,
-    pub parent: usize, // parent idx in chiplist
-    pub parent_interrupt: Option<IrqCell>,
-}
-
 pub struct IrqChipItem {
     pub phandle: PHandle,
     pub parents: Vec<IrqConnection>,
@@ -86,253 +77,6 @@ pub struct IrqDescItem {
 pub struct IrqDesc {
     pub basic: IrqDescItem,
     pub handler: Option<Box<dyn InterruptHandler>>,
-}
-
-fn irq_graph_error(message: &str) -> Error {
-    error!("invalid FDT IRQ controller graph: {}", message);
-    Error::new(EINVAL)
-}
-
-fn collect_nodes<'a>(fdt: &FallibleFdt<'a>) -> Result<Vec<FallibleFdtNode<'a>>> {
-    let iterator = fdt
-        .all_nodes()
-        .map_err(|_| irq_graph_error("malformed FDT node tree"))?;
-    let mut nodes = Vec::new();
-
-    for entry in iterator {
-        let (_, node) =
-            entry.map_err(|_| irq_graph_error("malformed FDT node tree"))?;
-        nodes.push(node);
-    }
-
-    Ok(nodes)
-}
-
-fn raw_property<'a>(node: &FallibleFdtNode<'a>, name: &str) -> Result<Option<&'a [u8]>> {
-    node.raw_property(name)
-        .map(|property| property.map(|property| property.value))
-        .map_err(|_| irq_graph_error("malformed property encoding"))
-}
-
-fn raw_u32_property(node: &FallibleFdtNode<'_>, name: &str) -> Result<Option<u32>> {
-    let Some(value) = raw_property(node, name)? else {
-        return Ok(None);
-    };
-    let bytes: [u8; 4] = value
-        .try_into()
-        .map_err(|_| irq_graph_error("32-bit FDT property has an invalid length"))?;
-    Ok(Some(u32::from_be_bytes(bytes)))
-}
-
-fn node_phandle(node: &FallibleFdtNode<'_>) -> Result<Option<u32>> {
-    let standard = raw_u32_property(node, "phandle")?;
-    let legacy = raw_u32_property(node, "linux,phandle")?;
-    match (standard, legacy) {
-        (Some(a), Some(b)) if a != b => {
-            Err(irq_graph_error("phandle and linux,phandle disagree"))
-        }
-        (Some(value), _) | (_, Some(value)) if value != 0 && value != u32::MAX => {
-            Ok(Some(value))
-        }
-        (Some(_), _) | (_, Some(_)) => Err(irq_graph_error("reserved phandle value")),
-        _ => Ok(None),
-    }
-}
-
-fn resolve_phandle<'a>(
-    nodes: &[FallibleFdtNode<'a>],
-    phandle: u32,
-) -> Result<FallibleFdtNode<'a>> {
-    if phandle == 0 || phandle == u32::MAX {
-        return Err(irq_graph_error("reserved interrupt phandle"));
-    }
-
-    let mut resolved = None;
-    for candidate in nodes {
-        if node_phandle(candidate)? == Some(phandle) {
-            if resolved.is_some() {
-                return Err(irq_graph_error("duplicate phandle in FDT"));
-            }
-            resolved = Some(*candidate);
-        }
-    }
-
-    resolved.ok_or_else(|| irq_graph_error("interrupt phandle does not resolve"))
-}
-
-fn first_compatible<'a>(node: &FallibleFdtNode<'a>) -> Result<&'a str> {
-    let value = raw_property(node, "compatible")?
-        .ok_or_else(|| irq_graph_error("interrupt controller has no compatible property"))?;
-    if value.last() != Some(&0) {
-        return Err(irq_graph_error("unterminated compatible string list"));
-    }
-    let first = value
-        .split(|byte| *byte == 0)
-        .next()
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| irq_graph_error("empty compatible string"))?;
-    core::str::from_utf8(first).map_err(|_| irq_graph_error("compatible string is not UTF-8"))
-}
-
-fn require_interrupt_controller(node: &FallibleFdtNode<'_>) -> Result<()> {
-    match raw_property(node, "interrupt-controller")? {
-        Some(value) if value.is_empty() => Ok(()),
-        Some(_) => Err(irq_graph_error("interrupt-controller marker is not empty")),
-        None => Err(irq_graph_error("interrupt parent is not an interrupt controller")),
-    }
-}
-
-fn interrupt_cells(node: &FallibleFdtNode<'_>) -> Result<usize> {
-    let cells = raw_u32_property(node, "#interrupt-cells")?
-        .ok_or_else(|| irq_graph_error("interrupt controller has no valid #interrupt-cells"))?;
-    let cells =
-        usize::try_from(cells).map_err(|_| irq_graph_error("#interrupt-cells does not fit usize"))?;
-    if !(1..=3).contains(&cells) {
-        return Err(irq_graph_error("only 1, 2, or 3 interrupt cells are supported"));
-    }
-    Ok(cells)
-}
-
-fn inherited_interrupt_parent<'a>(
-    nodes: &[FallibleFdtNode<'a>],
-    node: FallibleFdtNode<'a>,
-) -> Result<FallibleFdtNode<'a>> {
-    let mut candidate = Some(node);
-    while let Some(current) = candidate {
-        if let Some(value) = raw_property(&current, "interrupt-parent")? {
-            let bytes: [u8; 4] = value
-                .try_into()
-                .map_err(|_| irq_graph_error("interrupt-parent must contain one cell"))?;
-            return resolve_phandle(nodes, u32::from_be_bytes(bytes));
-        }
-        candidate = current.parent();
-    }
-
-    node.parent()
-        .ok_or_else(|| irq_graph_error("interrupt has no parent controller"))
-}
-
-/// Resolve one interrupt specifier from a device node using the same
-/// FallibleFdt graph rules used during controller discovery.
-pub(crate) fn interrupt_specifier_fallible<'a>(
-    fdt: &FallibleFdt<'a>,
-    node: FallibleFdtNode<'a>,
-    index: usize,
-) -> Result<(PHandle, IrqCell)> {
-    let nodes = collect_nodes(fdt)?;
-    let connections = parse_controller_connections(&nodes, node)?;
-    let connection = connections
-        .get(index)
-        .ok_or_else(|| irq_graph_error("requested interrupt specifier is absent"))?;
-    let specifier = connection
-        .parent_interrupt
-        .ok_or_else(|| irq_graph_error("interrupt specifier has no decodable address"))?;
-    Ok((connection.parent_phandle, specifier))
-}
-
-fn gate_interrupt_address(addr: IrqCell) -> Option<IrqCell> {
-    match addr {
-        IrqCell::L1(u32::MAX) | IrqCell::L2(u32::MAX, _) | IrqCell::L3(u32::MAX, _, _) => None,
-        _ => Some(addr),
-    }
-}
-
-fn decode_irq_specifier(bytes: &[u8], cells: usize) -> Result<IrqCell> {
-    crate::dtb::decode_legacy_interrupt(bytes, cells, 0)
-        .ok_or_else(|| irq_graph_error("truncated or malformed interrupt specifier"))
-}
-
-fn parse_controller_connections<'a>(
-    nodes: &[FallibleFdtNode<'a>],
-    node: FallibleFdtNode<'a>,
-) -> Result<Vec<IrqConnection>> {
-    let mut connections = Vec::new();
-
-    // interrupts-extended takes precedence and carries a phandle before each
-    // variable-length specifier. Resolve every provider independently.
-    if let Some(bytes) = raw_property(&node, "interrupts-extended")? {
-        if bytes.is_empty() {
-            return Err(irq_graph_error("empty interrupts-extended property"));
-        }
-
-        let mut offset = 0usize;
-        while offset < bytes.len() {
-            let phandle_end = offset
-                .checked_add(core::mem::size_of::<u32>())
-                .ok_or_else(|| irq_graph_error("interrupts-extended offset overflow"))?;
-            let phandle_bytes = bytes
-                .get(offset..phandle_end)
-                .ok_or_else(|| irq_graph_error("truncated interrupts-extended phandle"))?;
-            let phandle = u32::from_be_bytes(
-                phandle_bytes
-                    .try_into()
-                    .map_err(|_| irq_graph_error("invalid interrupts-extended phandle"))?,
-            );
-            offset = phandle_end;
-
-            let parent = resolve_phandle(nodes, phandle)?;
-            require_interrupt_controller(&parent)?;
-            let cells = interrupt_cells(&parent)?;
-            let specifier_size = cells
-                .checked_mul(core::mem::size_of::<u32>())
-                .ok_or_else(|| irq_graph_error("interrupt specifier size overflow"))?;
-            let specifier_end = offset
-                .checked_add(specifier_size)
-                .ok_or_else(|| irq_graph_error("interrupts-extended offset overflow"))?;
-            let specifier = bytes
-                .get(offset..specifier_end)
-                .ok_or_else(|| irq_graph_error("truncated interrupts-extended specifier"))?;
-            let parent_interrupt = decode_irq_specifier(specifier, cells)?;
-
-            connections.push(IrqConnection {
-                parent_phandle: PHandle::new(phandle),
-                parent: 0,
-                parent_interrupt: gate_interrupt_address(parent_interrupt),
-            });
-            offset = specifier_end;
-        }
-
-        return Ok(connections);
-    }
-
-    let Some(bytes) = raw_property(&node, "interrupts")? else {
-        return Ok(connections);
-    };
-    if bytes.is_empty() {
-        return Ok(connections);
-    }
-
-    let parent = inherited_interrupt_parent(nodes, node)?;
-    require_interrupt_controller(&parent)?;
-    let parent_phandle = node_phandle(&parent)?
-        .ok_or_else(|| irq_graph_error("interrupt parent has no valid phandle"))?;
-    let cells = interrupt_cells(&parent)?;
-    let specifier_size = cells
-        .checked_mul(core::mem::size_of::<u32>())
-        .ok_or_else(|| irq_graph_error("interrupt specifier size overflow"))?;
-    if bytes.len() % specifier_size != 0 {
-        return Err(irq_graph_error("legacy interrupts property has a truncated specifier"));
-    }
-
-    for index in 0..(bytes.len() / specifier_size) {
-        let start = index
-            .checked_mul(specifier_size)
-            .ok_or_else(|| irq_graph_error("legacy interrupt offset overflow"))?;
-        let end = start
-            .checked_add(specifier_size)
-            .ok_or_else(|| irq_graph_error("legacy interrupt offset overflow"))?;
-        let specifier = bytes
-            .get(start..end)
-            .ok_or_else(|| irq_graph_error("legacy interrupt specifier is out of bounds"))?;
-        let parent_interrupt = decode_irq_specifier(specifier, cells)?;
-        connections.push(IrqConnection {
-            parent_phandle: PHandle::new(parent_phandle),
-            parent: 0,
-            parent_interrupt: gate_interrupt_address(parent_interrupt),
-        });
-    }
-
-    Ok(connections)
 }
 
 // Build a deterministic parent-before-child order. Each child is released only
