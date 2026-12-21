@@ -207,6 +207,170 @@ pub fn foreach_addrsp(
     }
 }
 
+
+#[cfg(test)]
+mod exec_stack_tests {
+    use super::*;
+
+    fn request_payload(
+        header: &ExecStackHeader,
+        auxv: &[ExecStackAuxv],
+        argv: &[u8],
+        env: &[u8],
+    ) -> Vec<u8> {
+        let mut payload = Vec::new();
+        let header_bytes = unsafe {
+            core::slice::from_raw_parts(
+                (header as *const ExecStackHeader).cast::<u8>(),
+                size_of::<ExecStackHeader>(),
+            )
+        };
+        payload.extend_from_slice(header_bytes);
+        for entry in auxv {
+            let bytes = unsafe {
+                core::slice::from_raw_parts(
+                    (entry as *const ExecStackAuxv).cast::<u8>(),
+                    size_of::<ExecStackAuxv>(),
+                )
+            };
+            payload.extend_from_slice(bytes);
+        }
+        payload.extend_from_slice(argv);
+        payload.extend_from_slice(env);
+        payload
+    }
+
+    fn read_word(image: &[u8], stack_base: usize, address: usize) -> usize {
+        let offset = address - stack_base;
+        let bytes = image
+            .get(offset..offset + size_of::<usize>())
+            .expect("stack word must be in the image");
+        usize::from_ne_bytes(bytes.try_into().expect("native word size"))
+    }
+
+    fn required_auxv() -> Vec<ExecStackAuxv> {
+        vec![
+            ExecStackAuxv { key: EXEC_AT_REDOX_INHERITED_SIGIGNMASK, value: 0 },
+            ExecStackAuxv { key: EXEC_AT_REDOX_INHERITED_SIGPROCMASK, value: 0 },
+            ExecStackAuxv { key: EXEC_AT_REDOX_UMASK, value: 0o022 },
+            ExecStackAuxv { key: EXEC_AT_REDOX_PROC_FD, value: 3 },
+            ExecStackAuxv { key: EXEC_AT_REDOX_THR_FD, value: 4 },
+            ExecStackAuxv { key: EXEC_AT_REDOX_NS_FD, value: usize::MAX },
+            ExecStackAuxv { key: EXEC_AT_REDOX_CWD_FD, value: usize::MAX },
+            ExecStackAuxv { key: EXEC_AT_REDOX_FILETABLE_FD, value: usize::MAX },
+        ]
+    }
+
+    #[test]
+    fn kernel_builds_aligned_arg_env_and_auxv_tables() {
+        let argv = b"/bin/example\0--flag\0";
+        let env = b"MODE=test\0";
+        let auxv = required_auxv();
+        let header = ExecStackHeader {
+            magic: EXEC_STACK_MAGIC,
+            version: EXEC_STACK_VERSION,
+            flags: 0,
+            reserved: 0,
+            addrspace_fd: 5,
+            entry: PAGE_SIZE * 2,
+            stack_top: crate::USER_END_OFFSET,
+            stack_size: 64 * 1024,
+            argc: 2,
+            argv_size: argv.len(),
+            envc: 1,
+            env_size: env.len(),
+            auxc: auxv.len(),
+            cwd_size: 0,
+        };
+        let payload = request_payload(&header, &auxv, argv, env);
+
+        let (image, stack_base, sp) =
+            build_exec_stack_image(&payload, &header).expect("valid exec stack request");
+        assert_eq!(sp % 8, 0);
+        assert_eq!(read_word(&image, stack_base, sp), 2);
+
+        let argv0 = read_word(&image, stack_base, sp + size_of::<usize>());
+        let argv1 = read_word(
+            &image,
+            stack_base,
+            sp + size_of::<usize>() * 2,
+        );
+        let argv_null = read_word(
+            &image,
+            stack_base,
+            sp + size_of::<usize>() * 3,
+        );
+        assert_ne!(argv0, 0);
+        assert_ne!(argv1, 0);
+        assert_eq!(argv_null, 0);
+
+        let envp = sp + size_of::<usize>() * 4;
+        let env0 = read_word(&image, stack_base, envp);
+        let env_null = read_word(&image, stack_base, envp + size_of::<usize>());
+        assert_ne!(env0, 0);
+        assert_eq!(env_null, 0);
+
+        let argv0_offset = argv0 - stack_base;
+        assert_eq!(
+            image.get(argv0_offset..argv0_offset + b"/bin/example".len()),
+            Some(&b"/bin/example"[..])
+        );
+        let env0_offset = env0 - stack_base;
+        assert_eq!(
+            image.get(env0_offset..env0_offset + b"MODE=test".len()),
+            Some(&b"MODE=test"[..])
+        );
+
+        let auxv_start = envp + size_of::<usize>() * 2;
+        let mut cursor = auxv_start;
+        let mut saw_page_size = false;
+        loop {
+            let key = read_word(&image, stack_base, cursor);
+            let value = read_word(
+                &image,
+                stack_base,
+                cursor + size_of::<usize>(),
+            );
+            cursor += size_of::<usize>() * 2;
+            if key == EXEC_AT_NULL {
+                assert_eq!(value, 0);
+                break;
+            }
+            if key == EXEC_AT_PAGESZ {
+                assert_eq!(value, PAGE_SIZE);
+                saw_page_size = true;
+            }
+        }
+        assert!(saw_page_size);
+    }
+
+    #[test]
+    fn kernel_rejects_exec_stack_without_required_capabilities() {
+        let argv = b"program\0";
+        let env = b"";
+        let mut auxv = required_auxv();
+        auxv.retain(|entry| entry.key != EXEC_AT_REDOX_THR_FD);
+        let header = ExecStackHeader {
+            magic: EXEC_STACK_MAGIC,
+            version: EXEC_STACK_VERSION,
+            flags: 0,
+            reserved: 0,
+            addrspace_fd: 5,
+            entry: PAGE_SIZE * 2,
+            stack_top: crate::USER_END_OFFSET,
+            stack_size: 64 * 1024,
+            argc: 1,
+            argv_size: argv.len(),
+            envc: 0,
+            env_size: env.len(),
+            auxc: auxv.len(),
+            cwd_size: 0,
+        };
+        let payload = request_payload(&header, &auxv, argv, env);
+        assert!(build_exec_stack_image(&payload, &header).is_err());
+    }
+}
+
 fn new_handle(
     (handle, fl): (Handle, InternalFlags),
     token: &mut CleanLockToken,
