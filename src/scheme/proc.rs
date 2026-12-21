@@ -14,7 +14,10 @@ use crate::{
     },
     sync::{CleanLockToken, LockToken, RwLock, L1, L4},
     syscall::{
-        data::{ExecStackAuxv, ExecStackHeader, GrantDesc, Map, SetSighandlerData, Stat, EXEC_STACK_HAS_CWD, EXEC_STACK_MAGIC, EXEC_STACK_VERSION},
+        data::{
+            ExecStackAuxv, ExecStackHeader, GrantDesc, Map, SetSighandlerData, Stat,
+            EXEC_STACK_HAS_CWD, EXEC_STACK_MAGIC, EXEC_STACK_VERSION,
+        },
         error::*,
         flag::*,
         usercopy::{UserSliceRo, UserSliceRw, UserSliceWo},
@@ -43,8 +46,8 @@ use hashbrown::{
     hash_map::{DefaultHashBuilder, Entry},
     HashMap,
 };
-use syscall::{data::GlobalSchemes, CpuSet, Error, NumaMemoryPolicy};
 use rmm::Arch as _;
+use syscall::{data::GlobalSchemes, CpuSet, Error, NumaMemoryPolicy};
 
 fn read_from(dst: UserSliceWo, src: &[u8], offset: u64) -> Result<usize> {
     let avail_src = usize::try_from(offset)
@@ -252,9 +255,7 @@ fn parse_exec_stack_header(payload: &[u8]) -> Result<ExecStackHeader> {
     }
 
     // The request originates in userspace and need not be naturally aligned.
-    let header = unsafe {
-        core::ptr::read_unaligned(payload.as_ptr().cast::<ExecStackHeader>())
-    };
+    let header = unsafe { core::ptr::read_unaligned(payload.as_ptr().cast::<ExecStackHeader>()) };
 
     if header.magic != EXEC_STACK_MAGIC
         || header.version != EXEC_STACK_VERSION
@@ -328,9 +329,7 @@ fn exec_stack_payload_slices<'a>(
     let env = payload
         .get(env_start..cwd_start)
         .ok_or(Error::new(EINVAL))?;
-    let cwd = payload
-        .get(cwd_start..)
-        .ok_or(Error::new(EINVAL))?;
+    let cwd = payload.get(cwd_start..).ok_or(Error::new(EINVAL))?;
 
     let mut auxv = Vec::new();
     auxv.try_reserve_exact(header.auxc)
@@ -403,12 +402,8 @@ fn append_exec_stack_string(
     if end > image.len() {
         return Err(Error::new(E2BIG));
     }
-    let address = stack_base
-        .checked_add(*cursor)
-        .ok_or(Error::new(E2BIG))?;
-    let value_end = cursor
-        .checked_add(value.len())
-        .ok_or(Error::new(E2BIG))?;
+    let address = stack_base.checked_add(*cursor).ok_or(Error::new(E2BIG))?;
+    let value_end = cursor.checked_add(value.len()).ok_or(Error::new(E2BIG))?;
     image
         .get_mut(*cursor..value_end)
         .ok_or(Error::new(E2BIG))?
@@ -432,8 +427,7 @@ fn build_exec_stack_image(
     payload: &[u8],
     header: &ExecStackHeader,
 ) -> Result<(Vec<u8>, usize, usize)> {
-    let (argv_blob, env_blob, cwd_blob, mut auxv) =
-        exec_stack_payload_slices(payload, header)?;
+    let (argv_blob, env_blob, cwd_blob, mut auxv) = exec_stack_payload_slices(payload, header)?;
     let argv = split_exec_stack_strings(argv_blob, header.argc)?;
     let env = split_exec_stack_strings(env_blob, header.envc)?;
 
@@ -540,12 +534,7 @@ fn build_exec_stack_image(
     }
 
     if header.flags & EXEC_STACK_HAS_CWD != 0 {
-        let cwd_ptr = append_exec_stack_string(
-            &mut image,
-            &mut data_cursor,
-            stack_base,
-            cwd_blob,
-        )?;
+        let cwd_ptr = append_exec_stack_string(&mut image, &mut data_cursor, stack_base, cwd_blob)?;
         set_exec_auxv(&mut auxv, EXEC_AT_REDOX_INITIAL_CWD_PTR, cwd_ptr)?;
     }
 
@@ -594,9 +583,7 @@ fn build_exec_stack_image(
     if cursor < data_cursor {
         return Err(Error::new(E2BIG));
     }
-    let sp = stack_base
-        .checked_add(cursor)
-        .ok_or(Error::new(E2BIG))?;
+    let sp = stack_base.checked_add(cursor).ok_or(Error::new(E2BIG))?;
     if !sp.is_multiple_of(8) {
         return Err(Error::new(EINVAL));
     }
@@ -611,11 +598,9 @@ fn map_exec_stack(
     token: &mut CleanLockToken,
 ) -> Result<usize> {
     let (image, stack_base, sp) = build_exec_stack_image(payload, header)?;
-    let page_count = NonZeroUsize::new(header.stack_size / PAGE_SIZE)
-        .ok_or(Error::new(EINVAL))?;
+    let page_count = NonZeroUsize::new(header.stack_size / PAGE_SIZE).ok_or(Error::new(EINVAL))?;
     let base_page = Page::containing_address(VirtualAddress::new(stack_base));
-    let map_flags =
-        MapFlags::MAP_FIXED_NOREPLACE | MapFlags::PROT_READ | MapFlags::PROT_WRITE;
+    let map_flags = MapFlags::MAP_FIXED_NOREPLACE | MapFlags::PROT_READ | MapFlags::PROT_WRITE;
 
     let mut lock_token = token.token();
     let mut addrspace_guard = addrspace.acquire_write(lock_token.downgrade());
@@ -626,13 +611,13 @@ fn map_exec_stack(
         map_flags,
         None,
         |page, flags, mapper, flusher| {
-            Grant::zeroed(
+            Ok(Grant::zeroed(
                 PageSpan::new(page, page_count.get()),
                 flags,
                 mapper,
                 flusher,
                 false,
-            )
+            )?)
         },
     )?;
 
