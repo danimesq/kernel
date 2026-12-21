@@ -465,6 +465,8 @@ pub unsafe fn usermode_bootstrap(bootstrap: &Bootstrap, token: &mut CleanLockTok
     // Build a real argc/argv/envp/auxv entry stack for the AArch32 bootstrap.
     // Keep the stack below the metadata mapping so both remain independently mapped.
     #[cfg(target_arch = "arm")]
+    let bootstrap_stack_pointer: usize;
+    #[cfg(target_arch = "arm")]
     {
         let envp = match parse_bootstrap_environment(bootstrap.env) {
             Ok(envp) => envp,
@@ -524,6 +526,7 @@ pub unsafe fn usermode_bootstrap(bootstrap: &Bootstrap, token: &mut CleanLockTok
             "Bootstrap initial stack: base={:#X} size={:#X} sp={:#X}",
             stack_base, BOOTSTRAP_STACK_SIZE, stack_pointer
         );
+        bootstrap_stack_pointer = stack_pointer;
     }
 
     let ctx = context::current();
@@ -534,22 +537,7 @@ pub unsafe fn usermode_bootstrap(bootstrap: &Bootstrap, token: &mut CleanLockTok
     {
         regs.init();
         #[cfg(target_arch = "arm")]
-        regs.set_stack_pointer(
-            KERNEL_METADATA_BASE - BOOTSTRAP_STACK_SIZE + {
-                // The stack builder returns a pointer into the just-mapped stack.
-                let envp = parse_bootstrap_environment(bootstrap.env).unwrap_or_default();
-                let (_, stack_pointer) = build_bootstrap_stack(
-                    &envp,
-                    KERNEL_METADATA_BASE - BOOTSTRAP_STACK_SIZE,
-                    BOOTSTRAP_STACK_SIZE,
-                    KERNEL_METADATA_BASE,
-                    scheme_creation_cap,
-                    bootstrap_entry.try_into().unwrap(),
-                )
-                .expect("failed to rebuild bootstrap stack to obtain SP");
-                stack_pointer - (KERNEL_METADATA_BASE - BOOTSTRAP_STACK_SIZE)
-            },
-        );
+        regs.set_stack_pointer(bootstrap_stack_pointer);
         regs.set_instr_pointer(bootstrap_entry.try_into().unwrap());
     }
 }
