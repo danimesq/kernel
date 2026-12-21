@@ -406,10 +406,14 @@ fn append_exec_stack_string(
     let address = stack_base
         .checked_add(*cursor)
         .ok_or(Error::new(E2BIG))?;
+    let value_end = cursor
+        .checked_add(value.len())
+        .ok_or(Error::new(E2BIG))?;
     image
-        .get_mut(*cursor..end)
+        .get_mut(*cursor..value_end)
         .ok_or(Error::new(E2BIG))?
-        .copy_from_slice(&[value, &[0]].concat());
+        .copy_from_slice(value);
+    *image.get_mut(value_end).ok_or(Error::new(E2BIG))? = 0;
     *cursor = end;
     Ok(address)
 }
@@ -1871,7 +1875,7 @@ impl ContextHandle {
 
                 let mut handles = HANDLES.write(token.token());
                 let selection = handles.get_mut(&id).ok_or(Error::new(EBADF))?;
-                if !matches!(selection.kind, ContextHandle::CurrentAddrSpaceExec) {
+                if !matches!(&selection.kind, ContextHandle::CurrentAddrSpaceExec) {
                     return Err(Error::new(EBADF));
                 }
                 *selection = Handle {
