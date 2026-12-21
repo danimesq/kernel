@@ -6,7 +6,7 @@ use crate::{
         memory::{handle_notify_files, AddrSpace, AddrSpaceWrapper, Grant, PageSpan, UnmapVec},
         unblock_context, wakeup_context, Context, ContextLock, Status,
     },
-    memory::{Page, VirtualAddress, PAGE_SIZE},
+    memory::{Page, RmmA, VirtualAddress, PAGE_SIZE},
     numa, ptrace,
     scheme::{
         memory::{MemoryScheme, MemoryType},
@@ -14,7 +14,7 @@ use crate::{
     },
     sync::{CleanLockToken, LockToken, RwLock, L1, L4},
     syscall::{
-        data::{GrantDesc, Map, SetSighandlerData, Stat},
+        data::{ExecStackAuxv, ExecStackHeader, GrantDesc, Map, SetSighandlerData, Stat, EXEC_STACK_HAS_CWD, EXEC_STACK_MAGIC, EXEC_STACK_VERSION},
         error::*,
         flag::*,
         usercopy::{UserSliceRo, UserSliceRw, UserSliceWo},
@@ -44,6 +44,7 @@ use hashbrown::{
     HashMap,
 };
 use syscall::{data::GlobalSchemes, CpuSet, Error, NumaMemoryPolicy};
+use rmm::Arch as _;
 
 fn read_from(dst: UserSliceWo, src: &[u8], offset: u64) -> Result<usize> {
     let avail_src = usize::try_from(offset)
@@ -141,6 +142,8 @@ enum ContextHandle {
         addrspace: Arc<AddrSpaceWrapper>,
     },
     CurrentAddrSpace,
+    /// Receives argv/envp/auxv data and asks the kernel to build the new process stack.
+    CurrentAddrSpaceExec,
 
     AwaitingAddrSpaceChange {
         new: Arc<AddrSpaceWrapper>,
@@ -210,6 +213,447 @@ fn new_handle(
     Ok((id, fl))
 }
 
+// ELF auxiliary-vector keys used by the Redox exec startup ABI.
+const EXEC_AT_NULL: usize = 0;
+const EXEC_AT_PAGESZ: usize = 6;
+const EXEC_AT_REDOX_INITIAL_CWD_PTR: usize = 32;
+const EXEC_AT_REDOX_INITIAL_CWD_LEN: usize = 33;
+const EXEC_AT_REDOX_INHERITED_SIGIGNMASK: usize = 34;
+const EXEC_AT_REDOX_INHERITED_SIGPROCMASK: usize = 36;
+const EXEC_AT_REDOX_UMASK: usize = 40;
+const EXEC_AT_REDOX_PROC_FD: usize = 41;
+const EXEC_AT_REDOX_THR_FD: usize = 42;
+const EXEC_AT_REDOX_NS_FD: usize = 43;
+const EXEC_AT_REDOX_CWD_FD: usize = 44;
+const EXEC_AT_REDOX_FILETABLE_FD: usize = 45;
+
+const MAX_EXEC_STACK_REQUEST: usize = 2 * 1024 * 1024;
+const MAX_EXEC_STACK_BYTES: usize = 16 * 1024 * 1024;
+const MAX_EXEC_STACK_STRINGS: usize = 4096;
+const MAX_EXEC_STACK_AUXV: usize = 128;
+
+fn read_exec_stack_payload(buf: UserSliceRo) -> Result<Vec<u8>> {
+    if buf.len() < size_of::<ExecStackHeader>() || buf.len() > MAX_EXEC_STACK_REQUEST {
+        return Err(Error::new(E2BIG));
+    }
+
+    let mut payload = Vec::new();
+    payload
+        .try_reserve_exact(buf.len())
+        .map_err(|_| Error::new(ENOMEM))?;
+    payload.resize(buf.len(), 0);
+    buf.copy_to_slice(&mut payload)?;
+    Ok(payload)
+}
+
+fn parse_exec_stack_header(payload: &[u8]) -> Result<ExecStackHeader> {
+    if payload.len() < size_of::<ExecStackHeader>() {
+        return Err(Error::new(EINVAL));
+    }
+
+    // The request originates in userspace and need not be naturally aligned.
+    let header = unsafe {
+        core::ptr::read_unaligned(payload.as_ptr().cast::<ExecStackHeader>())
+    };
+
+    if header.magic != EXEC_STACK_MAGIC
+        || header.version != EXEC_STACK_VERSION
+        || header.reserved != 0
+        || header.flags & !EXEC_STACK_HAS_CWD != 0
+    {
+        return Err(Error::new(EINVAL));
+    }
+    if header.argc > MAX_EXEC_STACK_STRINGS
+        || header.envc > MAX_EXEC_STACK_STRINGS
+        || header.auxc > MAX_EXEC_STACK_AUXV
+    {
+        return Err(Error::new(E2BIG));
+    }
+
+    let auxv_bytes = header
+        .auxc
+        .checked_mul(size_of::<ExecStackAuxv>())
+        .ok_or(Error::new(E2BIG))?;
+    let expected_size = size_of::<ExecStackHeader>()
+        .checked_add(auxv_bytes)
+        .and_then(|size| size.checked_add(header.argv_size))
+        .and_then(|size| size.checked_add(header.env_size))
+        .and_then(|size| size.checked_add(header.cwd_size))
+        .ok_or(Error::new(E2BIG))?;
+    if expected_size != payload.len() {
+        return Err(Error::new(EINVAL));
+    }
+    if (header.flags & EXEC_STACK_HAS_CWD == 0) != (header.cwd_size == 0) {
+        return Err(Error::new(EINVAL));
+    }
+    if header.stack_size < PAGE_SIZE
+        || header.stack_size > MAX_EXEC_STACK_BYTES
+        || !header.stack_size.is_multiple_of(PAGE_SIZE)
+        || !header.stack_top.is_multiple_of(PAGE_SIZE)
+        || !header.stack_top.is_multiple_of(8)
+        || header.stack_top > crate::USER_END_OFFSET
+        || header.stack_top.checked_sub(header.stack_size).is_none()
+        || header.stack_top - header.stack_size < PAGE_SIZE
+        || header.entry == 0
+        || header.entry >= crate::USER_END_OFFSET
+    {
+        return Err(Error::new(EINVAL));
+    }
+
+    Ok(header)
+}
+
+fn exec_stack_payload_slices<'a>(
+    payload: &'a [u8],
+    header: &ExecStackHeader,
+) -> Result<(&'a [u8], &'a [u8], &'a [u8], Vec<ExecStackAuxv>)> {
+    let auxv_bytes = header
+        .auxc
+        .checked_mul(size_of::<ExecStackAuxv>())
+        .ok_or(Error::new(E2BIG))?;
+    let auxv_start = size_of::<ExecStackHeader>();
+    let argv_start = auxv_start
+        .checked_add(auxv_bytes)
+        .ok_or(Error::new(E2BIG))?;
+    let env_start = argv_start
+        .checked_add(header.argv_size)
+        .ok_or(Error::new(E2BIG))?;
+    let cwd_start = env_start
+        .checked_add(header.env_size)
+        .ok_or(Error::new(E2BIG))?;
+
+    let argv = payload
+        .get(argv_start..env_start)
+        .ok_or(Error::new(EINVAL))?;
+    let env = payload
+        .get(env_start..cwd_start)
+        .ok_or(Error::new(EINVAL))?;
+    let cwd = payload
+        .get(cwd_start..)
+        .ok_or(Error::new(EINVAL))?;
+
+    let mut auxv = Vec::new();
+    auxv.try_reserve_exact(header.auxc)
+        .map_err(|_| Error::new(ENOMEM))?;
+    for index in 0..header.auxc {
+        let offset = auxv_start
+            .checked_add(
+                index
+                    .checked_mul(size_of::<ExecStackAuxv>())
+                    .ok_or(Error::new(E2BIG))?,
+            )
+            .ok_or(Error::new(E2BIG))?;
+        let entry = unsafe {
+            core::ptr::read_unaligned(
+                payload
+                    .get(offset..)
+                    .ok_or(Error::new(EINVAL))?
+                    .as_ptr()
+                    .cast::<ExecStackAuxv>(),
+            )
+        };
+        auxv.push(entry);
+    }
+
+    Ok((argv, env, cwd, auxv))
+}
+
+fn split_exec_stack_strings<'a>(blob: &'a [u8], count: usize) -> Result<Vec<&'a [u8]>> {
+    let mut strings = Vec::new();
+    strings
+        .try_reserve_exact(count)
+        .map_err(|_| Error::new(ENOMEM))?;
+
+    let mut remaining = blob;
+    for _ in 0..count {
+        let nul = remaining
+            .iter()
+            .position(|byte| *byte == 0)
+            .ok_or(Error::new(EINVAL))?;
+        let (value, rest) = remaining.split_at(nul);
+        strings.push(value);
+        remaining = rest.get(1..).ok_or(Error::new(EINVAL))?;
+    }
+    if !remaining.is_empty() {
+        return Err(Error::new(EINVAL));
+    }
+    Ok(strings)
+}
+
+fn push_exec_stack_word(image: &mut [u8], cursor: &mut usize, value: usize) -> Result<()> {
+    let next = cursor
+        .checked_sub(size_of::<usize>())
+        .ok_or(Error::new(E2BIG))?;
+    image
+        .get_mut(next..*cursor)
+        .ok_or(Error::new(E2BIG))?
+        .copy_from_slice(&value.to_ne_bytes());
+    *cursor = next;
+    Ok(())
+}
+
+fn append_exec_stack_string(
+    image: &mut [u8],
+    cursor: &mut usize,
+    stack_base: usize,
+    value: &[u8],
+) -> Result<usize> {
+    let size = value.len().checked_add(1).ok_or(Error::new(E2BIG))?;
+    let end = cursor.checked_add(size).ok_or(Error::new(E2BIG))?;
+    if end > image.len() {
+        return Err(Error::new(E2BIG));
+    }
+    let address = stack_base
+        .checked_add(*cursor)
+        .ok_or(Error::new(E2BIG))?;
+    image
+        .get_mut(*cursor..end)
+        .ok_or(Error::new(E2BIG))?
+        .copy_from_slice(&[value, &[0]].concat());
+    *cursor = end;
+    Ok(address)
+}
+
+fn set_exec_auxv(auxv: &mut Vec<ExecStackAuxv>, key: usize, value: usize) -> Result<()> {
+    if let Some(entry) = auxv.iter_mut().find(|entry| entry.key == key) {
+        entry.value = value;
+        return Ok(());
+    }
+    auxv.try_reserve(1).map_err(|_| Error::new(ENOMEM))?;
+    auxv.push(ExecStackAuxv { key, value });
+    Ok(())
+}
+
+fn build_exec_stack_image(
+    payload: &[u8],
+    header: &ExecStackHeader,
+) -> Result<(Vec<u8>, usize, usize)> {
+    let (argv_blob, env_blob, cwd_blob, mut auxv) =
+        exec_stack_payload_slices(payload, header)?;
+    let argv = split_exec_stack_strings(argv_blob, header.argc)?;
+    let env = split_exec_stack_strings(env_blob, header.envc)?;
+
+    for entry in &env {
+        let equals = entry
+            .iter()
+            .position(|byte| *byte == b'=')
+            .ok_or(Error::new(EINVAL))?;
+        if equals == 0 {
+            return Err(Error::new(EINVAL));
+        }
+    }
+    if header.flags & EXEC_STACK_HAS_CWD != 0 && cwd_blob.contains(&0) {
+        return Err(Error::new(EINVAL));
+    }
+
+    for (index, entry) in auxv.iter().enumerate() {
+        if entry.key == EXEC_AT_NULL
+            || auxv
+                .get(index + 1..)
+                .is_some_and(|rest| rest.iter().any(|other| other.key == entry.key))
+        {
+            return Err(Error::new(EINVAL));
+        }
+    }
+
+    // These are the capabilities and inherited process state used by redox-rt.
+    for required in [
+        EXEC_AT_REDOX_INHERITED_SIGIGNMASK,
+        EXEC_AT_REDOX_INHERITED_SIGPROCMASK,
+        EXEC_AT_REDOX_UMASK,
+        EXEC_AT_REDOX_PROC_FD,
+        EXEC_AT_REDOX_THR_FD,
+        EXEC_AT_REDOX_NS_FD,
+        EXEC_AT_REDOX_CWD_FD,
+        EXEC_AT_REDOX_FILETABLE_FD,
+    ] {
+        if !auxv.iter().any(|entry| entry.key == required) {
+            return Err(Error::new(EINVAL));
+        }
+    }
+    for required_fd in [EXEC_AT_REDOX_PROC_FD, EXEC_AT_REDOX_THR_FD] {
+        if auxv
+            .iter()
+            .find(|entry| entry.key == required_fd)
+            .is_none_or(|entry| entry.value == usize::MAX)
+        {
+            return Err(Error::new(EBADF));
+        }
+    }
+
+    // The kernel owns the page-size value, not the requesting runtime.
+    set_exec_auxv(&mut auxv, EXEC_AT_PAGESZ, PAGE_SIZE)?;
+
+    let cwd_ptr_present = auxv
+        .iter()
+        .any(|entry| entry.key == EXEC_AT_REDOX_INITIAL_CWD_PTR);
+    let cwd_len_present = auxv
+        .iter()
+        .any(|entry| entry.key == EXEC_AT_REDOX_INITIAL_CWD_LEN);
+    if header.flags & EXEC_STACK_HAS_CWD != 0 {
+        if cwd_ptr_present != cwd_len_present {
+            return Err(Error::new(EINVAL));
+        }
+        set_exec_auxv(&mut auxv, EXEC_AT_REDOX_INITIAL_CWD_PTR, 0)?;
+        set_exec_auxv(&mut auxv, EXEC_AT_REDOX_INITIAL_CWD_LEN, header.cwd_size)?;
+    } else if cwd_ptr_present || cwd_len_present {
+        return Err(Error::new(EINVAL));
+    }
+
+    let stack_base = header.stack_top - header.stack_size;
+    let mut image = Vec::new();
+    image
+        .try_reserve_exact(header.stack_size)
+        .map_err(|_| Error::new(ENOMEM))?;
+    image.resize(header.stack_size, 0);
+
+    // String pointees live at the low end of the stack mapping.
+    let mut data_cursor = 0;
+    let mut argv_ptrs = Vec::new();
+    argv_ptrs
+        .try_reserve_exact(argv.len())
+        .map_err(|_| Error::new(ENOMEM))?;
+    for arg in &argv {
+        argv_ptrs.push(append_exec_stack_string(
+            &mut image,
+            &mut data_cursor,
+            stack_base,
+            arg,
+        )?);
+    }
+
+    let mut env_ptrs = Vec::new();
+    env_ptrs
+        .try_reserve_exact(env.len())
+        .map_err(|_| Error::new(ENOMEM))?;
+    for value in &env {
+        env_ptrs.push(append_exec_stack_string(
+            &mut image,
+            &mut data_cursor,
+            stack_base,
+            value,
+        )?);
+    }
+
+    if header.flags & EXEC_STACK_HAS_CWD != 0 {
+        let cwd_ptr = append_exec_stack_string(
+            &mut image,
+            &mut data_cursor,
+            stack_base,
+            cwd_blob,
+        )?;
+        set_exec_auxv(&mut auxv, EXEC_AT_REDOX_INITIAL_CWD_PTR, cwd_ptr)?;
+    }
+
+    // Include the required ELF terminator and align the final AArch32 SP to AAPCS32.
+    auxv.try_reserve(1).map_err(|_| Error::new(ENOMEM))?;
+    auxv.push(ExecStackAuxv {
+        key: EXEC_AT_NULL,
+        value: 0,
+    });
+
+    let table_words = auxv
+        .len()
+        .checked_mul(2)
+        .and_then(|words| words.checked_add(env_ptrs.len() + 1))
+        .and_then(|words| words.checked_add(argv_ptrs.len() + 1))
+        .and_then(|words| words.checked_add(1))
+        .ok_or(Error::new(E2BIG))?;
+    let table_bytes = table_words
+        .checked_mul(size_of::<usize>())
+        .ok_or(Error::new(E2BIG))?;
+    if table_bytes > header.stack_size {
+        return Err(Error::new(E2BIG));
+    }
+
+    let mut cursor = image.len();
+    if (header.stack_top - table_bytes) % 8 != 0 {
+        push_exec_stack_word(&mut image, &mut cursor, 0)?;
+    }
+
+    for entry in auxv.iter().rev() {
+        push_exec_stack_word(&mut image, &mut cursor, entry.value)?;
+        push_exec_stack_word(&mut image, &mut cursor, entry.key)?;
+    }
+
+    push_exec_stack_word(&mut image, &mut cursor, 0)?;
+    for pointer in env_ptrs.iter().rev() {
+        push_exec_stack_word(&mut image, &mut cursor, *pointer)?;
+    }
+
+    push_exec_stack_word(&mut image, &mut cursor, 0)?;
+    for pointer in argv_ptrs.iter().rev() {
+        push_exec_stack_word(&mut image, &mut cursor, *pointer)?;
+    }
+    push_exec_stack_word(&mut image, &mut cursor, header.argc)?;
+
+    if cursor < data_cursor {
+        return Err(Error::new(E2BIG));
+    }
+    let sp = stack_base
+        .checked_add(cursor)
+        .ok_or(Error::new(E2BIG))?;
+    if !sp.is_multiple_of(8) {
+        return Err(Error::new(EINVAL));
+    }
+
+    Ok((image, stack_base, sp))
+}
+
+fn map_exec_stack(
+    addrspace: &Arc<AddrSpaceWrapper>,
+    payload: &[u8],
+    header: &ExecStackHeader,
+    token: &mut CleanLockToken,
+) -> Result<usize> {
+    let (image, stack_base, sp) = build_exec_stack_image(payload, header)?;
+    let page_count = NonZeroUsize::new(header.stack_size / PAGE_SIZE)
+        .ok_or(Error::new(EINVAL))?;
+    let base_page = Page::containing_address(VirtualAddress::new(stack_base));
+    let map_flags =
+        MapFlags::MAP_FIXED_NOREPLACE | MapFlags::PROT_READ | MapFlags::PROT_WRITE;
+
+    let mut lock_token = token.token();
+    let mut addrspace_guard = addrspace.acquire_write(lock_token.downgrade());
+    addrspace_guard.mmap(
+        addrspace,
+        Some(base_page),
+        page_count,
+        map_flags,
+        None,
+        |page, flags, mapper, flusher| {
+            Grant::zeroed(
+                PageSpan::new(page, page_count.get()),
+                flags,
+                mapper,
+                flusher,
+                false,
+            )
+        },
+    )?;
+
+    // The destination address space is inactive. Copy through its page-table
+    // translation and the kernel's physical direct map, never through the
+    // caller's current user mapping.
+    for page_offset in (0..header.stack_size).step_by(PAGE_SIZE) {
+        let virtual_address = VirtualAddress::new(stack_base + page_offset);
+        let (physical_address, _) = addrspace_guard
+            .table
+            .utable
+            .translate(virtual_address)
+            .ok_or(Error::new(EFAULT))?;
+        let destination = RmmA::phys_to_virt(physical_address).data() as *mut u8;
+        let source = image
+            .get(page_offset..page_offset + PAGE_SIZE)
+            .ok_or(Error::new(EFAULT))?;
+        unsafe {
+            core::ptr::copy_nonoverlapping(source.as_ptr(), destination, PAGE_SIZE);
+        }
+    }
+
+    Ok(sp)
+}
+
 enum OpenTy {
     Ctxt(Arc<ContextLock>),
     Auth,
@@ -251,6 +695,7 @@ impl ProcScheme {
                 true,
             ),
             "current-addrspace" => (ContextHandle::CurrentAddrSpace, false),
+            "current-addrspace-exec" => (ContextHandle::CurrentAddrSpaceExec, false),
             "current-filetable" => (ContextHandle::CurrentFiletable, false),
             "regs/float" => (ContextHandle::Regs(RegsKind::Float), false),
             "regs/int" => (ContextHandle::Regs(RegsKind::Int), false),
@@ -1391,6 +1836,55 @@ impl ContextHandle {
                 };
 
                 Ok(size_of::<usize>())
+            }
+            ContextHandle::CurrentAddrSpaceExec => {
+                let written = buf.len();
+                let payload = read_exec_stack_payload(buf)?;
+                let header = parse_exec_stack_header(&payload)?;
+
+                let (hopefully_this_scheme, number) =
+                    extract_scheme_number(header.addrspace_fd, token)?;
+                verify_scheme(hopefully_this_scheme)?;
+
+                let new_addrspace = {
+                    let handles = HANDLES.read(token.token());
+                    match handles.get(&number) {
+                        Some(Handle {
+                            kind: ContextHandle::AddrSpace { addrspace },
+                            context: owner,
+                        }) if Arc::ptr_eq(owner, &context) => Arc::clone(addrspace),
+                        _ => return Err(Error::new(EBADF)),
+                    }
+                };
+
+                {
+                    let handles = HANDLES.read(token.token());
+                    if !matches!(
+                        handles.get(&id).map(|handle| &handle.kind),
+                        Some(ContextHandle::CurrentAddrSpaceExec)
+                    ) {
+                        return Err(Error::new(EBADF));
+                    }
+                }
+
+                let new_sp = map_exec_stack(&new_addrspace, &payload, &header, token)?;
+
+                let mut handles = HANDLES.write(token.token());
+                let selection = handles.get_mut(&id).ok_or(Error::new(EBADF))?;
+                if !matches!(selection.kind, ContextHandle::CurrentAddrSpaceExec) {
+                    return Err(Error::new(EBADF));
+                }
+                *selection = Handle {
+                    context,
+                    kind: ContextHandle::AwaitingAddrSpaceChange {
+                        new: new_addrspace,
+                        new_sp,
+                        new_ip: header.entry,
+                        arg1: None,
+                    },
+                };
+
+                Ok(written)
             }
             ContextHandle::CurrentAddrSpace => {
                 let mut iter = buf.usizes();
