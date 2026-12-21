@@ -1826,6 +1826,26 @@ fn validate_exec_filetable_fd(
     }
 }
 
+/// The process capability must be a live ProcScheme authority or context
+/// handle owned by the process being replaced, not merely an unrelated open FD.
+fn validate_exec_proc_fd(
+    fd: usize,
+    context: &Arc<ContextLock>,
+    token: &mut CleanLockToken,
+) -> Result<()> {
+    let (scheme, number) = extract_scheme_number(fd, token)?;
+    verify_scheme(scheme)?;
+
+    let handles = HANDLES.read(token.token());
+    match handles.get(&number) {
+        Some(Handle {
+            context: owner,
+            kind: ContextHandle::Authority | ContextHandle::OpenViaDup,
+        }) if Arc::ptr_eq(owner, context) => Ok(()),
+        _ => Err(Error::new(EBADF)),
+    }
+}
+
 /// Validate inherited capabilities against the live caller FdTbl and, for
 /// kernel-owned ProcScheme handles, against the exact object in HANDLES.
 fn validate_exec_capability_fds(
@@ -1844,7 +1864,7 @@ fn validate_exec_capability_fds(
 
     // Process, namespace and cwd capabilities may be backed by different schemes.
     // Their live FileDescription must exist, and its scheme reference must upgrade.
-    validate_exec_open_fd(proc_fd, token)?;
+    validate_exec_proc_fd(proc_fd, context, token)?;
     if namespace_fd != usize::MAX {
         validate_exec_open_fd(namespace_fd, token)?;
     }
