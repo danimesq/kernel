@@ -468,7 +468,7 @@ pub unsafe fn usermode_bootstrap(bootstrap: &Bootstrap, token: &mut CleanLockTok
     let bootstrap_stack_pointer: usize;
     #[cfg(target_arch = "arm")]
     {
-        let envp = match parse_bootstrap_environment(bootstrap.env) {
+        let envp = match parse_bootstrap_environment(bootstrap.env()) {
             Ok(envp) => envp,
             Err(_) => {
                 debug!("Ignoring malformed bootstrap environment block");
