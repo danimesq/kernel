@@ -605,3 +605,56 @@ impl CpuSet {
         Self { mask }
     }
 }
+
+
+/// Magic value for the kernel-built userspace startup stack request.
+pub const EXEC_STACK_MAGIC: u32 = u32::from_le_bytes(*b"RDXS");
+/// Version of the serialized startup-stack request ABI.
+pub const EXEC_STACK_VERSION: u32 = 1;
+/// The request includes a current-working-directory string after argv/envp data.
+pub const EXEC_STACK_HAS_CWD: u32 = 1 << 0;
+
+/// Header for the kernel-built exec startup stack.
+///
+/// The write payload is laid out as:
+/// - this header,
+/// - `auxc` instances of `ExecStackAuxv`,
+/// - `argv_size` bytes containing `argc` NUL-terminated strings,
+/// - `env_size` bytes containing `envc` NUL-terminated strings,
+/// - and, when `EXEC_STACK_HAS_CWD` is set, `cwd_size` cwd bytes (without NUL).
+///
+/// Pointer arrays, argc, envp, and the final AT_NULL entry are created by the
+/// kernel in the destination address space. All integer fields use native
+/// endianness and pointer width, matching the calling process ABI.
+#[derive(Clone, Copy, Debug, Default)]
+#[repr(C)]
+pub struct ExecStackHeader {
+    pub magic: u32,
+    pub version: u32,
+    pub flags: u32,
+    pub reserved: u32,
+    pub addrspace_fd: usize,
+    pub entry: usize,
+    pub stack_top: usize,
+    pub stack_size: usize,
+    pub argc: usize,
+    pub argv_size: usize,
+    pub envc: usize,
+    pub env_size: usize,
+    pub auxc: usize,
+    pub cwd_size: usize,
+}
+
+/// One key/value pair in the initial ELF auxiliary vector.
+///
+/// AT_NULL is supplied by the kernel and must not be included in the request.
+#[derive(Clone, Copy, Debug, Default)]
+#[repr(C)]
+pub struct ExecStackAuxv {
+    pub key: usize,
+    pub value: usize,
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<ExecStackAuxv>() == core::mem::size_of::<usize>() * 2);
+};
