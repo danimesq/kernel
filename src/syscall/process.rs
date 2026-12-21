@@ -527,6 +527,7 @@ pub unsafe fn usermode_bootstrap(bootstrap: &Bootstrap, token: &mut CleanLockTok
             stack_base, BOOTSTRAP_STACK_SIZE, stack_pointer
         );
         bootstrap_stack_pointer = stack_pointer;
+        bootstrap_stack_pointer = stack_pointer;
     }
 
     let ctx = context::current();
