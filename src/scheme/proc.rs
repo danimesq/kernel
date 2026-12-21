@@ -209,8 +209,8 @@ pub fn foreach_addrsp(
 
 #[cfg(test)]
 mod exec_stack_tests {
-    use alloc::vec;
     use super::*;
+    use alloc::vec;
 
     fn request_payload(
         header: &ExecStackHeader,
