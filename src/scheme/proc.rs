@@ -210,6 +210,7 @@ pub fn foreach_addrsp(
 
 #[cfg(test)]
 mod exec_stack_tests {
+    use alloc::vec;
     use super::*;
 
     fn request_payload(
