@@ -381,6 +381,212 @@ mod exec_stack_tests {
         let payload = request_payload(&header, &auxv, argv, env);
         assert!(build_exec_stack_image(&payload, &header).is_err());
     }
+
+    #[test]
+    fn kernel_rejects_duplicate_auxv_entries() {
+        let argv = b"program\0";
+        let env = b"";
+        let mut auxv = required_auxv();
+        auxv.push(auxv[0]);
+
+        let header = ExecStackHeader {
+            magic: EXEC_STACK_MAGIC,
+            version: EXEC_STACK_VERSION,
+            flags: 0,
+            reserved: 0,
+            addrspace_fd: 5,
+            entry: PAGE_SIZE * 2,
+            stack_top: crate::USER_END_OFFSET,
+            stack_size: 64 * 1024,
+            argc: 1,
+            argv_size: argv.len(),
+            envc: 0,
+            env_size: env.len(),
+            auxc: auxv.len(),
+            cwd_size: 0,
+        };
+        let payload = request_payload(&header, &auxv, argv, env);
+
+        assert!(build_exec_stack_image(&payload, &header).is_err());
+    }
+
+    #[test]
+    fn kernel_rejects_caller_supplied_at_null() {
+        let argv = b"program\0";
+        let env = b"";
+        let mut auxv = required_auxv();
+        auxv.push(ExecStackAuxv {
+            key: EXEC_AT_NULL,
+            value: 0,
+        });
+
+        let header = ExecStackHeader {
+            magic: EXEC_STACK_MAGIC,
+            version: EXEC_STACK_VERSION,
+            flags: 0,
+            reserved: 0,
+            addrspace_fd: 5,
+            entry: PAGE_SIZE * 2,
+            stack_top: crate::USER_END_OFFSET,
+            stack_size: 64 * 1024,
+            argc: 1,
+            argv_size: argv.len(),
+            envc: 0,
+            env_size: env.len(),
+            auxc: auxv.len(),
+            cwd_size: 0,
+        };
+        let payload = request_payload(&header, &auxv, argv, env);
+
+        assert!(build_exec_stack_image(&payload, &header).is_err());
+    }
+
+    #[test]
+    fn kernel_rejects_missing_required_auxv_keys() {
+        for missing_key in [
+            EXEC_AT_REDOX_INHERITED_SIGIGNMASK,
+            EXEC_AT_REDOX_INHERITED_SIGPROCMASK,
+            EXEC_AT_REDOX_UMASK,
+            EXEC_AT_REDOX_PROC_FD,
+            EXEC_AT_REDOX_THR_FD,
+            EXEC_AT_REDOX_NS_FD,
+            EXEC_AT_REDOX_CWD_FD,
+            EXEC_AT_REDOX_FILETABLE_FD,
+        ] {
+            let argv = b"program\0";
+            let env = b"";
+            let mut auxv = required_auxv();
+            auxv.retain(|entry| entry.key != missing_key);
+            let header = ExecStackHeader {
+                magic: EXEC_STACK_MAGIC,
+                version: EXEC_STACK_VERSION,
+                flags: 0,
+                reserved: 0,
+                addrspace_fd: 5,
+                entry: PAGE_SIZE * 2,
+                stack_top: crate::USER_END_OFFSET,
+                stack_size: 64 * 1024,
+                argc: 1,
+                argv_size: argv.len(),
+                envc: 0,
+                env_size: env.len(),
+                auxc: auxv.len(),
+                cwd_size: 0,
+            };
+            let payload = request_payload(&header, &auxv, argv, env);
+
+            assert!(
+                build_exec_stack_image(&payload, &header).is_err(),
+                "missing auxv key {missing_key} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn kernel_rejects_unset_mandatory_proc_and_thread_fds() {
+        for invalid_key in [EXEC_AT_REDOX_PROC_FD, EXEC_AT_REDOX_THR_FD] {
+            let argv = b"program\0";
+            let env = b"";
+            let mut auxv = required_auxv();
+            auxv
+                .iter_mut()
+                .find(|entry| entry.key == invalid_key)
+                .expect("required key exists")
+                .value = usize::MAX;
+
+            let header = ExecStackHeader {
+                magic: EXEC_STACK_MAGIC,
+                version: EXEC_STACK_VERSION,
+                flags: 0,
+                reserved: 0,
+                addrspace_fd: 5,
+                entry: PAGE_SIZE * 2,
+                stack_top: crate::USER_END_OFFSET,
+                stack_size: 64 * 1024,
+                argc: 1,
+                argv_size: argv.len(),
+                envc: 0,
+                env_size: env.len(),
+                auxc: auxv.len(),
+                cwd_size: 0,
+            };
+            let payload = request_payload(&header, &auxv, argv, env);
+
+            assert!(
+                build_exec_stack_image(&payload, &header).is_err(),
+                "mandatory FD key {invalid_key} must reject usize::MAX"
+            );
+        }
+    }
+
+    #[test]
+    fn kernel_rejects_unterminated_argv_and_malformed_env_entries() {
+        let auxv = required_auxv();
+        let argv = b"unterminated";
+        let env = b"";
+        let header = ExecStackHeader {
+            magic: EXEC_STACK_MAGIC,
+            version: EXEC_STACK_VERSION,
+            flags: 0,
+            reserved: 0,
+            addrspace_fd: 5,
+            entry: PAGE_SIZE * 2,
+            stack_top: crate::USER_END_OFFSET,
+            stack_size: 64 * 1024,
+            argc: 1,
+            argv_size: argv.len(),
+            envc: 0,
+            env_size: env.len(),
+            auxc: auxv.len(),
+            cwd_size: 0,
+        };
+        let payload = request_payload(&header, &auxv, argv, env);
+        assert!(build_exec_stack_image(&payload, &header).is_err());
+
+        let argv = b"program\0";
+        let env = b"MISSING_EQUALS\0";
+        let header = ExecStackHeader {
+            magic: EXEC_STACK_MAGIC,
+            version: EXEC_STACK_VERSION,
+            flags: 0,
+            reserved: 0,
+            addrspace_fd: 5,
+            entry: PAGE_SIZE * 2,
+            stack_top: crate::USER_END_OFFSET,
+            stack_size: 64 * 1024,
+            argc: 1,
+            argv_size: argv.len(),
+            envc: 1,
+            env_size: env.len(),
+            auxc: auxv.len(),
+            cwd_size: 0,
+        };
+        let payload = request_payload(&header, &auxv, argv, env);
+        assert!(build_exec_stack_image(&payload, &header).is_err());
+    }
+
+    #[test]
+    fn kernel_rejects_auxv_count_overflow() {
+        let header = ExecStackHeader {
+            magic: EXEC_STACK_MAGIC,
+            version: EXEC_STACK_VERSION,
+            flags: 0,
+            reserved: 0,
+            addrspace_fd: 5,
+            entry: PAGE_SIZE * 2,
+            stack_top: crate::USER_END_OFFSET,
+            stack_size: 64 * 1024,
+            argc: 0,
+            argv_size: 0,
+            envc: 0,
+            env_size: 0,
+            auxc: usize::MAX,
+            cwd_size: 0,
+        };
+
+        assert!(exec_stack_payload_slices(&[], &header).is_err());
+    }
+
 }
 
 fn new_handle(
