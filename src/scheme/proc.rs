@@ -1755,6 +1755,105 @@ fn verify_scheme(scheme: KernelSchemes) -> Result<()> {
     }
     Ok(())
 }
+
+/// Return an auxv value only after the wire-format parser has bounded the table.
+fn exec_auxv_value(auxv: &[ExecStackAuxv], key: usize) -> Result<usize> {
+    auxv.iter()
+        .find(|entry| entry.key == key)
+        .map(|entry| entry.value)
+        .ok_or(Error::new(EINVAL))
+}
+
+/// Check that an inherited descriptor is still present in the calling file table
+/// and that its backing scheme reference can still be upgraded.
+fn validate_exec_open_fd(fd: usize, token: &mut CleanLockToken) -> Result<()> {
+    if fd == usize::MAX {
+        return Err(Error::new(EBADF));
+    }
+
+    extract_scheme_number(fd, token).map(|_| ())
+}
+
+/// The thread capability must be a live kernel ProcScheme OpenViaDup handle
+/// for exactly the context selected by current-addrspace-exec.
+fn validate_exec_thread_fd(
+    fd: usize,
+    context: &Arc<ContextLock>,
+    token: &mut CleanLockToken,
+) -> Result<()> {
+    let (scheme, number) = extract_scheme_number(fd, token)?;
+    verify_scheme(scheme)?;
+
+    let handles = HANDLES.read(token.token());
+    match handles.get(&number) {
+        Some(Handle {
+            context: owner,
+            kind: ContextHandle::OpenViaDup,
+        }) if Arc::ptr_eq(owner, context) => Ok(()),
+        _ => Err(Error::new(EBADF)),
+    }
+}
+
+/// The inherited filetable capability must refer to the selected context's
+/// current table, not a stale or staged table from a different exec/fork path.
+fn validate_exec_filetable_fd(
+    fd: usize,
+    context: &Arc<ContextLock>,
+    token: &mut CleanLockToken,
+) -> Result<()> {
+    let (scheme, number) = extract_scheme_number(fd, token)?;
+    verify_scheme(scheme)?;
+
+    let expected_filetable = Arc::clone(&context.read(token.token()).files);
+    let handles = HANDLES.read(token.token());
+    match handles.get(&number) {
+        Some(Handle {
+            context: owner,
+            kind: ContextHandle::Filetable {
+                filetable,
+                binary_format: true,
+                ..
+            },
+        }) if Arc::ptr_eq(owner, context)
+            && filetable
+                .upgrade()
+                .is_some_and(|actual| Arc::ptr_eq(&actual, &expected_filetable)) =>
+        {
+            Ok(())
+        }
+        _ => Err(Error::new(EBADF)),
+    }
+}
+
+/// Validate inherited capabilities against the live caller FdTbl and, for
+/// kernel-owned ProcScheme handles, against the exact object in HANDLES.
+fn validate_exec_capability_fds(
+    payload: &[u8],
+    header: &ExecStackHeader,
+    context: &Arc<ContextLock>,
+    token: &mut CleanLockToken,
+) -> Result<()> {
+    let (_, _, _, auxv) = exec_stack_payload_slices(payload, header)?;
+
+    let proc_fd = exec_auxv_value(&auxv, EXEC_AT_REDOX_PROC_FD)?;
+    let thread_fd = exec_auxv_value(&auxv, EXEC_AT_REDOX_THR_FD)?;
+    let namespace_fd = exec_auxv_value(&auxv, EXEC_AT_REDOX_NS_FD)?;
+    let cwd_fd = exec_auxv_value(&auxv, EXEC_AT_REDOX_CWD_FD)?;
+    let filetable_fd = exec_auxv_value(&auxv, EXEC_AT_REDOX_FILETABLE_FD)?;
+
+    // Process, namespace and cwd capabilities may be backed by different schemes.
+    // Their live FileDescription must exist, and its scheme reference must upgrade.
+    validate_exec_open_fd(proc_fd, token)?;
+    if namespace_fd != usize::MAX {
+        validate_exec_open_fd(namespace_fd, token)?;
+    }
+    if cwd_fd != usize::MAX {
+        validate_exec_open_fd(cwd_fd, token)?;
+    }
+
+    validate_exec_thread_fd(thread_fd, context, token)?;
+    validate_exec_filetable_fd(filetable_fd, context, token)
+}
 impl Handle {
     fn fsize(&self) -> Result<u64> {
         match self.kind {
@@ -2006,6 +2105,8 @@ impl ContextHandle {
                 let written = buf.len();
                 let payload = read_exec_stack_payload(buf)?;
                 let header = parse_exec_stack_header(&payload)?;
+
+                validate_exec_capability_fds(&payload, &header, &context, token)?;
 
                 let (hopefully_this_scheme, number) =
                     extract_scheme_number(header.addrspace_fd, token)?;
