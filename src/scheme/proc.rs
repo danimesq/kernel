@@ -1809,11 +1809,12 @@ fn validate_exec_filetable_fd(
     match handles.get(&number) {
         Some(Handle {
             context: owner,
-            kind: ContextHandle::Filetable {
-                filetable,
-                binary_format: true,
-                ..
-            },
+            kind:
+                ContextHandle::Filetable {
+                    filetable,
+                    binary_format: true,
+                    ..
+                },
         }) if Arc::ptr_eq(owner, context)
             && filetable
                 .upgrade()
