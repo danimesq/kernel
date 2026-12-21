@@ -1,4 +1,4 @@
-use alloc::sync::Arc;
+use alloc::{sync::Arc, vec::Vec};
 use core::{mem, num::NonZeroUsize};
 
 use rmm::Arch;
@@ -146,9 +146,189 @@ const KERNEL_METADATA_PAGE_COUNT: usize = syscall::KERNEL_METADATA_SIZE / PAGE_S
     }
 };
 
+/// Keep the bootstrap stack immediately below the kernel metadata mapping.
+#[cfg(target_arch = "arm")]
+const BOOTSTRAP_STACK_SIZE: usize = 64 * 1024;
+
+#[cfg(target_arch = "arm")]
+const AT_NULL: usize = 0;
+#[cfg(target_arch = "arm")]
+const AT_PAGESZ: usize = 6;
+#[cfg(target_arch = "arm")]
+const AT_ENTRY: usize = 9;
+#[cfg(target_arch = "arm")]
+const AT_REDOX_KERNEL_METADATA: usize = 46;
+#[cfg(target_arch = "arm")]
+const AT_REDOX_SCHEME_CREATE: usize = 47;
+
+#[cfg(target_arch = "arm")]
+fn parse_bootstrap_environment(raw: &[u8]) -> Result<Vec<&[u8]>> {
+    let mut variables = Vec::new();
+    for variable in raw.split(|byte| *byte == 0) {
+        if variable.is_empty() {
+            continue;
+        }
+        let equals = variable
+            .iter()
+            .position(|byte| *byte == b'=')
+            .ok_or(Error::new(EINVAL))?;
+        if equals == 0 {
+            return Err(Error::new(EINVAL));
+        }
+        variables
+            .try_reserve(1)
+            .map_err(|_| Error::new(ENOMEM))?;
+        variables.push(variable);
+    }
+    Ok(variables)
+}
+
+#[cfg(target_arch = "arm")]
+fn push_bootstrap_stack_word(
+    image: &mut [u8],
+    cursor: &mut usize,
+    value: usize,
+) -> Result<()> {
+    let next = cursor
+        .checked_sub(size_of::<usize>())
+        .ok_or(Error::new(E2BIG))?;
+    image
+        .get_mut(next..*cursor)
+        .ok_or(Error::new(E2BIG))?
+        .copy_from_slice(&value.to_ne_bytes());
+    *cursor = next;
+    Ok(())
+}
+
+#[cfg(target_arch = "arm")]
+fn append_bootstrap_stack_string(
+    image: &mut [u8],
+    cursor: &mut usize,
+    stack_base: usize,
+    value: &[u8],
+) -> Result<usize> {
+    if value.contains(&0) {
+        return Err(Error::new(EINVAL));
+    }
+    let size = value.len().checked_add(1).ok_or(Error::new(E2BIG))?;
+    let end = cursor.checked_add(size).ok_or(Error::new(E2BIG))?;
+    if end > image.len() {
+        return Err(Error::new(E2BIG));
+    }
+    let address = stack_base
+        .checked_add(*cursor)
+        .ok_or(Error::new(E2BIG))?;
+    let value_end = cursor
+        .checked_add(value.len())
+        .ok_or(Error::new(E2BIG))?;
+    image
+        .get_mut(*cursor..value_end)
+        .ok_or(Error::new(E2BIG))?
+        .copy_from_slice(value);
+    *image.get_mut(value_end).ok_or(Error::new(E2BIG))? = 0;
+    *cursor = end;
+    Ok(address)
+}
+
+#[cfg(target_arch = "arm")]
+fn build_bootstrap_stack(
+    env: &[&[u8]],
+    stack_base: usize,
+    stack_size: usize,
+    kernel_metadata: usize,
+    scheme_creation_cap: usize,
+    entry: usize,
+) -> Result<(Vec<u8>, usize)> {
+    let stack_top = stack_base
+        .checked_add(stack_size)
+        .ok_or(Error::new(E2BIG))?;
+    if !stack_top.is_multiple_of(8) || stack_base < PAGE_SIZE {
+        return Err(Error::new(EINVAL));
+    }
+
+    let mut image = Vec::new();
+    image
+        .try_reserve_exact(stack_size)
+        .map_err(|_| Error::new(ENOMEM))?;
+    image.resize(stack_size, 0);
+
+    let mut data_cursor = 0;
+    let argv0 = append_bootstrap_stack_string(
+        &mut image,
+        &mut data_cursor,
+        stack_base,
+        b"bootstrap",
+    )?;
+    let mut envp = Vec::new();
+    envp.try_reserve_exact(env.len())
+        .map_err(|_| Error::new(ENOMEM))?;
+    for variable in env {
+        envp.push(append_bootstrap_stack_string(
+            &mut image,
+            &mut data_cursor,
+            stack_base,
+            variable,
+        )?);
+    }
+
+    // The bootstrap receives global kernel scheme capabilities through the
+    // read-only metadata page, not fabricated process/thread descriptors.
+    let auxv = [
+        (AT_PAGESZ, PAGE_SIZE),
+        (AT_ENTRY, entry),
+        (AT_REDOX_KERNEL_METADATA, kernel_metadata),
+        (AT_REDOX_SCHEME_CREATE, scheme_creation_cap),
+        (AT_NULL, 0),
+    ];
+    let table_words = auxv
+        .len()
+        .checked_mul(2)
+        .and_then(|words| words.checked_add(envp.len() + 1))
+        .and_then(|words| words.checked_add(2))
+        .and_then(|words| words.checked_add(1))
+        .ok_or(Error::new(E2BIG))?;
+    let table_bytes = table_words
+        .checked_mul(size_of::<usize>())
+        .ok_or(Error::new(E2BIG))?;
+    if table_bytes > stack_size {
+        return Err(Error::new(E2BIG));
+    }
+
+    let mut cursor = stack_size;
+    if (stack_top - table_bytes) % 8 != 0 {
+        push_bootstrap_stack_word(&mut image, &mut cursor, 0)?;
+    }
+    for (key, value) in auxv.iter().rev() {
+        push_bootstrap_stack_word(&mut image, &mut cursor, *value)?;
+        push_bootstrap_stack_word(&mut image, &mut cursor, *key)?;
+    }
+
+    push_bootstrap_stack_word(&mut image, &mut cursor, 0)?;
+    for pointer in envp.iter().rev() {
+        push_bootstrap_stack_word(&mut image, &mut cursor, *pointer)?;
+    }
+
+    push_bootstrap_stack_word(&mut image, &mut cursor, 0)?;
+    push_bootstrap_stack_word(&mut image, &mut cursor, argv0)?;
+    push_bootstrap_stack_word(&mut image, &mut cursor, 1)?;
+
+    if cursor < data_cursor {
+        return Err(Error::new(E2BIG));
+    }
+    let stack_pointer = stack_base
+        .checked_add(cursor)
+        .ok_or(Error::new(E2BIG))?;
+    if !stack_pointer.is_multiple_of(8) {
+        return Err(Error::new(EINVAL));
+    }
+
+    Ok((image, stack_pointer))
+}
+
 pub unsafe fn usermode_bootstrap(bootstrap: &Bootstrap, token: &mut CleanLockToken) {
     assert_ne!(bootstrap.page_count, 0);
 
+    let scheme_creation_cap;
     {
         let addr_space =
             AddrSpace::current().expect("expected bootstrap context to have an address space");
@@ -203,7 +383,7 @@ pub unsafe fn usermode_bootstrap(bootstrap: &Bootstrap, token: &mut CleanLockTok
             }
         }
         // Insert a scheme creation capability for the usermode bootstrap.
-        let scheme_creation_cap = {
+        scheme_creation_cap = {
             // First, get the scheme root to initialize the schemelist.
             let cap_fd = match &SchemeList.scheme_root(token) {
                 Ok(fd) => *fd,
@@ -282,7 +462,69 @@ pub unsafe fn usermode_bootstrap(bootstrap: &Bootstrap, token: &mut CleanLockTok
     debug!("Bootstrap entry point: {:X}", bootstrap_entry);
     assert_ne!(bootstrap_entry, 0);
 
-    // Start in a minimal environment without any stack.
+    // Build a real argc/argv/envp/auxv entry stack for the AArch32 bootstrap.
+    // Keep the stack below the metadata mapping so both remain independently mapped.
+    #[cfg(target_arch = "arm")]
+    {
+        let envp = match parse_bootstrap_environment(bootstrap.env) {
+            Ok(envp) => envp,
+            Err(_) => {
+                debug!("Ignoring malformed bootstrap environment block");
+                Vec::new()
+            }
+        };
+        let stack_top = KERNEL_METADATA_BASE;
+        let stack_base = stack_top
+            .checked_sub(BOOTSTRAP_STACK_SIZE)
+            .expect("bootstrap stack does not fit below kernel metadata");
+        let (stack_image, stack_pointer) = build_bootstrap_stack(
+            &envp,
+            stack_base,
+            BOOTSTRAP_STACK_SIZE,
+            KERNEL_METADATA_BASE,
+            scheme_creation_cap,
+            bootstrap_entry.try_into().expect("bootstrap entry does not fit usize"),
+        )
+        .expect("failed to build AArch32 bootstrap stack");
+
+        let addr_space = AddrSpace::current()
+            .expect("expected bootstrap context to have an address space");
+        let base_page = Page::containing_address(VirtualAddress::new(stack_base));
+        let page_count = NonZeroUsize::new(BOOTSTRAP_STACK_SIZE / PAGE_SIZE)
+            .expect("bootstrap stack must contain pages");
+        let flags = MapFlags::MAP_FIXED_NOREPLACE | MapFlags::PROT_READ | MapFlags::PROT_WRITE;
+        {
+            let mut lock_token = token.token();
+            let mut addr_space_lock = addr_space.acquire_write(lock_token.downgrade());
+            addr_space_lock
+                .mmap(
+                    &addr_space,
+                    Some(base_page),
+                    page_count,
+                    flags,
+                    None,
+                    |page, flags, mapper, flusher| {
+                        Ok(Grant::zeroed(
+                            PageSpan::new(page, page_count.get()),
+                            flags,
+                            mapper,
+                            flusher,
+                            false,
+                        )?)
+                    },
+                )
+                .expect("failed to allocate bootstrap initial stack");
+        }
+
+        UserSliceWo::new(stack_base, BOOTSTRAP_STACK_SIZE)
+            .expect("failed to create bootstrap stack user slice")
+            .copy_from_slice(&stack_image)
+            .expect("failed to copy bootstrap initial stack");
+        debug!(
+            "Bootstrap initial stack: base={:#X} size={:#X} sp={:#X}",
+            stack_base, BOOTSTRAP_STACK_SIZE, stack_pointer
+        );
+    }
 
     let ctx = context::current();
     let mut lock = ctx.write(token.token());
@@ -291,6 +533,23 @@ pub unsafe fn usermode_bootstrap(bootstrap: &Bootstrap, token: &mut CleanLockTok
         .expect("bootstrap needs registers to be available");
     {
         regs.init();
+        #[cfg(target_arch = "arm")]
+        regs.set_stack_pointer(
+            KERNEL_METADATA_BASE - BOOTSTRAP_STACK_SIZE + {
+                // The stack builder returns a pointer into the just-mapped stack.
+                let envp = parse_bootstrap_environment(bootstrap.env).unwrap_or_default();
+                let (_, stack_pointer) = build_bootstrap_stack(
+                    &envp,
+                    KERNEL_METADATA_BASE - BOOTSTRAP_STACK_SIZE,
+                    BOOTSTRAP_STACK_SIZE,
+                    KERNEL_METADATA_BASE,
+                    scheme_creation_cap,
+                    bootstrap_entry.try_into().unwrap(),
+                )
+                .expect("failed to rebuild bootstrap stack to obtain SP");
+                stack_pointer - (KERNEL_METADATA_BASE - BOOTSTRAP_STACK_SIZE)
+            },
+        );
         regs.set_instr_pointer(bootstrap_entry.try_into().unwrap());
     }
 }
