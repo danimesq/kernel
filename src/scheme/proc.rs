@@ -207,7 +207,6 @@ pub fn foreach_addrsp(
     }
 }
 
-
 #[cfg(test)]
 mod exec_stack_tests {
     use alloc::vec;
@@ -251,14 +250,38 @@ mod exec_stack_tests {
 
     fn required_auxv() -> Vec<ExecStackAuxv> {
         vec![
-            ExecStackAuxv { key: EXEC_AT_REDOX_INHERITED_SIGIGNMASK, value: 0 },
-            ExecStackAuxv { key: EXEC_AT_REDOX_INHERITED_SIGPROCMASK, value: 0 },
-            ExecStackAuxv { key: EXEC_AT_REDOX_UMASK, value: 0o022 },
-            ExecStackAuxv { key: EXEC_AT_REDOX_PROC_FD, value: 3 },
-            ExecStackAuxv { key: EXEC_AT_REDOX_THR_FD, value: 4 },
-            ExecStackAuxv { key: EXEC_AT_REDOX_NS_FD, value: usize::MAX },
-            ExecStackAuxv { key: EXEC_AT_REDOX_CWD_FD, value: usize::MAX },
-            ExecStackAuxv { key: EXEC_AT_REDOX_FILETABLE_FD, value: usize::MAX },
+            ExecStackAuxv {
+                key: EXEC_AT_REDOX_INHERITED_SIGIGNMASK,
+                value: 0,
+            },
+            ExecStackAuxv {
+                key: EXEC_AT_REDOX_INHERITED_SIGPROCMASK,
+                value: 0,
+            },
+            ExecStackAuxv {
+                key: EXEC_AT_REDOX_UMASK,
+                value: 0o022,
+            },
+            ExecStackAuxv {
+                key: EXEC_AT_REDOX_PROC_FD,
+                value: 3,
+            },
+            ExecStackAuxv {
+                key: EXEC_AT_REDOX_THR_FD,
+                value: 4,
+            },
+            ExecStackAuxv {
+                key: EXEC_AT_REDOX_NS_FD,
+                value: usize::MAX,
+            },
+            ExecStackAuxv {
+                key: EXEC_AT_REDOX_CWD_FD,
+                value: usize::MAX,
+            },
+            ExecStackAuxv {
+                key: EXEC_AT_REDOX_FILETABLE_FD,
+                value: usize::MAX,
+            },
         ]
     }
 
@@ -291,16 +314,8 @@ mod exec_stack_tests {
         assert_eq!(read_word(&image, stack_base, sp), 2);
 
         let argv0 = read_word(&image, stack_base, sp + size_of::<usize>());
-        let argv1 = read_word(
-            &image,
-            stack_base,
-            sp + size_of::<usize>() * 2,
-        );
-        let argv_null = read_word(
-            &image,
-            stack_base,
-            sp + size_of::<usize>() * 3,
-        );
+        let argv1 = read_word(&image, stack_base, sp + size_of::<usize>() * 2);
+        let argv_null = read_word(&image, stack_base, sp + size_of::<usize>() * 3);
         assert_ne!(argv0, 0);
         assert_ne!(argv1, 0);
         assert_eq!(argv_null, 0);
@@ -327,11 +342,7 @@ mod exec_stack_tests {
         let mut saw_page_size = false;
         loop {
             let key = read_word(&image, stack_base, cursor);
-            let value = read_word(
-                &image,
-                stack_base,
-                cursor + size_of::<usize>(),
-            );
+            let value = read_word(&image, stack_base, cursor + size_of::<usize>());
             cursor += size_of::<usize>() * 2;
             if key == EXEC_AT_NULL {
                 assert_eq!(value, 0);
