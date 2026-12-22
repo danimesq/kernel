@@ -3076,10 +3076,29 @@ fn write_env_regs(
     token: &mut CleanLockToken,
 ) -> Result<()> {
     if context::is_current(&context) {
-        context::current()
-            .write(token.token())
-            .write_current_env_regs(regs)
+        let mut current = context::current().write(token.token());
+        current.write_current_env_regs(regs)?;
+        #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+        {
+            let observed = current
+                .read_current_env_regs()
+                .map_or(usize::MAX, |env| env.tp);
+            let saved = current.read_env_regs().map_or(usize::MAX, |env| env.tp);
+            println!(
+                "ARMV7: PROC ENV TP id={} requested={:#x} observed={:#x} saved={:#x}",
+                current.debug_id, regs.tp, observed, saved
+            );
+        }
+        Ok(())
     } else {
+        #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+        {
+            let debug_id = context.read(token.token()).debug_id;
+            println!(
+                "ARMV7: PROC ENV TP NOT CURRENT id={} requested={:#x}",
+                debug_id, regs.tp
+            );
+        }
         try_stop_context(context, token, |context, _| context.write_env_regs(regs))
     }
 }
