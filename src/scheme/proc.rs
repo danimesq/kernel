@@ -2426,7 +2426,11 @@ impl ContextHandle {
                         let addrspace = new_addrspace.acquire_read(token.token().downgrade());
                         (
                             addrspace.grants.contains(page).is_some(),
-                            addrspace.table.utable.translate(VirtualAddress::new(sp)).is_some(),
+                            addrspace
+                                .table
+                                .utable
+                                .translate(VirtualAddress::new(sp))
+                                .is_some(),
                         )
                     };
                     let current_matches = AddrSpace::current()
