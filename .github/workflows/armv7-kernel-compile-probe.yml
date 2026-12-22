@@ -47,7 +47,7 @@ jobs:
   armv7-kernel-check:
     name: AArch32 kernel build and ELF validation
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 60
 
     steps:
       - name: Check out repository
@@ -365,9 +365,6 @@ jobs:
           REDOX_RT_CHECK_OUTCOME: ${{ steps.redox_rt_check.outcome }}
           REDOX_TARGET_SPEC_OUTCOME: ${{ steps.redox_target_spec.outcome }}
           RELIBC_ARMV7_BUILD_OUTCOME: ${{ steps.relibc_armv7_build.outcome }}
-          REDOX_RT_CHECK_OUTCOME: ${{ steps.redox_rt_check.outcome }}
-          REDOX_TARGET_SPEC_OUTCOME: ${{ steps.redox_target_spec.outcome }}
-          RELIBC_ARMV7_BUILD_OUTCOME: ${{ steps.relibc_armv7_build.outcome }}
           FD_OWNERSHIP_TEST_OUTCOME: ${{ steps.fd_ownership_tests.outcome }}
           QEMU_INSTALL_OUTCOME: ${{ steps.qemu_install.outcome }}
           QEMU_BOOT_OUTCOME: ${{ steps.qemu_boot.outcome }}
@@ -465,6 +462,9 @@ jobs:
           KERNEL_HOST_TEST_OUTCOME: ${{ steps.kernel_host_tests.outcome }}
           EXEC_PROBE_CHECK_OUTCOME: ${{ steps.exec_probe_check.outcome }}
           EXEC_HARNESS_CHECK_OUTCOME: ${{ steps.exec_harness_check.outcome }}
+          REDOX_RT_CHECK_OUTCOME: ${{ steps.redox_rt_check.outcome }}
+          REDOX_TARGET_SPEC_OUTCOME: ${{ steps.redox_target_spec.outcome }}
+          RELIBC_ARMV7_BUILD_OUTCOME: ${{ steps.relibc_armv7_build.outcome }}
           FD_OWNERSHIP_TEST_OUTCOME: ${{ steps.fd_ownership_tests.outcome }}
           KERNEL_CHECK_OUTCOME: ${{ steps.kernel_check.outcome }}
           KERNEL_BUILD_OUTCOME: ${{ steps.kernel_build.outcome }}
