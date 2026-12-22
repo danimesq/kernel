@@ -3,7 +3,7 @@ use crate::{
         self,
         context::{HardBlockedReason, LockedFdTbl, SignalState},
         file::InternalFlags,
-        memory::{handle_notify_files, AddrSpace, AddrSpaceWrapper, Grant, PageSpan, Provider, UnmapVec},
+        memory::{handle_notify_files, AddrSpace, AddrSpaceWrapper, Grant, PageSpan, UnmapVec},
         unblock_context, wakeup_context, Context, ContextLock, Status,
     },
     memory::{Page, RmmA, TheFrameAllocator, VirtualAddress, PAGE_SIZE},
@@ -26,6 +26,8 @@ use crate::{
 };
 
 use super::{CallerCtx, KernelSchemes, OpenResult, StrOrBytes};
+#[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+use crate::context::memory::Provider;
 use ::syscall::{ProcSchemeAttrs, SigProcControl, Sigcontrol};
 use alloc::{
     boxed::Box,
@@ -1065,18 +1067,22 @@ fn exec_stack_rollback_probe(
     let mut lock_token = token.token();
     let guard = addrspace.acquire_read(lock_token.downgrade());
 
-    let grant = guard.grants.contains(first_page);
-    let grant_present = grant.is_some();
-    let grant_base = grant.map_or(0, |(base, _)| base.start_address().data() as usize);
-    let exec_owned = grant.is_some_and(|(_, info)| {
-        matches!(
-            &info.provider,
-            Provider::Allocated {
-                phys_contiguous: true,
-                ..
-            }
-        )
-    });
+    let (grant_present, grant_base, exec_owned) =
+        if let Some((base, info)) = guard.grants.contains(first_page) {
+            (
+                true,
+                base.start_address().data() as usize,
+                matches!(
+                    &info.provider,
+                    Provider::Allocated {
+                        phys_contiguous: true,
+                        ..
+                    }
+                ),
+            )
+        } else {
+            (false, 0, false)
+        };
     let current_frame = guard
         .table
         .utable
