@@ -251,6 +251,8 @@ struct MappedExecStack {
     sp: usize,
     base: usize,
     page_count: usize,
+    free_frames_before: usize,
+    used_frames_before: usize,
 }
 
 
@@ -1171,6 +1173,8 @@ fn map_exec_stack(
         sp,
         base: stack_base,
         page_count: header.stack_size / PAGE_SIZE,
+        free_frames_before: free_before,
+        used_frames_before: used_before,
     })
 }
 
@@ -2536,8 +2540,6 @@ impl ContextHandle {
                     }
                 }
 
-                let free_before_publish = crate::memory::free_frames();
-                let used_before_publish = crate::memory::used_frames();
                 let mapping = match map_exec_stack(&new_addrspace, &payload, &header, token) {
                     Ok(mapping) => mapping,
                     Err(error) => {
@@ -2603,7 +2605,7 @@ impl ContextHandle {
                     if fail_publish {
                         println!(
                             "ARMV7: EXEC STACK PUBLISH FAILPOINT CLEAN free_before={} free_after={} used_before={} used_after={} handle_restored=true",
-                            free_before_publish, free_after, used_before_publish, used_after
+                            mapping.free_frames_before, free_after, mapping.used_frames_before, used_after
                         );
                     }
                     return Err(publish_error);
