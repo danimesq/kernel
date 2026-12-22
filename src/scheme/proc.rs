@@ -2420,6 +2420,30 @@ impl ContextHandle {
                 }
 
                 #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+                {
+                    let page = Page::containing_address(VirtualAddress::new(sp));
+                    let (has_grant, has_pte) = {
+                        let addrspace = new_addrspace.acquire_read(token.token().downgrade());
+                        (
+                            addrspace.grants.contains(page).is_some(),
+                            addrspace.table.utable.translate(VirtualAddress::new(sp)).is_some(),
+                        )
+                    };
+                    let current_matches = AddrSpace::current()
+                        .is_ok_and(|current| Arc::ptr_eq(&current, &new_addrspace));
+                    println!(
+                        "ARMV7: PROC ADDRSPACE SOURCE id={} ptr={:p} current_matches={} sp={:#x} ip={:#x} stack_grant={} stack_pte={}",
+                        debug_id,
+                        Arc::as_ptr(&new_addrspace),
+                        current_matches,
+                        sp,
+                        ip,
+                        has_grant,
+                        has_pte
+                    );
+                }
+
+                #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
                 if FAIL_NEXT_ADDRSPACE_CONFIG.swap(false, AtomicOrdering::AcqRel) {
                     drop(new_addrspace);
                     let source_refs_after = match handles.get(&number) {
