@@ -978,28 +978,36 @@ fn map_exec_stack(
     token: &mut CleanLockToken,
 ) -> Result<usize> {
     let (image, stack_base, sp) = build_exec_stack_image(payload, header)?;
-    let page_count = NonZeroUsize::new(header.stack_size / PAGE_SIZE).ok_or(Error::new(EINVAL))?;
-    let base_page = Page::containing_address(VirtualAddress::new(stack_base));
+    let page_count = header.stack_size / PAGE_SIZE;
     let map_flags = MapFlags::MAP_FIXED_NOREPLACE | MapFlags::PROT_READ | MapFlags::PROT_WRITE;
 
     let mut lock_token = token.token();
     let mut addrspace_guard = addrspace.acquire_write(lock_token.downgrade());
-    addrspace_guard.mmap(
-        addrspace,
-        Some(base_page),
-        page_count,
-        map_flags,
-        None,
-        |page, flags, mapper, flusher| {
-            Ok(Grant::zeroed(
-                PageSpan::new(page, page_count.get()),
-                flags,
-                mapper,
-                flusher,
-                false,
-            )?)
-        },
-    )?;
+
+    // The stack image is copied through the inactive address space's physical
+    // mappings below. Do not use Grant::zeroed here: it maps every untouched
+    // page to the shared read-only zero frame for copy-on-write. Writing the
+    // image through the direct map would bypass COW and alias every stack page
+    // to the same physical frame. Allocate one private writable frame per page.
+    for page_offset in (0..header.stack_size).step_by(PAGE_SIZE) {
+        let page = Page::containing_address(VirtualAddress::new(stack_base + page_offset));
+        addrspace_guard.mmap(
+            addrspace,
+            Some(page),
+            NonZeroUsize::new(1).ok_or(Error::new(EINVAL))?,
+            map_flags,
+            None,
+            |page, flags, mapper, flusher| {
+                Ok(Grant::zeroed_phys_contiguous(
+                    PageSpan::new(page, 1),
+                    flags,
+                    mapper,
+                    flusher,
+                    NumaMemoryPolicy::NodeLocalLeniant,
+                )?)
+            },
+        )?;
+    }
 
     // The destination address space is inactive. Copy through its page-table
     // translation and the kernel's physical direct map, never through the
