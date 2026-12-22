@@ -351,6 +351,7 @@ jobs:
           RMM_BUILD_OUTCOME: ${{ steps.rmm_target_build.outcome }}
           RMM_TEST_OUTCOME: ${{ steps.rmm_tests.outcome }}
           KERNEL_HOST_TEST_OUTCOME: ${{ steps.kernel_host_tests.outcome }}
+          EXEC_PROBE_CHECK_OUTCOME: ${{ steps.exec_probe_check.outcome }}
           FD_OWNERSHIP_TEST_OUTCOME: ${{ steps.fd_ownership_tests.outcome }}
           KERNEL_CHECK_OUTCOME: ${{ steps.kernel_check.outcome }}
           KERNEL_BUILD_OUTCOME: ${{ steps.kernel_build.outcome }}
@@ -367,6 +368,7 @@ jobs:
             "$RMM_TEST_OUTCOME" \
             "$FD_OWNERSHIP_TEST_OUTCOME" \
             "$KERNEL_HOST_TEST_OUTCOME" \
+            "$EXEC_PROBE_CHECK_OUTCOME" \
             "$KERNEL_CHECK_OUTCOME" \
             "$KERNEL_BUILD_OUTCOME" \
             "$ELF_OUTCOME" \
