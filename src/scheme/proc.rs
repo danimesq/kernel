@@ -2422,7 +2422,7 @@ impl ContextHandle {
                 {
                     let page = Page::containing_address(VirtualAddress::new(sp));
                     let (has_grant, has_pte) = {
-                        let lock_token = token.token();
+                        let mut lock_token = token.token();
                         let addrspace = new_addrspace.acquire_read(lock_token.downgrade());
                         (
                             addrspace.grants.contains(page).is_some(),
@@ -3092,10 +3092,10 @@ fn write_env_regs(
     regs: EnvRegisters,
     token: &mut CleanLockToken,
 ) -> Result<()> {
+    #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+    let requested_tp = regs.tp;
     if context::is_current(&context) {
         let current_context = context::current();
-        #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
-        let requested_tp = regs.tp;
         let mut current = current_context.write(token.token());
         current.write_current_env_regs(regs)?;
         #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
