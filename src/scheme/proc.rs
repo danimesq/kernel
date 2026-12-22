@@ -6,7 +6,7 @@ use crate::{
         memory::{handle_notify_files, AddrSpace, AddrSpaceWrapper, Grant, PageSpan, UnmapVec},
         unblock_context, wakeup_context, Context, ContextLock, Status,
     },
-    memory::{Page, RmmA, VirtualAddress, PAGE_SIZE},
+    memory::{Page, RmmA, TheFrameAllocator, VirtualAddress, PAGE_SIZE},
     numa, ptrace,
     scheme::{
         memory::{MemoryScheme, MemoryType},
@@ -46,8 +46,22 @@ use hashbrown::{
     hash_map::{DefaultHashBuilder, Entry},
     HashMap,
 };
-use rmm::Arch as _;
+use rmm::{Arch as _, FrameAllocator, FrameCount, FrameUsage, PhysicalAddress};
 use syscall::{data::GlobalSchemes, CpuSet, Error, NumaMemoryPolicy};
+
+fn restore_exec_handle_reservation(
+    id: usize,
+    context: &Arc<ContextLock>,
+    token: &mut CleanLockToken,
+) {
+    let mut handles = HANDLES.write(token.token());
+    if let Some(selection) = handles.get_mut(&id)
+        && Arc::ptr_eq(&selection.context, context)
+        && matches!(selection.kind, ContextHandle::CurrentAddrSpaceExecInProgress)
+    {
+        selection.kind = ContextHandle::CurrentAddrSpaceExec;
+    }
+}
 
 fn read_from(dst: UserSliceWo, src: &[u8], offset: u64) -> Result<usize> {
     let avail_src = usize::try_from(offset)
@@ -147,6 +161,8 @@ enum ContextHandle {
     CurrentAddrSpace,
     /// Receives argv/envp/auxv data and asks the kernel to build the new process stack.
     CurrentAddrSpaceExec,
+    /// An exec request owns this handle while it maps and publishes its new stack.
+    CurrentAddrSpaceExecInProgress,
 
     AwaitingAddrSpaceChange {
         new: Arc<AddrSpaceWrapper>,
@@ -183,6 +199,62 @@ static HANDLES: RwLock<L1, HashMap<usize, Handle>> =
 static FAIL_NEXT_CONTEXT_PUBLISH: AtomicBool = AtomicBool::new(false);
 #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
 static FAIL_NEXT_ADDRSPACE_CONFIG: AtomicBool = AtomicBool::new(false);
+#[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+static FAIL_NEXT_EXEC_PUBLISH: AtomicBool = AtomicBool::new(false);
+#[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+static FAIL_NEXT_EXEC_CLOSE_BEFORE_PUBLISH: AtomicBool = AtomicBool::new(false);
+#[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+static FAIL_NEXT_EXEC_STACK_FRAME_AFTER: AtomicUsize = AtomicUsize::new(usize::MAX);
+/// Owns the data-frame allocation stream for one exec stack mapping.
+///
+/// The optional failpoint is applied only to these stack data-frame requests;
+/// page-table allocations continue through the address space's independent
+/// PageMapper allocator.
+struct ExecStackFrameAllocator {
+    inner: TheFrameAllocator,
+    fail_after: Option<usize>,
+    failed: bool,
+}
+
+impl ExecStackFrameAllocator {
+    fn new(fail_after: Option<usize>) -> Self {
+        Self {
+            inner: TheFrameAllocator(NumaMemoryPolicy::NodeLocalLeniant),
+            fail_after,
+            failed: false,
+        }
+    }
+}
+
+unsafe impl FrameAllocator for ExecStackFrameAllocator {
+    fn allocate(&mut self, count: FrameCount) -> Option<PhysicalAddress> {
+        if let Some(remaining) = self.fail_after {
+            if remaining == 0 {
+                self.fail_after = None;
+                self.failed = true;
+                return None;
+            }
+            self.fail_after = Some(remaining - 1);
+        }
+
+        self.inner.allocate(count)
+    }
+
+    unsafe fn free(&mut self, address: PhysicalAddress, count: FrameCount) {
+        unsafe { self.inner.free(address, count) }
+    }
+
+    fn usage(&self) -> FrameUsage {
+        self.inner.usage()
+    }
+}
+
+struct MappedExecStack {
+    sp: usize,
+    base: usize,
+    page_count: usize,
+}
+
 
 #[cfg(feature = "debugger")]
 #[allow(dead_code)]
@@ -971,14 +1043,41 @@ fn build_exec_stack_image(
     Ok((image, stack_base, sp))
 }
 
+fn unmap_exec_stack(
+    addrspace: &Arc<AddrSpaceWrapper>,
+    mapping: &MappedExecStack,
+    token: &mut CleanLockToken,
+) -> Result<()> {
+    let first_page = Page::containing_address(VirtualAddress::new(mapping.base));
+    let notify_files = addrspace.munmap(
+        PageSpan::new(first_page, mapping.page_count),
+        false,
+        token,
+    )?;
+    handle_notify_files(notify_files, token);
+    Ok(())
+}
+
 fn map_exec_stack(
     addrspace: &Arc<AddrSpaceWrapper>,
     payload: &[u8],
     header: &ExecStackHeader,
     token: &mut CleanLockToken,
-) -> Result<usize> {
+) -> Result<MappedExecStack> {
     let (image, stack_base, sp) = build_exec_stack_image(payload, header)?;
     let map_flags = MapFlags::MAP_FIXED_NOREPLACE | MapFlags::PROT_READ | MapFlags::PROT_WRITE;
+
+    #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+    let fail_after = match FAIL_NEXT_EXEC_STACK_FRAME_AFTER.swap(usize::MAX, AtomicOrdering::AcqRel) {
+        usize::MAX => None,
+        count => Some(count),
+    };
+    #[cfg(not(all(target_arch = "arm", feature = "armv7-forcekill-probe")))]
+    let fail_after = None;
+
+    let mut frame_allocator = ExecStackFrameAllocator::new(fail_after);
+    let free_before = crate::memory::free_frames();
+    let used_before = crate::memory::used_frames();
 
     let mut lock_token = token.token();
     let mut addrspace_guard = addrspace.acquire_write(lock_token.downgrade());
@@ -1003,12 +1102,12 @@ fn map_exec_stack(
                 map_flags,
                 None,
                 |page, flags, mapper, flusher| {
-                    Ok(Grant::zeroed_phys_contiguous(
+                    Ok(Grant::zeroed_phys_contiguous_with_allocator(
                         PageSpan::new(page, 1),
                         flags,
                         mapper,
                         flusher,
-                        NumaMemoryPolicy::NodeLocalLeniant,
+                        &mut frame_allocator,
                     )?)
                 },
             )?;
@@ -1057,11 +1156,24 @@ fn map_exec_stack(
             let notify_files = cleanup?;
             handle_notify_files(notify_files, token);
         }
+
+        if frame_allocator.failed {
+            let free_after = crate::memory::free_frames();
+            let used_after = crate::memory::used_frames();
+            println!(
+                "ARMV7: EXEC STACK FRAME ALLOCATION FAILPOINT CLEAN free_before={} free_after={} used_before={} used_after={} mapped_pages={}",
+                free_before, free_after, used_before, used_after, mapped_pages
+            );
+        }
         return Err(error);
     }
 
     drop(addrspace_guard);
-    Ok(sp)
+    Ok(MappedExecStack {
+        sp,
+        base: stack_base,
+        page_count: header.stack_size / PAGE_SIZE,
+    })
 }
 
 enum OpenTy {
@@ -1265,6 +1377,18 @@ impl ProcScheme {
                     #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
                     "test-fail-address-space-config" => {
                         FAIL_NEXT_ADDRSPACE_CONFIG.store(true, AtomicOrdering::Release);
+                        Arc::clone(&*context::current())
+                    }
+                    "test-fail-exec-publish" => {
+                        FAIL_NEXT_EXEC_PUBLISH.store(true, AtomicOrdering::Release);
+                        Arc::clone(&*context::current())
+                    }
+                    "test-close-exec-before-publish" => {
+                        FAIL_NEXT_EXEC_CLOSE_BEFORE_PUBLISH.store(true, AtomicOrdering::Release);
+                        Arc::clone(&*context::current())
+                    }
+                    "test-fail-exec-stack-frame-after-one" => {
+                        FAIL_NEXT_EXEC_STACK_FRAME_AFTER.store(1, AtomicOrdering::Release);
                         Arc::clone(&*context::current())
                     }
                     "cur-context" => Arc::clone(&*context::current()),
@@ -2374,6 +2498,7 @@ impl ContextHandle {
 
                 Ok(size_of::<usize>())
             }
+            ContextHandle::CurrentAddrSpaceExecInProgress => Err(Error::new(EBUSY)),
             ContextHandle::CurrentAddrSpaceExec => {
                 let written = buf.len();
                 let payload = read_exec_stack_payload(buf)?;
@@ -2396,32 +2521,116 @@ impl ContextHandle {
                     }
                 };
 
+                // Reserve this handle before doing any address-space work. A
+                // concurrent writer must not build a second stack, and close()
+                // may remove the reservation while mapping is in progress.
                 {
-                    let handles = HANDLES.read(token.token());
-                    if !matches!(
-                        handles.get(&id).map(|handle| &handle.kind),
-                        Some(ContextHandle::CurrentAddrSpaceExec)
-                    ) {
+                    let mut handles = HANDLES.write(token.token());
+                    let selection = handles.get_mut(&id).ok_or(Error::new(EBADF))?;
+                    if !Arc::ptr_eq(&selection.context, &context) {
                         return Err(Error::new(EBADF));
+                    }
+                    match selection.kind {
+                        ContextHandle::CurrentAddrSpaceExec => {
+                            selection.kind = ContextHandle::CurrentAddrSpaceExecInProgress;
+                        }
+                        ContextHandle::CurrentAddrSpaceExecInProgress => {
+                            return Err(Error::new(EBUSY));
+                        }
+                        _ => return Err(Error::new(EBADF)),
                     }
                 }
 
-                let new_sp = map_exec_stack(&new_addrspace, &payload, &header, token)?;
-
-                let mut handles = HANDLES.write(token.token());
-                let selection = handles.get_mut(&id).ok_or(Error::new(EBADF))?;
-                if !matches!(&selection.kind, ContextHandle::CurrentAddrSpaceExec) {
-                    return Err(Error::new(EBADF));
-                }
-                *selection = Handle {
-                    context,
-                    kind: ContextHandle::AwaitingAddrSpaceChange {
-                        new: new_addrspace,
-                        new_sp,
-                        new_ip: header.entry,
-                        arg1: None,
-                    },
+                let mapping = match map_exec_stack(&new_addrspace, &payload, &header, token) {
+                    Ok(mapping) => mapping,
+                    Err(error) => {
+                        restore_exec_handle_reservation(id, &context, token);
+                        return Err(error);
+                    }
                 };
+
+                let free_before_publish = crate::memory::free_frames();
+                let used_before_publish = crate::memory::used_frames();
+                #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+                let fail_publish = FAIL_NEXT_EXEC_PUBLISH.swap(false, AtomicOrdering::AcqRel);
+                #[cfg(not(all(target_arch = "arm", feature = "armv7-forcekill-probe")))]
+                let fail_publish = false;
+                #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+                let close_before_publish =
+                    FAIL_NEXT_EXEC_CLOSE_BEFORE_PUBLISH.swap(false, AtomicOrdering::AcqRel);
+                #[cfg(not(all(target_arch = "arm", feature = "armv7-forcekill-probe")))]
+                let close_before_publish = false;
+
+                let mut published = false;
+                let mut publish_error = Error::new(EBADF);
+                {
+                    let mut handles = HANDLES.write(token.token());
+
+                    // This failpoint deterministically exercises the same table
+                    // interleaving as close(): the in-progress handle disappears
+                    // after mapping and before publication.
+                    if close_before_publish {
+                        handles.remove(&id);
+                    }
+
+                    let target_is_live = matches!(
+                        handles.get(&number),
+                        Some(Handle {
+                            kind: ContextHandle::AddrSpace { addrspace },
+                            context: owner,
+                        }) if Arc::ptr_eq(owner, &context)
+                            && Arc::ptr_eq(addrspace, &new_addrspace)
+                    );
+
+                    let exec_is_reserved = matches!(
+                        handles.get(&id),
+                        Some(Handle {
+                            context: owner,
+                            kind: ContextHandle::CurrentAddrSpaceExecInProgress,
+                        }) if Arc::ptr_eq(owner, &context)
+                    );
+
+                    if exec_is_reserved && target_is_live && !fail_publish {
+                        let selection = handles.get_mut(&id).expect("reserved exec handle disappeared");
+                        *selection = Handle {
+                            context: Arc::clone(&context),
+                            kind: ContextHandle::AwaitingAddrSpaceChange {
+                                new: Arc::clone(&new_addrspace),
+                                new_sp: mapping.sp,
+                                new_ip: header.entry,
+                                arg1: None,
+                            },
+                        };
+                        published = true;
+                    } else {
+                        if exec_is_reserved {
+                            let selection = handles.get_mut(&id).expect("reserved exec handle disappeared");
+                            selection.kind = ContextHandle::CurrentAddrSpaceExec;
+                        }
+                        if fail_publish {
+                            publish_error = Error::new(ENOMEM);
+                        }
+                    }
+                }
+
+                if !published {
+                    unmap_exec_stack(&new_addrspace, &mapping, token)?;
+                    let free_after = crate::memory::free_frames();
+                    let used_after = crate::memory::used_frames();
+
+                    if close_before_publish {
+                        println!(
+                            "ARMV7: EXEC STACK CLOSE INTERLEAVING ROLLBACK CLEAN free_before={} free_after={} used_before={} used_after={} handle_removed=true",
+                            free_before_publish, free_after, used_before_publish, used_after
+                        );
+                    } else if fail_publish {
+                        println!(
+                            "ARMV7: EXEC STACK PUBLISH FAILPOINT CLEAN free_before={} free_after={} used_before={} used_after={} handle_restored=true",
+                            free_before_publish, free_after, used_before_publish, used_after
+                        );
+                    }
+                    return Err(publish_error);
+                }
 
                 Ok(written)
             }

@@ -1602,6 +1602,22 @@ impl Grant {
         mem_policy: NumaMemoryPolicy,
     ) -> Result<Grant, Enomem> {
         let mut frame_allocator = TheFrameAllocator(mem_policy);
+        Self::zeroed_phys_contiguous_with_allocator(
+            span,
+            flags,
+            mapper,
+            flusher,
+            &mut frame_allocator,
+        )
+    }
+
+    pub(crate) fn zeroed_phys_contiguous_with_allocator(
+        span: PageSpan,
+        flags: PageFlags<RmmA>,
+        mapper: &mut PageMapper,
+        flusher: &mut Flusher,
+        frame_allocator: &mut impl FrameAllocator,
+    ) -> Result<Grant, Enomem> {
         let base = Frame::containing(
             frame_allocator
                 .allocate(FrameCount::new(span.count))
