@@ -3,7 +3,7 @@ use crate::{
         self,
         context::{HardBlockedReason, LockedFdTbl, SignalState},
         file::InternalFlags,
-        memory::{handle_notify_files, AddrSpace, AddrSpaceWrapper, Grant, PageSpan, UnmapVec},
+        memory::{handle_notify_files, AddrSpace, AddrSpaceWrapper, Grant, PageSpan, Provider, UnmapVec},
         unblock_context, wakeup_context, Context, ContextLock, Status,
     },
     memory::{Page, RmmA, TheFrameAllocator, VirtualAddress, PAGE_SIZE},
@@ -262,6 +262,8 @@ struct MappedExecStack {
     page_count: usize,
     free_frames_before: usize,
     used_frames_before: usize,
+    #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+    origin_first_frame: usize,
 }
 
 #[cfg(feature = "debugger")]
@@ -1051,15 +1053,73 @@ fn build_exec_stack_image(
     Ok((image, stack_base, sp))
 }
 
+#[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+fn exec_stack_rollback_probe(
+    addrspace: &Arc<AddrSpaceWrapper>,
+    mapping: &MappedExecStack,
+    phase: &str,
+    token: &mut CleanLockToken,
+) {
+    let first_page = Page::containing_address(VirtualAddress::new(mapping.base));
+    let span = PageSpan::new(first_page, mapping.page_count);
+    let mut lock_token = token.token();
+    let guard = addrspace.acquire_read(lock_token.downgrade());
+
+    let grant = guard.grants.contains(first_page);
+    let grant_present = grant.is_some();
+    let grant_base = grant.map_or(0, |(base, _)| base.start_address().data() as usize);
+    let exec_owned = grant.is_some_and(|(_, info)| {
+        matches!(
+            &info.provider,
+            Provider::Allocated {
+                phys_contiguous: true,
+                ..
+            }
+        )
+    });
+    let current_frame = guard
+        .table
+        .utable
+        .translate(VirtualAddress::new(mapping.base))
+        .map_or(usize::MAX, |(physical, _)| physical.data() as usize);
+    let origin_frame_matches = current_frame == mapping.origin_first_frame;
+    let overlapping_grants = guard.grants.conflicts(span).count();
+
+    println!(
+        "ARMV7: EXEC STACK ROLLBACK {phase} base={:#x} pages={} grant_present={} grant_base={:#x} exec_owned={} origin_frame={:#x} current_frame={:#x} origin_frame_matches={} changed_mapping={} overlapping_grants={} addrspace_refs={} free_frames={} used_frames={}",
+        mapping.base,
+        mapping.page_count,
+        grant_present,
+        grant_base,
+        exec_owned,
+        mapping.origin_first_frame,
+        current_frame,
+        origin_frame_matches,
+        grant_present && (!exec_owned || !origin_frame_matches),
+        overlapping_grants,
+        Arc::strong_count(addrspace),
+        crate::memory::free_frames(),
+        crate::memory::used_frames(),
+    );
+}
+
 fn unmap_exec_stack(
     addrspace: &Arc<AddrSpaceWrapper>,
     mapping: &MappedExecStack,
     token: &mut CleanLockToken,
 ) -> Result<()> {
     let first_page = Page::containing_address(VirtualAddress::new(mapping.base));
-    let notify_files =
-        addrspace.munmap(PageSpan::new(first_page, mapping.page_count), false, token)?;
+    let span = PageSpan::new(first_page, mapping.page_count);
+
+    #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+    exec_stack_rollback_probe(addrspace, mapping, "BEFORE", token);
+
+    let notify_files = addrspace.munmap(span, false, token)?;
     handle_notify_files(notify_files, token);
+
+    #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+    exec_stack_rollback_probe(addrspace, mapping, "AFTER", token);
+
     Ok(())
 }
 
@@ -1174,6 +1234,13 @@ fn map_exec_stack(
         return Err(error);
     }
 
+    #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+    let origin_first_frame = addrspace_guard
+        .table
+        .utable
+        .translate(VirtualAddress::new(stack_base))
+        .map_or(usize::MAX, |(physical, _)| physical.data() as usize);
+
     drop(addrspace_guard);
     Ok(MappedExecStack {
         sp,
@@ -1181,6 +1248,8 @@ fn map_exec_stack(
         page_count: header.stack_size / PAGE_SIZE,
         free_frames_before: free_before,
         used_frames_before: used_before,
+        #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+        origin_first_frame,
     })
 }
 
@@ -2614,6 +2683,20 @@ impl ContextHandle {
                     }
                 };
 
+                // The snapshot records live ownership references at the same boundary
+                // exercised by the sibling pthread harness.
+                #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+                println!(
+                    "ARMV7: EXEC STACK READY handle_id={} base={:#x} pages={} context_refs={} addrspace_refs={} free_before={} used_before={}",
+                    id,
+                    mapping.base,
+                    mapping.page_count,
+                    Arc::strong_count(&context),
+                    Arc::strong_count(&new_addrspace),
+                    mapping.free_frames_before,
+                    mapping.used_frames_before,
+                );
+
                 // This test-only rendezvous is deliberately after the address-space
                 // write guard has been released and before HANDLES publication. A second
                 // scheduled worker can now close the exec/destination handle or exercise
@@ -2689,8 +2772,13 @@ impl ContextHandle {
 
                     if fail_publish {
                         println!(
-                            "ARMV7: EXEC STACK PUBLISH FAILPOINT CLEAN free_before={} free_after={} used_before={} used_after={} handle_restored=true",
-                            mapping.free_frames_before, free_after, mapping.used_frames_before, used_after
+                            "ARMV7: EXEC STACK PUBLISH FAILPOINT CLEAN free_before={} free_after={} used_before={} used_after={} handle_restored=true context_refs={} addrspace_refs={}",
+                            mapping.free_frames_before,
+                            free_after,
+                            mapping.used_frames_before,
+                            used_after,
+                            Arc::strong_count(&context),
+                            Arc::strong_count(&new_addrspace),
                         );
                     }
                     return Err(publish_error);
