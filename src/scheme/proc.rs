@@ -57,7 +57,10 @@ fn restore_exec_handle_reservation(
     let mut handles = HANDLES.write(token.token());
     if let Some(selection) = handles.get_mut(&id)
         && Arc::ptr_eq(&selection.context, context)
-        && matches!(&selection.kind, ContextHandle::CurrentAddrSpaceExecInProgress)
+        && matches!(
+            &selection.kind,
+            ContextHandle::CurrentAddrSpaceExecInProgress
+        )
     {
         selection.kind = ContextHandle::CurrentAddrSpaceExec;
     }
