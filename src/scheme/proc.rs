@@ -2524,14 +2524,15 @@ impl ContextHandle {
                     if !Arc::ptr_eq(&selection.context, &context) {
                         return Err(Error::new(EBADF));
                     }
-                    match &selection.kind {
-                        ContextHandle::CurrentAddrSpaceExec => {
-                            selection.kind = ContextHandle::CurrentAddrSpaceExecInProgress;
-                        }
-                        ContextHandle::CurrentAddrSpaceExecInProgress => {
-                            return Err(Error::new(EBUSY));
-                        }
-                        _ => return Err(Error::new(EBADF)),
+                    if matches!(&selection.kind, ContextHandle::CurrentAddrSpaceExec) {
+                        selection.kind = ContextHandle::CurrentAddrSpaceExecInProgress;
+                    } else if matches!(
+                        &selection.kind,
+                        ContextHandle::CurrentAddrSpaceExecInProgress
+                    ) {
+                        return Err(Error::new(EBUSY));
+                    } else {
+                        return Err(Error::new(EBADF));
                     }
                 }
 
