@@ -131,6 +131,72 @@ jobs:
             relibc-harness/tests/sys_mman/exec_stack_rollback_race.c \
             2>&1 | tee relibc-exec-stack-rollback-harness-check.log
 
+      - name: Install the pinned AArch32 Redox Rust toolchain
+        if: always()
+        id: redox_rt_toolchain
+        continue-on-error: true
+        run: |
+          rustup toolchain install nightly-2026-05-24 --profile minimal
+          rustup component add rust-src rustfmt --toolchain nightly-2026-05-24
+
+      - name: Cross-check redox-rt for the real AArch32 Redox target
+        if: always() && steps.redox_rt_toolchain.outcome == 'success'
+        id: redox_rt_check
+        continue-on-error: true
+        env:
+          RUSTFLAGS: -Aexplicit_builtin_cfgs_in_flags --cfg target_os="redox"
+        run: |
+          set -o pipefail
+          cd relibc-harness
+          cargo +nightly-2026-05-24 check \
+            --locked \
+            --manifest-path redox-rt/Cargo.toml \
+            --target armv7a-none-eabi \
+            --features proc \
+            -Z build-std=core,alloc \
+            2>&1 | tee ../relibc-redox-rt-armv7-check.log
+
+      - name: Install the AArch32 Redox C toolchain
+        if: always() && steps.redox_rt_toolchain.outcome == 'success'
+        id: redox_c_toolchain
+        continue-on-error: true
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes gcc-arm-none-eabi jq
+
+      - name: Generate the AArch32 Redox target specification
+        if: always() && steps.redox_c_toolchain.outcome == 'success'
+        id: redox_target_spec
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          cd relibc-harness
+          bash scripts/armv7-redox-target-spec.sh 2>&1 | tee ../relibc-armv7-target-spec.log
+
+      - name: Build the complete Relibc AArch32 static library
+        if: always() && steps.redox_target_spec.outcome == 'success'
+        id: relibc_armv7_build
+        continue-on-error: true
+        env:
+          CC: arm-none-eabi-gcc
+          AR: arm-none-eabi-ar
+          CFLAGS: -mfloat-abi=soft
+        run: |
+          set -o pipefail
+          cd relibc-harness
+          cargo +nightly-2026-05-24 build \
+            --locked \
+            --release \
+            --package relibc \
+            --lib \
+            --manifest-path Cargo.toml \
+            --target target/armv7-redox.json \
+            --no-default-features \
+            -Z build-std=core,alloc \
+            -Z json-target-spec \
+            2>&1 | tee ../relibc-armv7-build.log
+          test -s target/armv7-redox/release/librelibc.a
+
       - name: Run focused FD ownership regressions
         if: always()
         id: fd_ownership_tests
@@ -296,6 +362,12 @@ jobs:
           KERNEL_HOST_TEST_OUTCOME: ${{ steps.kernel_host_tests.outcome }}
           EXEC_PROBE_CHECK_OUTCOME: ${{ steps.exec_probe_check.outcome }}
           EXEC_HARNESS_CHECK_OUTCOME: ${{ steps.exec_harness_check.outcome }}
+          REDOX_RT_CHECK_OUTCOME: ${{ steps.redox_rt_check.outcome }}
+          REDOX_TARGET_SPEC_OUTCOME: ${{ steps.redox_target_spec.outcome }}
+          RELIBC_ARMV7_BUILD_OUTCOME: ${{ steps.relibc_armv7_build.outcome }}
+          REDOX_RT_CHECK_OUTCOME: ${{ steps.redox_rt_check.outcome }}
+          REDOX_TARGET_SPEC_OUTCOME: ${{ steps.redox_target_spec.outcome }}
+          RELIBC_ARMV7_BUILD_OUTCOME: ${{ steps.relibc_armv7_build.outcome }}
           FD_OWNERSHIP_TEST_OUTCOME: ${{ steps.fd_ownership_tests.outcome }}
           QEMU_INSTALL_OUTCOME: ${{ steps.qemu_install.outcome }}
           QEMU_BOOT_OUTCOME: ${{ steps.qemu_boot.outcome }}
@@ -324,6 +396,13 @@ jobs:
             echo
             echo "## Real pthread userspace harness compile"
             echo "Exec rollback harness compile result: $EXEC_HARNESS_CHECK_OUTCOME"
+            echo
+            echo "## redox-rt AArch32 Redox target check"
+            echo "redox-rt compile result: $REDOX_RT_CHECK_OUTCOME"
+            echo
+            echo "## Relibc AArch32 Redox target build"
+            echo "Target specification result: $REDOX_TARGET_SPEC_OUTCOME"
+            echo "Relibc static library result: $RELIBC_ARMV7_BUILD_OUTCOME"
             echo
             echo "## ARMv7 syscall ABI compile"
             echo "Syscall crate result: $SYSCALL_OUTCOME"
@@ -366,6 +445,9 @@ jobs:
             fd-close-observer.log
             armv7-exec-probe-check.log
             relibc-exec-stack-rollback-harness-check.log
+            relibc-redox-rt-armv7-check.log
+            relibc-armv7-target-spec.log
+            relibc-armv7-build.log
             rmm-armv7-check.log
             rmm-armv7-build.log
             rustfmt.log
@@ -401,6 +483,9 @@ jobs:
             "$KERNEL_HOST_TEST_OUTCOME" \
             "$EXEC_PROBE_CHECK_OUTCOME" \
             "$EXEC_HARNESS_CHECK_OUTCOME" \
+            "$REDOX_RT_CHECK_OUTCOME" \
+            "$REDOX_TARGET_SPEC_OUTCOME" \
+            "$RELIBC_ARMV7_BUILD_OUTCOME" \
             "$KERNEL_CHECK_OUTCOME" \
             "$KERNEL_BUILD_OUTCOME" \
             "$ELF_OUTCOME" \
