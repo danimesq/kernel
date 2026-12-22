@@ -2395,7 +2395,7 @@ impl ContextHandle {
                 let debug_id = context.read(token.token()).debug_id;
                 // Snapshot the source AddrSpace without holding HANDLES across
                 // its read lock. The probe below needs a second lock token.
-                let (new_addrspace, source_refs_before) = {
+                let (new_addrspace, _source_refs_before) = {
                     let handles = HANDLES.read(token.token());
                     match handles.get(&number) {
                         Some(Handle {
@@ -2473,7 +2473,7 @@ impl ContextHandle {
                     };
                     println!(
                         "ARMV7: PROC ADDRSPACE CONFIG FAILPOINT CLEAN id={} source_refs_before={} source_refs_after={} handle_unchanged=true",
-                        debug_id, source_refs_before, source_refs_after
+                        debug_id, _source_refs_before, source_refs_after
                     );
                     return Err(Error::new(ENOMEM));
                 }
@@ -3090,7 +3090,8 @@ fn write_env_regs(
     token: &mut CleanLockToken,
 ) -> Result<()> {
     if context::is_current(&context) {
-        let mut current = context::current().write(token.token());
+        let current_context = context::current();
+        let mut current = current_context.write(token.token());
         current.write_current_env_regs(regs)?;
         #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
         {
