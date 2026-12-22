@@ -988,45 +988,79 @@ fn map_exec_stack(
     // page to the shared read-only zero frame for copy-on-write. Writing the
     // image through the direct map would bypass COW and alias every stack page
     // to the same physical frame. Allocate one private writable frame per page.
-    for page_offset in (0..header.stack_size).step_by(PAGE_SIZE) {
-        let page = Page::containing_address(VirtualAddress::new(stack_base + page_offset));
-        addrspace_guard.mmap(
-            addrspace,
-            Some(page),
-            NonZeroUsize::new(1).ok_or(Error::new(EINVAL))?,
-            map_flags,
-            None,
-            |page, flags, mapper, flusher| {
-                Ok(Grant::zeroed_phys_contiguous(
-                    PageSpan::new(page, 1),
-                    flags,
-                    mapper,
-                    flusher,
-                    NumaMemoryPolicy::NodeLocalLeniant,
-                )?)
-            },
-        )?;
-    }
-
-    // The destination address space is inactive. Copy through its page-table
-    // translation and the kernel's physical direct map, never through the
-    // caller's current user mapping.
-    for page_offset in (0..header.stack_size).step_by(PAGE_SIZE) {
-        let virtual_address = VirtualAddress::new(stack_base + page_offset);
-        let (physical_address, _) = addrspace_guard
-            .table
-            .utable
-            .translate(virtual_address)
-            .ok_or(Error::new(EFAULT))?;
-        let destination = RmmA::phys_to_virt(physical_address).data() as *mut u8;
-        let source = image
-            .get(page_offset..page_offset + PAGE_SIZE)
-            .ok_or(Error::new(EFAULT))?;
-        unsafe {
-            core::ptr::copy_nonoverlapping(source.as_ptr(), destination, PAGE_SIZE);
+    //
+    // Keep track of the successfully installed prefix. A later MAP_FIXED_NOREPLACE
+    // collision or allocation failure must not leave that prefix behind and poison
+    // a retry of exec on the same destination address space.
+    let mut mapped_pages = 0;
+    let map_result = (|| -> Result<()> {
+        for page_offset in (0..header.stack_size).step_by(PAGE_SIZE) {
+            let page = Page::containing_address(VirtualAddress::new(stack_base + page_offset));
+            addrspace_guard.mmap(
+                addrspace,
+                Some(page),
+                NonZeroUsize::new(1).ok_or(Error::new(EINVAL))?,
+                map_flags,
+                None,
+                |page, flags, mapper, flusher| {
+                    Ok(Grant::zeroed_phys_contiguous(
+                        PageSpan::new(page, 1),
+                        flags,
+                        mapper,
+                        flusher,
+                        NumaMemoryPolicy::NodeLocalLeniant,
+                    )?)
+                },
+            )?;
+            mapped_pages += 1;
         }
+
+        // The destination address space is inactive. Copy through its page-table
+        // translation and the kernel's physical direct map, never through the
+        // caller's current user mapping.
+        for page_offset in (0..header.stack_size).step_by(PAGE_SIZE) {
+            let virtual_address = VirtualAddress::new(stack_base + page_offset);
+            let (physical_address, _) = addrspace_guard
+                .table
+                .utable
+                .translate(virtual_address)
+                .ok_or(Error::new(EFAULT))?;
+            let destination = RmmA::phys_to_virt(physical_address).data() as *mut u8;
+            let source = image
+                .get(page_offset..page_offset + PAGE_SIZE)
+                .ok_or(Error::new(EFAULT))?;
+            unsafe {
+                core::ptr::copy_nonoverlapping(source.as_ptr(), destination, PAGE_SIZE);
+            }
+        }
+
+        Ok(())
+    })();
+
+    if let Err(error) = map_result {
+        // Roll back only pages installed by this invocation. The address-space
+        // write lock remains held, so the range cannot be reused between the
+        // failed mapping and its cleanup.
+        let cleanup = if mapped_pages != 0 {
+            let first_page = Page::containing_address(VirtualAddress::new(stack_base));
+            Some(addrspace.munmap_locked(
+                &mut addrspace_guard,
+                PageSpan::new(first_page, mapped_pages),
+                false,
+            ))
+        } else {
+            None
+        };
+        drop(addrspace_guard);
+
+        if let Some(cleanup) = cleanup {
+            let notify_files = cleanup?;
+            handle_notify_files(notify_files, token);
+        }
+        return Err(error);
     }
 
+    drop(addrspace_guard);
     Ok(sp)
 }
 

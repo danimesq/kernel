@@ -473,7 +473,20 @@ impl AddrSpaceWrapper {
         token: &mut CleanLockToken,
     ) -> Result<UnmapVec> {
         let mut guard = self.acquire_write(token.downgrade());
-        let guard = &mut *guard;
+        self.munmap_locked(&mut guard, requested_span, unpin)
+    }
+
+    /// Unmap a range while the caller already holds this address space's write guard.
+    ///
+    /// This lets multi-step mapping operations roll back under the same lock,
+    /// without exposing a window where another mapper can occupy the range.
+    pub(crate) fn munmap_locked(
+        &self,
+        guard: &mut AddrSpace,
+        requested_span: PageSpan,
+        unpin: bool,
+    ) -> Result<UnmapVec> {
+        assert_eq!(self.inner.as_mut_ptr(), guard as *mut AddrSpace);
 
         let mut flusher = Flusher::with_cpu_set(&self.used_by, &self.tlb_ack);
         AddrSpace::munmap_inner(
