@@ -206,6 +206,12 @@ static FAIL_NEXT_ADDRSPACE_CONFIG: AtomicBool = AtomicBool::new(false);
 static FAIL_NEXT_EXEC_PUBLISH: AtomicBool = AtomicBool::new(false);
 #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
 static FAIL_NEXT_EXEC_STACK_FRAME_AFTER: AtomicUsize = AtomicUsize::new(usize::MAX);
+#[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+static PAUSE_EXEC_BEFORE_PUBLISH: AtomicBool = AtomicBool::new(false);
+#[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+static EXEC_PUBLISH_PAUSED: AtomicBool = AtomicBool::new(false);
+#[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+static RELEASE_EXEC_PUBLISH: AtomicBool = AtomicBool::new(false);
 /// Owns the data-frame allocation stream for one exec stack mapping.
 ///
 /// The optional failpoint is applied only to these stack data-frame requests;
@@ -1425,6 +1431,30 @@ impl ProcScheme {
                         selection.kind = ContextHandle::CurrentAddrSpaceExec;
                         context
                     }
+                    // Arm a one-shot rendezvous at the successful-map / publication boundary.
+                    // The exec worker yields through the scheduler until a second worker releases it.
+                    #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+                    "test-arm-exec-publish-pause" => {
+                        EXEC_PUBLISH_PAUSED.store(false, AtomicOrdering::Release);
+                        RELEASE_EXEC_PUBLISH.store(false, AtomicOrdering::Release);
+                        PAUSE_EXEC_BEFORE_PUBLISH.store(true, AtomicOrdering::Release);
+                        Arc::clone(&*context::current())
+                    }
+                    // Wait until the exec worker has mapped its stack and reached the rendezvous.
+                    #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+                    "test-wait-exec-publish-pause" => {
+                        let context = Arc::clone(&*context::current());
+                        while !EXEC_PUBLISH_PAUSED.load(AtomicOrdering::Acquire) {
+                            context::switch(token);
+                        }
+                        context
+                    }
+                    // Release the paused exec worker after the competing worker has completed.
+                    #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+                    "test-release-exec-publish-pause" => {
+                        RELEASE_EXEC_PUBLISH.store(true, AtomicOrdering::Release);
+                        Arc::clone(&*context::current())
+                    }
                     "cur-context" => Arc::clone(&*context::current()),
                     _ => return Err(Error::new(ENOENT)),
                 };
@@ -2583,6 +2613,21 @@ impl ContextHandle {
                         return Err(error);
                     }
                 };
+
+                // This test-only rendezvous is deliberately after the address-space
+                // write guard has been released and before HANDLES publication. A second
+                // scheduled worker can now close the exec/destination handle or exercise
+                // the address-space API, making the interleaving deterministic without
+                // sleeps or a busy loop that would starve a single-core scheduler.
+                #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+                if PAUSE_EXEC_BEFORE_PUBLISH.swap(false, AtomicOrdering::AcqRel) {
+                    EXEC_PUBLISH_PAUSED.store(true, AtomicOrdering::Release);
+                    while !RELEASE_EXEC_PUBLISH.load(AtomicOrdering::Acquire) {
+                        context::switch(token);
+                    }
+                    EXEC_PUBLISH_PAUSED.store(false, AtomicOrdering::Release);
+                    RELEASE_EXEC_PUBLISH.store(false, AtomicOrdering::Release);
+                }
 
                 #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
                 let fail_publish = FAIL_NEXT_EXEC_PUBLISH.swap(false, AtomicOrdering::AcqRel);
