@@ -202,8 +202,6 @@ static FAIL_NEXT_ADDRSPACE_CONFIG: AtomicBool = AtomicBool::new(false);
 #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
 static FAIL_NEXT_EXEC_PUBLISH: AtomicBool = AtomicBool::new(false);
 #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
-static FAIL_NEXT_EXEC_CLOSE_BEFORE_PUBLISH: AtomicBool = AtomicBool::new(false);
-#[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
 static FAIL_NEXT_EXEC_STACK_FRAME_AFTER: AtomicUsize = AtomicUsize::new(usize::MAX);
 /// Owns the data-frame allocation stream for one exec stack mapping.
 ///
@@ -1383,10 +1381,6 @@ impl ProcScheme {
                         FAIL_NEXT_EXEC_PUBLISH.store(true, AtomicOrdering::Release);
                         Arc::clone(&*context::current())
                     }
-                    "test-close-exec-before-publish" => {
-                        FAIL_NEXT_EXEC_CLOSE_BEFORE_PUBLISH.store(true, AtomicOrdering::Release);
-                        Arc::clone(&*context::current())
-                    }
                     "test-fail-exec-stack-frame-after-one" => {
                         FAIL_NEXT_EXEC_STACK_FRAME_AFTER.store(1, AtomicOrdering::Release);
                         Arc::clone(&*context::current())
@@ -2555,23 +2549,10 @@ impl ContextHandle {
                 let fail_publish = FAIL_NEXT_EXEC_PUBLISH.swap(false, AtomicOrdering::AcqRel);
                 #[cfg(not(all(target_arch = "arm", feature = "armv7-forcekill-probe")))]
                 let fail_publish = false;
-                #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
-                let close_before_publish =
-                    FAIL_NEXT_EXEC_CLOSE_BEFORE_PUBLISH.swap(false, AtomicOrdering::AcqRel);
-                #[cfg(not(all(target_arch = "arm", feature = "armv7-forcekill-probe")))]
-                let close_before_publish = false;
-
                 let mut published = false;
                 let mut publish_error = Error::new(EBADF);
                 {
                     let mut handles = HANDLES.write(token.token());
-
-                    // This failpoint deterministically exercises the same table
-                    // interleaving as close(): the in-progress handle disappears
-                    // after mapping and before publication.
-                    if close_before_publish {
-                        handles.remove(&id);
-                    }
 
                     let target_is_live = matches!(
                         handles.get(&number),
@@ -2618,12 +2599,7 @@ impl ContextHandle {
                     let free_after = crate::memory::free_frames();
                     let used_after = crate::memory::used_frames();
 
-                    if close_before_publish {
-                        println!(
-                            "ARMV7: EXEC STACK CLOSE INTERLEAVING ROLLBACK CLEAN free_before={} free_after={} used_before={} used_after={} handle_removed=true",
-                            free_before_publish, free_after, used_before_publish, used_after
-                        );
-                    } else if fail_publish {
+                    if fail_publish {
                         println!(
                             "ARMV7: EXEC STACK PUBLISH FAILPOINT CLEAN free_before={} free_after={} used_before={} used_after={} handle_restored=true",
                             free_before_publish, free_after, used_before_publish, used_after
