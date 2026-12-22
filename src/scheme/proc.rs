@@ -1067,6 +1067,11 @@ impl ProcScheme {
             ),
             "current-addrspace" => (ContextHandle::CurrentAddrSpace, false),
             "current-addrspace-exec" => (ContextHandle::CurrentAddrSpaceExec, false),
+            // A kernel Context currently represents one userspace thread. Expose
+            // that context as redox-rt's managed initial thread capability.
+            // This must remain OpenViaDup: exec validates AT_REDOX_THR_FD against
+            // the exact Context selected by current-addrspace-exec.
+            "thread-0" => (ContextHandle::OpenViaDup, false),
             "current-filetable" => (ContextHandle::CurrentFiletable, false),
             "regs/float" => (ContextHandle::Regs(RegsKind::Float), false),
             "regs/int" => (ContextHandle::Regs(RegsKind::Int), false),
