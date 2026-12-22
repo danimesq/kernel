@@ -1392,6 +1392,8 @@ impl KernelScheme for ProcScheme {
                         target_arch = "riscv64"
                     ))]
                     regs.set_arg1(arg1);
+                    #[cfg(target_arch = "arm")]
+                    let _ = arg1;
 
                     Ok(context.set_addr_space(Some(new), token))
                 })?;
@@ -2420,7 +2422,8 @@ impl ContextHandle {
                 {
                     let page = Page::containing_address(VirtualAddress::new(sp));
                     let (has_grant, has_pte) = {
-                        let addrspace = new_addrspace.acquire_read(token.token().downgrade());
+                        let lock_token = token.token();
+                        let addrspace = new_addrspace.acquire_read(lock_token.downgrade());
                         (
                             addrspace.grants.contains(page).is_some(),
                             addrspace
@@ -3091,6 +3094,7 @@ fn write_env_regs(
 ) -> Result<()> {
     if context::is_current(&context) {
         let current_context = context::current();
+        let requested_tp = regs.tp;
         let mut current = current_context.write(token.token());
         current.write_current_env_regs(regs)?;
         #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
@@ -3101,7 +3105,7 @@ fn write_env_regs(
             let saved = current.read_env_regs().map_or(usize::MAX, |env| env.tp);
             println!(
                 "ARMV7: PROC ENV TP id={} requested={:#x} observed={:#x} saved={:#x}",
-                current.debug_id, regs.tp, observed, saved
+                current.debug_id, requested_tp, observed, saved
             );
         }
         Ok(())
@@ -3111,7 +3115,7 @@ fn write_env_regs(
             let debug_id = context.read(token.token()).debug_id;
             println!(
                 "ARMV7: PROC ENV TP NOT CURRENT id={} requested={:#x}",
-                debug_id, regs.tp
+                debug_id, requested_tp
             );
         }
         try_stop_context(context, token, |context, _| context.write_env_regs(regs))
