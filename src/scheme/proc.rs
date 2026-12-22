@@ -255,7 +255,6 @@ struct MappedExecStack {
     used_frames_before: usize,
 }
 
-
 #[cfg(feature = "debugger")]
 #[allow(dead_code)]
 pub fn foreach_addrsp(
@@ -1049,11 +1048,8 @@ fn unmap_exec_stack(
     token: &mut CleanLockToken,
 ) -> Result<()> {
     let first_page = Page::containing_address(VirtualAddress::new(mapping.base));
-    let notify_files = addrspace.munmap(
-        PageSpan::new(first_page, mapping.page_count),
-        false,
-        token,
-    )?;
+    let notify_files =
+        addrspace.munmap(PageSpan::new(first_page, mapping.page_count), false, token)?;
     handle_notify_files(notify_files, token);
     Ok(())
 }
@@ -1068,7 +1064,8 @@ fn map_exec_stack(
     let map_flags = MapFlags::MAP_FIXED_NOREPLACE | MapFlags::PROT_READ | MapFlags::PROT_WRITE;
 
     #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
-    let fail_after = match FAIL_NEXT_EXEC_STACK_FRAME_AFTER.swap(usize::MAX, AtomicOrdering::AcqRel) {
+    let fail_after = match FAIL_NEXT_EXEC_STACK_FRAME_AFTER.swap(usize::MAX, AtomicOrdering::AcqRel)
+    {
         usize::MAX => None,
         count => Some(count),
     };
@@ -1381,10 +1378,12 @@ impl ProcScheme {
                         FAIL_NEXT_ADDRSPACE_CONFIG.store(true, AtomicOrdering::Release);
                         Arc::clone(&*context::current())
                     }
+                    #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
                     "test-fail-exec-publish" => {
                         FAIL_NEXT_EXEC_PUBLISH.store(true, AtomicOrdering::Release);
                         Arc::clone(&*context::current())
                     }
+                    #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
                     "test-fail-exec-stack-frame-after-one" => {
                         FAIL_NEXT_EXEC_STACK_FRAME_AFTER.store(1, AtomicOrdering::Release);
                         Arc::clone(&*context::current())
@@ -2575,7 +2574,9 @@ impl ContextHandle {
                     );
 
                     if exec_is_reserved && target_is_live && !fail_publish {
-                        let selection = handles.get_mut(&id).expect("reserved exec handle disappeared");
+                        let selection = handles
+                            .get_mut(&id)
+                            .expect("reserved exec handle disappeared");
                         *selection = Handle {
                             context: Arc::clone(&context),
                             kind: ContextHandle::AwaitingAddrSpaceChange {
@@ -2588,7 +2589,9 @@ impl ContextHandle {
                         published = true;
                     } else {
                         if exec_is_reserved {
-                            let selection = handles.get_mut(&id).expect("reserved exec handle disappeared");
+                            let selection = handles
+                                .get_mut(&id)
+                                .expect("reserved exec handle disappeared");
                             selection.kind = ContextHandle::CurrentAddrSpaceExec;
                         }
                         if fail_publish {
