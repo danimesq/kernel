@@ -80,6 +80,33 @@ close(CurrentAddrSpaceExecInProgress)
     -> remove reservation; in-flight writer must not resurrect it
 ```
 
+## Implementation checkpoint: scheduler-cooperative publication rendezvous
+
+Commit `b9e0da417b64c7586c9f21d1255d8a9f8dd71f12` adds three
+feature-gated Proc probe endpoints:
+
+- `test-arm-exec-publish-pause`: arm a one-shot pause.
+- `test-wait-exec-publish-pause`: a second worker yields through
+  `context::switch` until the exec worker reaches the boundary.
+- `test-release-exec-publish-pause`: release the exec worker.
+
+The pause is placed after `map_exec_stack` succeeds and returns (therefore
+after its address-space write guard is released) and before the writer
+acquires `HANDLES` for final publication. It uses scheduler cooperation,
+not sleep-based timing or an atomic busy-spin. This makes the interleaving
+controllable on a single-core QEMU scheduler.
+
+Commit `99013a06078efef59a8b3d10c59c8748248cf3cb` adds a dedicated
+AArch32 compile gate with `armv7-forcekill-probe` enabled, so this cfg-gated
+code is compiled in CI instead of silently remaining unbuilt.
+
+**This is test instrumentation, not yet a completed regression.** The
+userspace harness still needs to create two real workers, wait at this
+rendezvous, perform a competing close/address-space operation through the
+normal syscall paths, release the writer, and assert the handle, mapping,
+frame-counter and retry outcomes. Do not claim the race has been reproduced
+or fixed until that harness runs and produces the expected evidence.
+
 ## Candidate concurrency regression
 
 There is a lock-release boundary between successful stack mapping and final Proc-handle publication:
