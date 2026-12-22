@@ -488,8 +488,7 @@ mod exec_stack_tests {
             let argv = b"program\0";
             let env = b"";
             let mut auxv = required_auxv();
-            auxv
-                .iter_mut()
+            auxv.iter_mut()
                 .find(|entry| entry.key == invalid_key)
                 .expect("required key exists")
                 .value = usize::MAX;
@@ -586,7 +585,6 @@ mod exec_stack_tests {
 
         assert!(exec_stack_payload_slices(&[], &header).is_err());
     }
-
 }
 
 fn new_handle(
