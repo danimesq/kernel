@@ -1391,6 +1391,40 @@ impl ProcScheme {
                         FAIL_NEXT_EXEC_STACK_FRAME_AFTER.store(1, AtomicOrdering::Release);
                         Arc::clone(&*context::current())
                     }
+                    #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+                    "test-mark-exec-handle-in-progress" => {
+                        let context = Arc::clone(&*context::current());
+                        let mut handles = HANDLES.write(token.token());
+                        let selection = handles
+                            .values_mut()
+                            .find(|selection| {
+                                Arc::ptr_eq(&selection.context, &context)
+                                    && matches!(
+                                        &selection.kind,
+                                        ContextHandle::CurrentAddrSpaceExec
+                                    )
+                            })
+                            .ok_or(Error::new(ENOENT))?;
+                        selection.kind = ContextHandle::CurrentAddrSpaceExecInProgress;
+                        context
+                    }
+                    #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+                    "test-release-exec-handle-in-progress" => {
+                        let context = Arc::clone(&*context::current());
+                        let mut handles = HANDLES.write(token.token());
+                        let selection = handles
+                            .values_mut()
+                            .find(|selection| {
+                                Arc::ptr_eq(&selection.context, &context)
+                                    && matches!(
+                                        &selection.kind,
+                                        ContextHandle::CurrentAddrSpaceExecInProgress
+                                    )
+                            })
+                            .ok_or(Error::new(ENOENT))?;
+                        selection.kind = ContextHandle::CurrentAddrSpaceExec;
+                        context
+                    }
                     "cur-context" => Arc::clone(&*context::current()),
                     _ => return Err(Error::new(ENOENT)),
                 };
