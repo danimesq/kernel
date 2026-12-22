@@ -3094,6 +3094,7 @@ fn write_env_regs(
 ) -> Result<()> {
     if context::is_current(&context) {
         let current_context = context::current();
+        #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
         let requested_tp = regs.tp;
         let mut current = current_context.write(token.token());
         current.write_current_env_regs(regs)?;
