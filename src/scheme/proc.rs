@@ -214,6 +214,8 @@ static PAUSE_EXEC_BEFORE_PUBLISH: AtomicBool = AtomicBool::new(false);
 static EXEC_PUBLISH_PAUSED: AtomicBool = AtomicBool::new(false);
 #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
 static RELEASE_EXEC_PUBLISH: AtomicBool = AtomicBool::new(false);
+#[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+static EXEC_PUBLISH_ABORTED: AtomicBool = AtomicBool::new(false);
 /// Owns the data-frame allocation stream for one exec stack mapping.
 ///
 /// The optional failpoint is applied only to these stack data-frame requests;
@@ -1135,7 +1137,17 @@ fn map_exec_stack(
     header: &ExecStackHeader,
     token: &mut CleanLockToken,
 ) -> Result<MappedExecStack> {
-    let (image, stack_base, sp) = build_exec_stack_image(payload, header)?;
+    let (image, stack_base, sp) = match build_exec_stack_image(payload, header) {
+        Ok(image) => image,
+        Err(error) => {
+            #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+            {
+                PAUSE_EXEC_BEFORE_PUBLISH.store(false, AtomicOrdering::Release);
+                EXEC_PUBLISH_ABORTED.store(true, AtomicOrdering::Release);
+            }
+            return Err(error);
+        }
+    };
     let map_flags = MapFlags::MAP_FIXED_NOREPLACE | MapFlags::PROT_READ | MapFlags::PROT_WRITE;
 
     #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
@@ -1236,6 +1248,11 @@ fn map_exec_stack(
                 "ARMV7: EXEC STACK FRAME ALLOCATION FAILPOINT CLEAN free_before={} free_after={} used_before={} used_after={} mapped_pages={}",
                 free_before, free_after, used_before, used_after, mapped_pages
             );
+        }
+        #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+        {
+            PAUSE_EXEC_BEFORE_PUBLISH.store(false, AtomicOrdering::Release);
+            EXEC_PUBLISH_ABORTED.store(true, AtomicOrdering::Release);
         }
         return Err(error);
     }
@@ -1512,6 +1529,7 @@ impl ProcScheme {
                     "test-arm-exec-publish-pause" => {
                         EXEC_PUBLISH_PAUSED.store(false, AtomicOrdering::Release);
                         RELEASE_EXEC_PUBLISH.store(false, AtomicOrdering::Release);
+                        EXEC_PUBLISH_ABORTED.store(false, AtomicOrdering::Release);
                         PAUSE_EXEC_BEFORE_PUBLISH.store(true, AtomicOrdering::Release);
                         Arc::clone(&*context::current())
                     }
@@ -1519,8 +1537,20 @@ impl ProcScheme {
                     #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
                     "test-wait-exec-publish-pause" => {
                         let context = Arc::clone(&*context::current());
-                        while !EXEC_PUBLISH_PAUSED.load(AtomicOrdering::Acquire) {
+                        // A failed exec must not strand the sibling forever if it
+                        // never reaches the successful-map rendezvous.
+                        let mut yields = 0usize;
+                        while !EXEC_PUBLISH_PAUSED.load(AtomicOrdering::Acquire)
+                            && !EXEC_PUBLISH_ABORTED.load(AtomicOrdering::Acquire)
+                            && yields < 10_000
+                        {
                             context::switch(token);
+                            yields += 1;
+                        }
+                        if EXEC_PUBLISH_ABORTED.load(AtomicOrdering::Acquire)
+                            || !EXEC_PUBLISH_PAUSED.load(AtomicOrdering::Acquire)
+                        {
+                            return Err(Error::new(ETIMEDOUT));
                         }
                         context
                     }
