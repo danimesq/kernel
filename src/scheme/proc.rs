@@ -57,7 +57,7 @@ fn restore_exec_handle_reservation(
     let mut handles = HANDLES.write(token.token());
     if let Some(selection) = handles.get_mut(&id)
         && Arc::ptr_eq(&selection.context, context)
-        && matches!(selection.kind, ContextHandle::CurrentAddrSpaceExecInProgress)
+        && matches!(&selection.kind, ContextHandle::CurrentAddrSpaceExecInProgress)
     {
         selection.kind = ContextHandle::CurrentAddrSpaceExec;
     }
@@ -2530,7 +2530,7 @@ impl ContextHandle {
                     if !Arc::ptr_eq(&selection.context, &context) {
                         return Err(Error::new(EBADF));
                     }
-                    match selection.kind {
+                    match &selection.kind {
                         ContextHandle::CurrentAddrSpaceExec => {
                             selection.kind = ContextHandle::CurrentAddrSpaceExecInProgress;
                         }
@@ -2541,6 +2541,8 @@ impl ContextHandle {
                     }
                 }
 
+                let free_before_publish = crate::memory::free_frames();
+                let used_before_publish = crate::memory::used_frames();
                 let mapping = match map_exec_stack(&new_addrspace, &payload, &header, token) {
                     Ok(mapping) => mapping,
                     Err(error) => {
@@ -2549,8 +2551,6 @@ impl ContextHandle {
                     }
                 };
 
-                let free_before_publish = crate::memory::free_frames();
-                let used_before_publish = crate::memory::used_frames();
                 #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
                 let fail_publish = FAIL_NEXT_EXEC_PUBLISH.swap(false, AtomicOrdering::AcqRel);
                 #[cfg(not(all(target_arch = "arm", feature = "armv7-forcekill-probe")))]
