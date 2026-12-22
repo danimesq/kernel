@@ -169,6 +169,18 @@ jobs:
           set -o pipefail
           make ARCH=armv7 check 2>&1 | tee armv7-kernel-check.log
 
+      - name: Compile feature-gated exec concurrency probes
+        if: always()
+        id: exec_probe_check
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          cargo check --bin kernel --target armv7a-none-eabi --release \
+            -Z build-std=core,alloc \
+            -Z build-std-features=compiler-builtins-mem \
+            --no-default-features \
+            --features armv7-forcekill-probe 2>&1 | tee armv7-exec-probe-check.log
+
       - name: Link the AArch32 kernel ELF
         if: always()
         id: kernel_build
@@ -257,6 +269,7 @@ jobs:
           RMM_BUILD_OUTCOME: ${{ steps.rmm_target_build.outcome }}
           RMM_TEST_OUTCOME: ${{ steps.rmm_tests.outcome }}
           KERNEL_HOST_TEST_OUTCOME: ${{ steps.kernel_host_tests.outcome }}
+          EXEC_PROBE_CHECK_OUTCOME: ${{ steps.exec_probe_check.outcome }}
           FD_OWNERSHIP_TEST_OUTCOME: ${{ steps.fd_ownership_tests.outcome }}
           QEMU_INSTALL_OUTCOME: ${{ steps.qemu_install.outcome }}
           QEMU_BOOT_OUTCOME: ${{ steps.qemu_boot.outcome }}
@@ -279,6 +292,9 @@ jobs:
             echo
             echo "## Kernel host unit tests"
             echo "Kernel host test result: $KERNEL_HOST_TEST_OUTCOME"
+            echo
+            echo "## Feature-gated exec concurrency probe compile"
+            echo "Exec probe compile result: $EXEC_PROBE_CHECK_OUTCOME"
             echo
             echo "## ARMv7 syscall ABI compile"
             echo "Syscall crate result: $SYSCALL_OUTCOME"
@@ -319,6 +335,7 @@ jobs:
             rmm-tests.log
             kernel-host-tests.log
             fd-close-observer.log
+            armv7-exec-probe-check.log
             rmm-armv7-check.log
             rmm-armv7-build.log
             rustfmt.log
