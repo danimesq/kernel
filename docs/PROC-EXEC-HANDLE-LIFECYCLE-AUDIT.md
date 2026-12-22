@@ -130,6 +130,43 @@ The next audit must locate the paired userspace/QEMU probe that invokes these na
 4. `thread-0` remains an `OpenViaDup` handle tied to the exact context selected by the exec handle.
 5. Existing `AwaitingAddrSpaceChange` close semantics remain unchanged unless a demonstrated defect requires a narrowly scoped correction.
 
+
+## Cross-PR compatibility review
+
+The paired Relibc PR is `danimesq/relibc#3`, head
+`9d1708bf235f60dbeb167f86641b671fe17d13b2`.
+
+Source inspection confirms the intended split:
+
+- `redox-rt/src/proc.rs::fexec_impl` opens
+  `current-addrspace-exec` and writes the serialized startup request.
+- `redox-rt/src/proc.rs::fork_inner` still opens
+  `current-addrspace` for the child's CoW address-space handoff.
+
+Do not replace the fork call with the new exec handle. The two PRs are
+coupled for normal exec, but the legacy fork path is still a separate ABI
+consumer.
+
+The Relibc workflow run `50927045678` completed successfully for the
+current PR #3 head. It runs the AArch32 runtime cross-check and target
+startup build; it is not an end-to-end QEMU process-exec test.
+
+The kernel workflow run `51124096537` completed successfully for the
+current PR #17 head. Its commit message says "verify exec handle rejects
+concurrent writes", but inspecting that commit's complete diff shows it
+only adds the feature-gated Proc open operations
+`test-mark-exec-handle-in-progress` and
+`test-release-exec-handle-in-progress`. Those operations manually change
+the handle state. They do not create concurrent writers, synchronize two
+workers, or prove a real concurrent-write interleaving. Treat the commit
+message as broader than the implementation and add a genuine concurrency
+regression before claiming that acceptance.
+
+At the time of this audit, both PR heads have successful workflow runs,
+but their latest commit status endpoints report no status entries. Use the
+workflow run results themselves as the evidence, and rerun after any source
+change.
+
 ## Validation gate
 
 After regressions are added and any demonstrated defect is fixed:
