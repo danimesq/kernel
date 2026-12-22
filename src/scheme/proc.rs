@@ -2393,31 +2393,28 @@ impl ContextHandle {
                 verify_scheme(hopefully_this_scheme)?;
 
                 let debug_id = context.read(token.token()).debug_id;
-                let mut handles = HANDLES.write(token.token());
-                let (new_addrspace, source_refs_before) = match handles.get(&number) {
-                    Some(Handle {
-                        kind: ContextHandle::AddrSpace { addrspace },
-                        ..
-                    }) => {
-                        let refs_before = Arc::strong_count(addrspace);
-                        (Arc::clone(addrspace), refs_before)
-                    }
-                    _ => {
-                        #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
-                        println!(
-                            "ARMV7: PROC ADDRSPACE CONFIG INVALID SOURCE REJECTED id={} unchanged=true",
-                            debug_id
-                        );
-                        return Err(Error::new(EBADF));
+                // Snapshot the source AddrSpace without holding HANDLES across
+                // its read lock. The probe below needs a second lock token.
+                let (new_addrspace, source_refs_before) = {
+                    let handles = HANDLES.read(token.token());
+                    match handles.get(&number) {
+                        Some(Handle {
+                            kind: ContextHandle::AddrSpace { addrspace },
+                            ..
+                        }) => {
+                            let refs_before = Arc::strong_count(addrspace);
+                            (Arc::clone(addrspace), refs_before)
+                        }
+                        _ => {
+                            #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+                            println!(
+                                "ARMV7: PROC ADDRSPACE CONFIG INVALID SOURCE REJECTED id={} unchanged=true",
+                                debug_id
+                            );
+                            return Err(Error::new(EBADF));
+                        }
                     }
                 };
-
-                if !matches!(
-                    handles.get(&id).map(|handle| &handle.kind),
-                    Some(ContextHandle::CurrentAddrSpace)
-                ) {
-                    return Err(Error::new(EBADF));
-                }
 
                 #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
                 {
@@ -2445,6 +2442,23 @@ impl ContextHandle {
                         has_grant,
                         has_pte
                     );
+                }
+
+                // Reacquire the handle table after releasing the AddrSpace read
+                // lock, then revalidate both the target and the source capability.
+                let mut handles = HANDLES.write(token.token());
+                if !matches!(
+                    handles.get(&id).map(|handle| &handle.kind),
+                    Some(ContextHandle::CurrentAddrSpace)
+                ) {
+                    return Err(Error::new(EBADF));
+                }
+                if !matches!(
+                    handles.get(&number).map(|handle| &handle.kind),
+                    Some(ContextHandle::AddrSpace { addrspace })
+                        if Arc::ptr_eq(addrspace, &new_addrspace)
+                ) {
+                    return Err(Error::new(EBADF));
                 }
 
                 #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
