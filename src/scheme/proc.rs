@@ -978,7 +978,6 @@ fn map_exec_stack(
     token: &mut CleanLockToken,
 ) -> Result<usize> {
     let (image, stack_base, sp) = build_exec_stack_image(payload, header)?;
-    let page_count = header.stack_size / PAGE_SIZE;
     let map_flags = MapFlags::MAP_FIXED_NOREPLACE | MapFlags::PROT_READ | MapFlags::PROT_WRITE;
 
     let mut lock_token = token.token();
