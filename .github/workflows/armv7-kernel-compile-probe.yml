@@ -106,6 +106,31 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y nasm
 
+      - name: Check out Relibc exec rollback pthread harness
+        uses: actions/checkout@v4
+        with:
+          repository: danimesq/relibc
+          ref: audit/exec-stack-rollback-harness-20261222
+          path: relibc-harness
+
+      - name: Install AArch32 C compiler
+        if: always()
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-arm-linux-gnueabihf
+
+      - name: Compile real pthread exec rollback harness
+        if: always()
+        id: exec_harness_check
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          arm-linux-gnueabihf-gcc \
+            -std=c11 -Wall -Wextra -Werror -pedantic \
+            -fsyntax-only \
+            relibc-harness/tests/sys_mman/exec_stack_rollback_race.c \
+            2>&1 | tee relibc-exec-stack-rollback-harness-check.log
+
       - name: Run focused FD ownership regressions
         if: always()
         id: fd_ownership_tests
@@ -270,6 +295,7 @@ jobs:
           RMM_TEST_OUTCOME: ${{ steps.rmm_tests.outcome }}
           KERNEL_HOST_TEST_OUTCOME: ${{ steps.kernel_host_tests.outcome }}
           EXEC_PROBE_CHECK_OUTCOME: ${{ steps.exec_probe_check.outcome }}
+          EXEC_HARNESS_CHECK_OUTCOME: ${{ steps.exec_harness_check.outcome }}
           FD_OWNERSHIP_TEST_OUTCOME: ${{ steps.fd_ownership_tests.outcome }}
           QEMU_INSTALL_OUTCOME: ${{ steps.qemu_install.outcome }}
           QEMU_BOOT_OUTCOME: ${{ steps.qemu_boot.outcome }}
@@ -295,6 +321,9 @@ jobs:
             echo
             echo "## Feature-gated exec concurrency probe compile"
             echo "Exec probe compile result: $EXEC_PROBE_CHECK_OUTCOME"
+            echo
+            echo "## Real pthread userspace harness compile"
+            echo "Exec rollback harness compile result: $EXEC_HARNESS_CHECK_OUTCOME"
             echo
             echo "## ARMv7 syscall ABI compile"
             echo "Syscall crate result: $SYSCALL_OUTCOME"
@@ -336,6 +365,7 @@ jobs:
             kernel-host-tests.log
             fd-close-observer.log
             armv7-exec-probe-check.log
+            relibc-exec-stack-rollback-harness-check.log
             rmm-armv7-check.log
             rmm-armv7-build.log
             rustfmt.log
@@ -352,6 +382,7 @@ jobs:
           RMM_TEST_OUTCOME: ${{ steps.rmm_tests.outcome }}
           KERNEL_HOST_TEST_OUTCOME: ${{ steps.kernel_host_tests.outcome }}
           EXEC_PROBE_CHECK_OUTCOME: ${{ steps.exec_probe_check.outcome }}
+          EXEC_HARNESS_CHECK_OUTCOME: ${{ steps.exec_harness_check.outcome }}
           FD_OWNERSHIP_TEST_OUTCOME: ${{ steps.fd_ownership_tests.outcome }}
           KERNEL_CHECK_OUTCOME: ${{ steps.kernel_check.outcome }}
           KERNEL_BUILD_OUTCOME: ${{ steps.kernel_build.outcome }}
@@ -369,6 +400,7 @@ jobs:
             "$FD_OWNERSHIP_TEST_OUTCOME" \
             "$KERNEL_HOST_TEST_OUTCOME" \
             "$EXEC_PROBE_CHECK_OUTCOME" \
+            "$EXEC_HARNESS_CHECK_OUTCOME" \
             "$KERNEL_CHECK_OUTCOME" \
             "$KERNEL_BUILD_OUTCOME" \
             "$ELF_OUTCOME" \
