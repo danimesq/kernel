@@ -125,6 +125,19 @@ pub(crate) fn enable_local_irq(hwirq: u32) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn disable_local_irq(hwirq: u32) -> Result<()> {
+    let distributor = GICD_BASE.load(Ordering::Acquire);
+    if distributor == 0 || hwirq >= 1020 {
+        return Err(Error::new(EINVAL));
+    }
+    write32(
+        distributor,
+        GICD_ICENABLER + 4 * (hwirq / 32),
+        1 << (hwirq % 32),
+    );
+    Ok(())
+}
+
 pub(crate) fn acknowledge_local() -> Option<u32> {
     let interface = GICC_BASE.load(Ordering::Acquire);
     (interface != 0).then(|| read32(interface, GICC_IAR))

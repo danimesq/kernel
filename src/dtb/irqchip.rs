@@ -640,13 +640,20 @@ impl IrqChipList {
             };
 
             for (parent_index, parent_interrupt) in parent_connections {
-                let virq = self
-                    .chips
-                    .get(parent_index)
-                    .ok_or_else(|| irq_graph_error("resolved parent index is out of range"))?
-                    .ic
-                    .irq_xlate(parent_interrupt)
-                    .map_err(|_| irq_graph_error("parent controller rejected child interrupt specifier"))?;
+                let virq = {
+                    let parent = self
+                        .chips
+                        .get_mut(parent_index)
+                        .ok_or_else(|| irq_graph_error("resolved parent index is out of range"))?;
+                    parent
+                        .ic
+                        .irq_configure(parent_interrupt)
+                        .map_err(|_| irq_graph_error("parent controller rejected interrupt trigger configuration"))?;
+                    parent
+                        .ic
+                        .irq_xlate(parent_interrupt)
+                        .map_err(|_| irq_graph_error("parent controller rejected child interrupt specifier"))?
+                };
                 let descriptor = irq_desc
                     .get_mut(virq)
                     .ok_or_else(|| irq_graph_error("translated virtual IRQ exceeds descriptor table"))?;

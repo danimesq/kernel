@@ -10,7 +10,7 @@
  use crate::{
      dtb::{
          irqchip::{InterruptController, InterruptHandler, IrqCell, IrqDesc},
-         translate_mmio_address, Fdt,
+         translate_mmio_address, Fdt, FdtNode,
      },
      sync::CleanLockToken,
  };
@@ -22,7 +22,7 @@
  const NMI_BIT: u32 = 1;
  const REGISTER_WINDOW_MINIMUM: usize = (IRQ_ENABLE1 + 4) as usize;
  
- fn read_compatible(node: &fdt::node::FdtNode<'_>) -> bool {
+ fn read_compatible(node: &FdtNode<'_>) -> bool {
      let Some(value) = crate::dtb::raw_property_value(node, "compatible") else {
          return false;
      };
@@ -135,11 +135,7 @@
  
      fn irq_disable(&mut self, hwirq: u32) {
          if let Some(parent_hwirq) = gic_hwirq(hwirq) {
-             let distributor = super::gic::virq_for_hwirq(parent_hwirq);
-             if distributor.is_some() {
-                 // The GIC's public helper applies the hardware bounds check.
-                 super::gic::disable_local_irq(parent_hwirq);
-             }
+             let _ = super::gic::disable_local_irq(parent_hwirq);
          }
      }
  
