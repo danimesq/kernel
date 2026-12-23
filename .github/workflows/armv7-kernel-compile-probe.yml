@@ -112,6 +112,7 @@ jobs:
           repository: danimesq/relibc
           ref: audit/exec-stack-rollback-harness-20261222
           path: relibc-harness
+          submodules: recursive
 
       - name: Install AArch32 C compiler
         if: always()
@@ -152,7 +153,7 @@ jobs:
             --locked \
             --manifest-path redox-rt/Cargo.toml \
             --target armv7a-none-eabi \
-            --features proc \
+            --features proc,exec-lifecycle-probe \
             -Z build-std=core,alloc \
             2>&1 | tee ../relibc-redox-rt-armv7-check.log
 
@@ -192,6 +193,7 @@ jobs:
             --manifest-path Cargo.toml \
             --target target/armv7-redox.json \
             --no-default-features \
+            --features redox_rt_proc,exec-lifecycle-probe \
             -Z build-std=core,alloc \
             -Z json-target-spec \
             2>&1 | tee ../relibc-armv7-build.log
