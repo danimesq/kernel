@@ -11,7 +11,7 @@ Related PR: #17, "Build ARMv7 and exec initial stacks in the kernel"
 
 This audit covers the new `current-addrspace-exec` ProcScheme handle, its relationship to `current-addrspace`, address-space ownership, publication of `AwaitingAddrSpaceChange`, and cleanup after partial or completed stack mapping.
 
-No source-code change is made by this checkpoint. The race described below is a hypothesis requiring a deterministic regression, not yet a confirmed defect. Do not change the mapping/publication sequence until the test demonstrates an invalid externally visible state or incorrect cleanup.
+This branch now contains feature-gated ARMv7 probes and a paired Relibc pthread harness. The production mapping/publication sequence remains unchanged. The race remains a hypothesis until the userspace harness runs on a booted Redox image and demonstrates whether rollback removes a replacement grant.
 
 ## Lock map
 
@@ -147,7 +147,43 @@ The parent source already contains feature-gated ARMv7 probes:
 
 The partial-frame failpoint is scoped to stack data-frame allocation; page-table allocation uses the address-space mapper's separate allocator. The in-progress marker probes the handle state but is not, by itself, a real concurrent execution test.
 
-The next audit must locate the paired userspace/QEMU probe that invokes these names and establish which of them actually execute in CI. A successful ordinary host test suite or Cortex-A7 entry smoke is not proof that ARMv7-only feature-gated probes ran.
+The paired userspace harness is now present in `danimesq/relibc#4` on branch `audit/exec-stack-rollback-harness-20261222`. Its current design:
+
+- The main pthread calls `execve("/bin/true")` with independent publication-failure and partial-frame failpoints.
+- A real sibling pthread waits at the scheduler-cooperative rendezvous using its own TCB thread capability.
+- `fexec_impl` publishes the exact in-flight destination descriptor to a feature-gated bridge.
+- The sibling retains the exact same `AddrSpaceWrapper` Arc using the kernel-only `test-retain` ProcScheme dup selector. This is important: the ordinary `empty` selector creates a new address space, and an empty dup payload is not a same-object duplicate.
+- The sibling unmaps the 1 MiB stack span through `ADDRSPACE_OP_MUNMAP`, then transfers a preallocated, dirtied page from the live source address space into the vacated stack base through `ADDRSPACE_OP_TRANSFER`.
+- It releases the first worker. The forced publication failure enters production rollback.
+- The harness checks with `MAP_FIXED_NOREPLACE` whether the transferred page survives, reads the kernel snapshot of grants/frame counts/Arc references, removes its replacement grant, and then tests the independent partial-frame failure and retry.
+
+The replacement page originates in an already allocated live grant, so its physical frame cannot alias the stack frame being rolled back. If the existing range-based rollback unmaps that page, the test is expected to fail: the grant check will observe a free range and the global frame counts will show the transferred frame being released. This is an intended regression signal, not a passing result.
+
+**The C harness and the feature-gated runtime bridge have passed cross-compilation in earlier checkpoints**, but the exact same-Arc `test-retain` change is being revalidated in the current workflows. Compilation is not runtime execution. The current kernel workflow's `scripts/test-armv7-qemu.sh` remains an isolated entry/FDT/PL011 smoke boot; it does not boot the full Redox userspace and does not execute this pthread harness. No production defect has yet been confirmed, and no production behavior has been changed.
+
+## Current concurrent regression wiring
+
+The harness now targets the same destination address-space object used by the paused exec writer. This is enforced by a kernel-only `test-retain` `kdup` selector guarded by `all(target_arch = "arm", feature = "armv7-forcekill-probe")`. It returns another Proc handle containing `Arc::clone(addrspace)`. The ordinary `empty` selector allocates a new wrapper and is deliberately not used. The `test-retain` selector is test instrumentation only and is not a production ABI.
+
+The replacement operation deliberately uses a transferred grant rather than an anonymous mapping. Its source page is allocated and written before exec begins, then moved into the destination at `STACK_TOP - STACK_SIZE` while the exec writer is paused. This makes frame identity distinguishable from the old stack frames without relying on allocator reuse behavior.
+
+The kernel's post-rollback snapshot contains:
+1. Free and used frame counts captured immediately before stack mapping.
+2. Free and used frame counts after the rollback operation.
+3. `Arc::strong_count` for the exact destination `AddrSpaceWrapper`.
+4. Whether a grant remains at the first stack page, its base, provider-contiguity property, and overlap count.
+5. The current physical frame and whether it matches the original stack frame.
+
+The expected successful preservation assertions are one replacement grant at the original stack base, a physical frame different from the original first stack frame, one overlapping grant, and global frame counters equal to the pre-exec baseline. The count equality is expected because the replacement frame was allocated before that baseline and is transferred, not newly allocated, during the paused interleaving.
+
+The independent `test-fail-exec-stack-frame-after-one` probe is armed after the publication-race case is cleaned up. The harness expects `ENOMEM` for that partial allocation failure and then issues another exec to prove retry remains possible.
+
+## Validation evidence boundary
+
+- Kernel workflow run `51204380766`: formatting was the only failed gate. The AArch32 syscall check, RMM check/build/tests, Relibc harness C syntax compile, redox-rt AArch32 check, full Relibc static library build, focused FD ownership regressions, host kernel tests, ARMv7 kernel check/build, ELF metadata validation, and isolated QEMU smoke all completed successfully. The run is not a full pass because rustfmt failed.
+- The formatting differences from that run have been corrected in this branch. A new run was triggered after the changes, and a further run is in progress after adding the exact same-Arc `test-retain` path.
+- Relibc harness compile run `51205167545` passed the feature-gated bridge compile, AArch32 C harness syntax compile, and non-ARM skip-path compile. This run predates the `test-retain` correction. The current branch version is under revalidation.
+- The latest kernel/Relibc workflows must be checked again before claiming any new pass. No workflow currently demonstrates execution of the pthread harness inside a booted Redox system.
 
 ## Compatibility invariants
 
