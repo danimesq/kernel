@@ -1114,10 +1114,10 @@ fn exec_stack_rollback_probe(
             free_frames,
             used_frames,
             addrspace_refs,
-            usize::from(grant_present),
+            grant_present as usize,
             grant_base,
-            usize::from(exec_owned),
-            usize::from(origin_frame_matches),
+            exec_owned as usize,
+            origin_frame_matches as usize,
             overlapping_grants,
             current_frame,
         ];
