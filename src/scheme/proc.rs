@@ -188,6 +188,8 @@ enum ContextHandle {
     SchedAffinity,
 
     MmapMinAddr(Arc<AddrSpaceWrapper>),
+    /// Snapshot of the latest feature-gated exec rollback observation.
+    ExecRollbackStats { data: Box<[u8]> },
 }
 #[derive(Clone)]
 struct Handle {
@@ -216,6 +218,14 @@ static EXEC_PUBLISH_PAUSED: AtomicBool = AtomicBool::new(false);
 static RELEASE_EXEC_PUBLISH: AtomicBool = AtomicBool::new(false);
 #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
 static EXEC_PUBLISH_ABORTED: AtomicBool = AtomicBool::new(false);
+#[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+static EXEC_ROLLBACK_STATS_READY: AtomicBool = AtomicBool::new(false);
+#[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+static EXEC_ROLLBACK_STATS: [AtomicUsize; 12] = [
+    AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0),
+    AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0),
+    AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0),
+];
 /// Owns the data-frame allocation stream for one exec stack mapping.
 ///
 /// The optional failpoint is applied only to these stack data-frame requests;
@@ -1092,6 +1102,30 @@ fn exec_stack_rollback_probe(
         .map_or(usize::MAX, |(physical, _)| physical.data() as usize);
     let origin_frame_matches = current_frame == mapping.origin_first_frame;
     let overlapping_grants = guard.grants.conflicts(span).count();
+    let addrspace_refs = Arc::strong_count(addrspace);
+    let free_frames = crate::memory::free_frames();
+    let used_frames = crate::memory::used_frames();
+
+    if phase == "AFTER" {
+        let values = [
+            0x4558454353544154usize, // "EXECSTAT"
+            mapping.free_frames_before,
+            mapping.used_frames_before,
+            free_frames,
+            used_frames,
+            addrspace_refs,
+            usize::from(grant_present),
+            grant_base,
+            usize::from(exec_owned),
+            usize::from(origin_frame_matches),
+            overlapping_grants,
+            current_frame,
+        ];
+        for (slot, value) in EXEC_ROLLBACK_STATS.iter().zip(values) {
+            slot.store(value, AtomicOrdering::Release);
+        }
+        EXEC_ROLLBACK_STATS_READY.store(true, AtomicOrdering::Release);
+    }
 
     println!(
         "ARMV7: EXEC STACK ROLLBACK {phase} base={:#x} pages={} grant_present={} grant_base={:#x} exec_owned={} origin_frame={:#x} current_frame={:#x} origin_frame_matches={} changed_mapping={} overlapping_grants={} addrspace_refs={} free_frames={} used_frames={}",
@@ -1105,9 +1139,9 @@ fn exec_stack_rollback_probe(
         origin_frame_matches,
         grant_present && (!exec_owned || !origin_frame_matches),
         overlapping_grants,
-        Arc::strong_count(addrspace),
-        crate::memory::free_frames(),
-        crate::memory::used_frames(),
+        addrspace_refs,
+        free_frames,
+        used_frames,
     );
 }
 
@@ -1162,6 +1196,8 @@ fn map_exec_stack(
     let mut frame_allocator = ExecStackFrameAllocator::new(fail_after);
     let free_before = crate::memory::free_frames();
     let used_before = crate::memory::used_frames();
+    #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+    EXEC_ROLLBACK_STATS_READY.store(false, AtomicOrdering::Release);
 
     let mut lock_token = token.token();
     let mut addrspace_guard = addrspace.acquire_write(lock_token.downgrade());
@@ -1390,6 +1426,7 @@ impl ProcScheme {
             },
             OpenTy::Auth => {
                 extern "C" fn ret() {}
+                let mut special_kind = None;
                 let context = match operation_str.ok_or(Error::new(ENOENT))? {
                     "new-context" => {
                         let id = NonZeroUsize::new(NEXT_ID.fetch_add(1, Ordering::Relaxed))
@@ -1560,6 +1597,23 @@ impl ProcScheme {
                         RELEASE_EXEC_PUBLISH.store(true, AtomicOrdering::Release);
                         Arc::clone(&*context::current())
                     }
+                    "test-read-exec-rollback-stats" => {
+                        if !EXEC_ROLLBACK_STATS_READY.load(AtomicOrdering::Acquire) {
+                            return Err(Error::new(EAGAIN));
+                        }
+                        let mut bytes = Vec::with_capacity(
+                            EXEC_ROLLBACK_STATS.len() * size_of::<usize>(),
+                        );
+                        for value in &EXEC_ROLLBACK_STATS {
+                            bytes.extend_from_slice(
+                                &value.load(AtomicOrdering::Acquire).to_ne_bytes(),
+                            );
+                        }
+                        special_kind = Some(ContextHandle::ExecRollbackStats {
+                            data: bytes.into_boxed_slice(),
+                        });
+                        Arc::clone(&*context::current())
+                    }
                     "cur-context" => Arc::clone(&*context::current()),
                     _ => return Err(Error::new(ENOENT)),
                 };
@@ -1567,7 +1621,7 @@ impl ProcScheme {
                 (
                     Handle {
                         context,
-                        kind: ContextHandle::OpenViaDup,
+                        kind: special_kind.unwrap_or(ContextHandle::OpenViaDup),
                     },
                     false,
                 )
@@ -2425,6 +2479,7 @@ impl Handle {
         match self.kind {
             ContextHandle::Filetable { ref data, .. }
             | ContextHandle::NewFiletable { ref data, .. } => Ok(data.len() as u64),
+            | ContextHandle::ExecRollbackStats { ref data } => Ok(data.len() as u64),
             _ => Ok(0),
         }
     }
@@ -3226,6 +3281,7 @@ impl ContextHandle {
             }
 
             ContextHandle::Filetable { data, .. } => read_from(buf, data, offset),
+            ContextHandle::ExecRollbackStats { data } => read_from(buf, data, offset),
             ContextHandle::MmapMinAddr(addrspace) => {
                 let mmap_min = {
                     let mut token = token.token();
