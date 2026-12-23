@@ -221,6 +221,9 @@ impl IrqScheme {
                     if is_reserved(cpu_id, irq_number) {
                         return Err(Error::new(EEXIST));
                     }
+                    IRQ_CHIP
+                        .irq_configure(ic_idx, addr.as_slice())
+                        .or(Err(Error::new(EINVAL)))?;
                     set_reserved(cpu_id, irq_number, true);
                     Some(IrqReservation {
                         cpu_id,
