@@ -10,6 +10,7 @@ use core::ptr::write_volatile;
 use crate::{
     dtb::{
         irqchip::{InterruptController, InterruptHandler, IrqCell, IrqDesc},
+        sunxi_r_intc::{gic_hwirq, nmi_ctrl_value},
         translate_mmio_address, Fdt, FdtNode,
     },
     sync::CleanLockToken,
@@ -62,20 +63,6 @@ fn write32(base: usize, offset: u32, value: u32) {
     unsafe { write_volatile((base + offset as usize) as *mut u32, value) }
 }
 
-/// Convert the R_INTC's GIC_SPI cell into the corresponding GIC hardware ID.
-fn gic_hwirq(spi: u32) -> Option<u32> {
-    spi.checked_add(32)
-}
-
-fn nmi_ctrl_value(flags: u32) -> Option<u32> {
-    match flags & 0xF {
-        8 => Some(0), // level low
-        2 => Some(1), // falling edge
-        4 => Some(2), // level high
-        1 => Some(3), // rising edge
-        _ => None,
-    }
-}
 
 pub struct RIntc {
     base: usize,
@@ -189,24 +176,3 @@ impl InterruptController for RIntc {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::{gic_hwirq, nmi_ctrl_value};
-
-    #[test]
-    fn translates_r_intc_spi_cells_to_gic_hardware_ids() {
-        assert_eq!(gic_hwirq(11), Some(43));
-        assert_eq!(gic_hwirq(17), Some(49));
-        assert_eq!(gic_hwirq(45), Some(77));
-        assert_eq!(gic_hwirq(u32::MAX), None);
-    }
-
-    #[test]
-    fn decodes_r_intc_nmi_pad_trigger_modes() {
-        assert_eq!(nmi_ctrl_value(8), Some(0));
-        assert_eq!(nmi_ctrl_value(2), Some(1));
-        assert_eq!(nmi_ctrl_value(4), Some(2));
-        assert_eq!(nmi_ctrl_value(1), Some(3));
-        assert_eq!(nmi_ctrl_value(3), None);
-    }
-}
