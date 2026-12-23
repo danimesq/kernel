@@ -1,16 +1,18 @@
 //! Allwinner sun6i/sun8i RTC-domain interrupt controller.
 //!
-//! The R_INTC is a hierarchical interrupt domain. Its child SPI specifiers
-//! are forwarded to the GIC (GIC hardware IRQ = SPI + 32); it is not a
-//! pending-bit demultiplexer for the PIO controllers. Its local MMIO role
-//! here is the latched NMI acknowledge path.
+//! The R_INTC forwards its three-cell GIC_SPI child specifiers to the GIC.
+//! Its legacy two-cell binding represents the local, latched external NMI.
+//! That NMI is a real child VIRQ: edge sources are acknowledged before the
+//! root GIC EOI, while level sources mask the parent until the leaf ACK.
 
-use core::ptr::write_volatile;
+use core::ptr::{read_volatile, write_volatile};
 
 use crate::{
     dtb::{
-        irqchip::{InterruptController, InterruptHandler, IrqCell, IrqDesc},
-        sunxi_r_intc::{gic_hwirq, nmi_ctrl_value},
+        irqchip::{
+            InterruptController, InterruptHandler, IrqCell, IrqDesc, IrqDispatch,
+        },
+        sunxi_r_intc::{gic_hwirq, nmi_ctrl_value, nmi_is_edge},
         translate_mmio_address, Fdt, FdtNode,
     },
     sync::CleanLockToken,
@@ -59,31 +61,113 @@ fn parse(fdt: &Fdt<'_>) -> Result<(usize, usize)> {
     Ok((address, region.len))
 }
 
+fn read32(base: usize, offset: u32) -> u32 {
+    unsafe { read_volatile((base + offset as usize) as *const u32) }
+}
+
 fn write32(base: usize, offset: u32, value: u32) {
     unsafe { write_volatile((base + offset as usize) as *mut u32, value) }
 }
 
+fn dsb() {
+    unsafe {
+        core::arch::asm!("dsb sy", options(nostack, preserves_flags));
+    }
+}
 
 pub struct RIntc {
     base: usize,
     size: usize,
+    nmi_virq: Option<usize>,
+    nmi_parent_virq: Option<usize>,
+    nmi_parent_spi: Option<u32>,
+    nmi_parent_hwirq: Option<u32>,
+    nmi_mode: u32,
+    nmi_enabled: bool,
+    nmi_level_masked: bool,
 }
 
 impl RIntc {
     pub const fn new() -> Self {
-        Self { base: 0, size: 0 }
+        Self {
+            base: 0,
+            size: 0,
+            nmi_virq: None,
+            nmi_parent_virq: None,
+            nmi_parent_spi: None,
+            nmi_parent_hwirq: None,
+            nmi_mode: 0,
+            nmi_enabled: false,
+            nmi_level_masked: false,
+        }
+    }
+
+    fn ack_nmi(&self) {
+        if self.base != 0 {
+            // IRQ_PENDING(0) is write-one-to-clear; touch only the NMI latch.
+            write32(self.base, NMI_PENDING, NMI_BIT);
+            dsb();
+        }
+    }
+
+    fn set_nmi_parent_enabled(&self, enabled: bool) -> Result<()> {
+        let hwirq = self
+            .nmi_parent_hwirq
+            .ok_or_else(|| Error::new(EINVAL))?;
+        if enabled {
+            super::gic::enable_local_irq(hwirq)
+        } else {
+            super::gic::disable_local_irq(hwirq)
+        }
     }
 }
 
 impl InterruptHandler for RIntc {
-    fn irq_handler(&mut self, _irq: u32, _token: &mut CleanLockToken) {
-        if self.base != 0 {
-            // The NMI input is latched inside R_INTC. Clear only that W1C bit;
-            // the GIC parent interrupt is EOI'd once by the ARMv7 root path.
-            write32(self.base, NMI_PENDING, NMI_BIT);
-            unsafe {
-                core::arch::asm!("dsb sy", options(nostack, preserves_flags));
+    fn irq_handler(&mut self, _irq: u32, _token: &mut CleanLockToken) {}
+
+    fn irq_handler_with_dispatch(
+        &mut self,
+        parent_virq: u32,
+        _token: &mut CleanLockToken,
+        dispatch: &mut IrqDispatch,
+    ) {
+        if self.base == 0
+            || !self.nmi_enabled
+            || self.nmi_parent_virq != Some(parent_virq as usize)
+            || read32(self.base, NMI_PENDING) & NMI_BIT == 0
+        {
+            return;
+        }
+
+        let Some(nmi_virq) = self.nmi_virq else {
+            return;
+        };
+
+        let edge = nmi_is_edge(self.nmi_mode);
+        if !edge {
+            // A level NMI remains latched until the consumer ACKs it. Mask
+            // the GIC parent while the leaf VIRQ is outstanding.
+            if self.set_nmi_parent_enabled(false).is_err() {
+                warn!("R_INTC could not mask the GIC NMI parent");
+                return;
             }
+            self.nmi_level_masked = true;
+        }
+
+        if !dispatch.enqueue(nmi_virq as u32) {
+            // Keep an unqueued NMI pending and allow the root line to retry.
+            if !edge && self.nmi_level_masked {
+                self.nmi_level_masked = false;
+                if self.nmi_enabled {
+                    let _ = self.set_nmi_parent_enabled(true);
+                }
+            }
+            return;
+        }
+
+        if edge {
+            // Edge-triggered NMI is ACKed before the parent GIC EOI.
+            self.ack_nmi();
         }
     }
 }
@@ -92,87 +176,144 @@ impl InterruptController for RIntc {
     fn irq_init(
         &mut self,
         fdt_opt: Option<&Fdt>,
-        _irq_desc: &mut [IrqDesc; 1024],
-        _ic_idx: usize,
-        _irq_idx: &mut usize,
+        irq_desc: &mut [IrqDesc; 1024],
+        ic_idx: usize,
+        irq_idx: &mut usize,
     ) -> Result<()> {
         let fdt = fdt_opt.ok_or_else(|| Error::new(EINVAL))?;
         let (base, size) = parse(fdt)?;
         self.base = base;
         self.size = size;
 
-        // Match the normal-running Linux policy: clear the latched NMI,
-        // enable only NMI in the first bank, and leave the second bank masked.
-        write32(self.base, NMI_PENDING, NMI_BIT);
+        // R_INTC has one locally handled child: the external NMI pad.
+        let nmi_virq = *irq_idx;
+        let next_irq = nmi_virq
+            .checked_add(1)
+            .ok_or_else(|| Error::new(EINVAL))?;
+        let descriptor = irq_desc
+            .get_mut(nmi_virq)
+            .ok_or_else(|| Error::new(EINVAL))?;
+        descriptor.basic.ic_idx = ic_idx;
+        descriptor.basic.ic_irq = 0;
+        descriptor.basic.used = false;
+        *irq_idx = next_irq;
+
+        self.nmi_virq = Some(nmi_virq);
+        self.nmi_parent_virq = None;
+        self.nmi_parent_spi = None;
+        self.nmi_parent_hwirq = None;
+        self.nmi_mode = 0;
+        self.nmi_enabled = false;
+        self.nmi_level_masked = false;
+
+        // Match Linux's normal-running policy: clear the NMI latch, enable
+        // only NMI in the first bank, and leave the second bank masked.
+        self.ack_nmi();
         write32(self.base, IRQ_ENABLE0, NMI_BIT);
         write32(self.base, IRQ_ENABLE1, 0);
-        unsafe {
-            core::arch::asm!("dsb sy", options(nostack, preserves_flags));
-        }
+        dsb();
+
         info!(
-            "Allwinner R_INTC initialized: base={:#010x}, size={:#x}, NMI parent acknowledged",
-            self.base, self.size
+            "Allwinner R_INTC initialized: base={:#010x}, size={:#x}, NMI VIRQ {}",
+            self.base, self.size, nmi_virq
         );
         Ok(())
     }
 
     fn irq_ack(&mut self) -> u32 {
-        // R_INTC is not the root CPU-facing controller on H3.
+        // R_INTC is a cascaded child, not the CPU-facing root controller.
         1023
     }
 
-    fn irq_eoi(&mut self, _irq_num: u32) {
-        // The GIC owns the acknowledge/EOI cycle for hierarchical child IRQs.
-        // The R_INTC NMI latch is cleared by irq_handler before root GIC EOI.
+    fn irq_eoi(&mut self, hwirq: u32) {
+        if hwirq != 0 || !self.nmi_level_masked {
+            return;
+        }
+
+        // Level NMI ACK is deferred until the consumer acknowledges the leaf.
+        self.ack_nmi();
+        self.nmi_level_masked = false;
+        if self.nmi_enabled {
+            if self.set_nmi_parent_enabled(true).is_err() {
+                warn!("R_INTC could not unmask the GIC NMI parent after ACK");
+            }
+        }
     }
 
     fn irq_enable(&mut self, hwirq: u32) {
-        if let Some(parent_hwirq) = gic_hwirq(hwirq) {
+        if hwirq == 0 {
+            self.nmi_enabled = true;
+            if !self.nmi_level_masked && self.set_nmi_parent_enabled(true).is_err() {
+                warn!("R_INTC could not enable the GIC NMI parent");
+            }
+        } else if let Some(parent_hwirq) = gic_hwirq(hwirq) {
             let _ = super::gic::enable_local_irq(parent_hwirq);
         }
     }
 
     fn irq_disable(&mut self, hwirq: u32) {
-        if let Some(parent_hwirq) = gic_hwirq(hwirq) {
+        if hwirq == 0 {
+            self.nmi_enabled = false;
+            if self.set_nmi_parent_enabled(false).is_err() {
+                warn!("R_INTC could not disable the GIC NMI parent");
+            }
+        } else if let Some(parent_hwirq) = gic_hwirq(hwirq) {
             let _ = super::gic::disable_local_irq(parent_hwirq);
         }
     }
 
     fn irq_configure(&mut self, irq_data: IrqCell) -> Result<()> {
         match irq_data {
-            // R_INTC hwirq 0 is the external NMI pad. Its input type is
-            // programmed locally, while the latched output to the GIC is
-            // always level-high.
-            // The legacy two-cell binding is reserved for the external NMI
-            // pad. Its local input type is programmable, but its latched GIC
-            // output is always level-high.
+            // Legacy two-cell binding is reserved for the local NMI input.
+            // Its latched output to the GIC is always level-high.
             IrqCell::L2(0, flags) => {
                 let mode = nmi_ctrl_value(flags).ok_or_else(|| Error::new(EINVAL))?;
+                let spi = self.nmi_parent_spi.ok_or_else(|| Error::new(EINVAL))?;
                 if self.base == 0 {
                     return Err(Error::new(EINVAL));
                 }
                 write32(self.base, NMI_CTRL, mode);
-                super::gic::configure_spi(32, 4)
+                dsb();
+                self.nmi_mode = mode;
+                super::gic::configure_spi(spi, 4)
             }
-            // Three-cell specifiers use the standard GIC_SPI cell and are
-            // translated directly to the corresponding parent SPI.
+            // Three-cell specifiers pass through to the parent GIC SPI.
             IrqCell::L3(0, spi, flags) => super::gic::configure_spi(spi, flags),
             _ => Err(Error::new(EINVAL)),
         }
     }
 
     fn irq_xlate(&self, irq_data: IrqCell) -> Result<usize> {
-        let spi = match irq_data {
-            IrqCell::L3(0, spi, _) => spi,
-            // Legacy binding for the NMI only.
-            IrqCell::L2(0, _) => 32,
-            _ => return Err(Error::new(EINVAL)),
-        };
-        super::gic::virq_for_spi(spi).ok_or_else(|| Error::new(EINVAL))
+        match irq_data {
+            IrqCell::L2(0, _) => self.nmi_virq.ok_or_else(|| Error::new(EINVAL)),
+            IrqCell::L3(0, spi, _) => {
+                super::gic::virq_for_spi(spi).ok_or_else(|| Error::new(EINVAL))
+            }
+            _ => Err(Error::new(EINVAL)),
+        }
     }
 
     fn irq_to_virq(&self, hwirq: u32) -> Option<usize> {
-        super::gic::virq_for_spi(hwirq)
+        if hwirq == 0 {
+            self.nmi_virq
+        } else {
+            super::gic::virq_for_spi(hwirq)
+        }
+    }
+
+    fn irq_parent_connected(&mut self, parent_interrupt: IrqCell, parent_virq: usize) {
+        match parent_interrupt {
+            IrqCell::L3(0, spi, flags) if flags & 0xF == 4 => {
+                self.nmi_parent_spi = Some(spi);
+                self.nmi_parent_hwirq = gic_hwirq(spi);
+                self.nmi_parent_virq = Some(parent_virq);
+            }
+            other => {
+                warn!(
+                    "R_INTC expected a level-high GIC_SPI parent, got {:?}",
+                    other
+                );
+            }
+        }
     }
 }
-
