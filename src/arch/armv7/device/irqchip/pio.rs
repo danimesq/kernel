@@ -233,6 +233,13 @@ impl InterruptController for SunxiPio {
         self.base = base;
         self.size = size;
 
+        // Reinitialization must not retain descriptor or parent links from a
+        // previous device-tree graph.
+        self.virq_map = [None; 64];
+        self.parent_virqs = [None; 2];
+        self.trigger_modes = [EDGE_RISING; 64];
+        self.level_masked = [false; 64];
+
         // Mask every EINT bank and clear only this variant's mapped pins.
         for bank in 0..self.variant.bank_count() {
             write32(self.base, control_offset(bank), 0);
