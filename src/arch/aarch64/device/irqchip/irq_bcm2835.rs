@@ -4,7 +4,7 @@ use super::InterruptController;
 use crate::{
     dtb::{
         get_interrupt, get_mmio_address,
-        irqchip::{InterruptHandler, IrqCell, IrqDesc, IRQ_CHIP},
+        irqchip::{InterruptHandler, IrqCell, IrqDesc, IrqDispatch, IRQ_CHIP},
         Fdt, FdtNode,
     },
     sync::CleanLockToken,
@@ -134,6 +134,25 @@ impl Bcm2835ArmInterruptController {
 }
 
 impl InterruptController for Bcm2835ArmInterruptController {
+    fn irq_handler_with_dispatch(
+        &mut self,
+        _irq: u32,
+        _token: &mut CleanLockToken,
+        dispatch: &mut IrqDispatch,
+    ) {
+        let irq = self.irq_ack();
+        match self.irq_to_virq(irq) {
+            Some(virq) if virq < 1024 && dispatch.enqueue(virq as u32) => {}
+            Some(virq) => error!(
+                "BCM2835 virtual IRQ {} could not be queued for source {}",
+                virq, irq
+            ),
+            None => error!("unexpected BCM2835 interrupt source {}", irq),
+        }
+
+        self.irq_eoi(irq);
+    }
+
     fn irq_init(
         &mut self,
         fdt_opt: Option<&Fdt>,

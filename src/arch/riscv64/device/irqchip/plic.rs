@@ -2,7 +2,7 @@ use crate::{
     arch::{device::irqchip::hlic, start::BOOT_HART_ID},
     dtb::{
         get_mmio_address,
-        irqchip::{InterruptController, InterruptHandler, IrqCell, IrqDesc, IRQ_CHIP},
+        irqchip::{InterruptController, InterruptHandler, IrqCell, IrqDesc, IrqDispatch, IRQ_CHIP},
         Fdt,
     },
     sync::CleanLockToken,
@@ -110,6 +110,30 @@ impl InterruptHandler for Plic {
 }
 
 impl InterruptController for Plic {
+    fn irq_handler_with_dispatch(
+        &mut self,
+        _irq: u32,
+        _token: &mut CleanLockToken,
+        dispatch: &mut IrqDispatch,
+    ) {
+        let irq = self.irq_ack();
+        if let Some(virq) = self.irq_to_virq(irq) {
+            if virq < 1024 && dispatch.enqueue(virq as u32) {
+                return;
+            }
+            error!(
+                "PLIC virtual IRQ {} could not be queued; completing claimed source {}",
+                virq, irq
+            );
+        } else {
+            error!("unexpected PLIC interrupt source {}", irq);
+        }
+
+        // A claimed PLIC source must always be completed if it cannot be
+        // delivered, otherwise the context remains blocked on that claim.
+        self.irq_eoi(irq);
+    }
+
     fn irq_init(
         &mut self,
         fdt_opt: Option<&Fdt>,

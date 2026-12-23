@@ -10,6 +10,50 @@ pub trait InterruptHandler {
     fn irq_handler(&mut self, irq: u32, token: &mut CleanLockToken);
 }
 
+/// Maximum number of virtual IRQs dispatched from one acknowledged root IRQ.
+///
+/// The queue is stack-local and allocation-free because interrupt dispatch must
+/// not depend on the kernel heap being available or re-entrant.
+pub const IRQ_DISPATCH_CAPACITY: usize = 128;
+
+/// FIFO of virtual IRQs generated while draining one interrupt cascade.
+pub struct IrqDispatch {
+    pending: [u32; IRQ_DISPATCH_CAPACITY],
+    next_read: usize,
+    next_write: usize,
+}
+
+impl IrqDispatch {
+    pub const fn new() -> Self {
+        Self {
+            pending: [0; IRQ_DISPATCH_CAPACITY],
+            next_read: 0,
+            next_write: 0,
+        }
+    }
+
+    /// Append a valid virtual IRQ. Returns false for invalid IDs or overflow.
+    pub fn enqueue(&mut self, virq: u32) -> bool {
+        if virq >= 1024 || self.next_write >= IRQ_DISPATCH_CAPACITY {
+            return false;
+        }
+
+        self.pending[self.next_write] = virq;
+        self.next_write += 1;
+        true
+    }
+
+    fn next(&mut self) -> Option<u32> {
+        if self.next_read >= self.next_write {
+            return None;
+        }
+
+        let virq = self.pending[self.next_read];
+        self.next_read += 1;
+        Some(virq)
+    }
+}
+
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 #[allow(dead_code)]
 pub enum IrqCell {
@@ -39,6 +83,20 @@ pub trait InterruptController: InterruptHandler {
     }
     fn irq_xlate(&self, irq_data: IrqCell) -> Result<usize>;
     fn irq_to_virq(&self, hwirq: u32) -> Option<usize>;
+
+    /// Handle a cascaded interrupt without recursively borrowing IRQ_CHIP.
+    ///
+    /// Simple/root controllers can keep the legacy handler. Cascaded
+    /// controllers should override this method and enqueue child virtual IRQs;
+    /// the core drains those targets after the controller borrow has ended.
+    fn irq_handler_with_dispatch(
+        &mut self,
+        irq: u32,
+        token: &mut CleanLockToken,
+        _dispatch: &mut IrqDispatch,
+    ) {
+        self.irq_handler(irq, token);
+    }
 }
 
 /// The host test build exercises FDT graph parsing without an architecture
@@ -68,10 +126,18 @@ pub struct IrqChipList {
 
 pub struct IrqDescItem {
     pub idx: usize,
-    pub ic_idx: usize,               //ic idx in irq chip list
-    pub child_ic_idx: Option<usize>, //ic idx in irq chip list
-    pub ic_irq: u32,                 //hwirq in ic
+    pub ic_idx: usize,                 // ic idx in irq chip list
+    pub child_ic_indices: Vec<usize>,  // all child controllers attached to this VIRQ
+    pub ic_irq: u32,                   // hwirq in ic
     pub used: bool,
+}
+
+impl IrqDescItem {
+    fn add_child_controller(&mut self, child_ic_idx: usize) {
+        if !self.child_ic_indices.contains(&child_ic_idx) {
+            self.child_ic_indices.push(child_ic_idx);
+        }
+    }
 }
 
 pub struct IrqDesc {
@@ -584,7 +650,7 @@ impl IrqChipList {
                 let descriptor = irq_desc
                     .get_mut(virq)
                     .ok_or_else(|| irq_graph_error("translated virtual IRQ exceeds descriptor table"))?;
-                descriptor.basic.child_ic_idx = Some(current_index);
+                descriptor.basic.add_child_controller(current_index);
             }
         }
 
@@ -593,7 +659,6 @@ impl IrqChipList {
 }
 
 pub struct IrqChipCore {
-    //TODO: support multi level interrupt constrollers
     pub irq_chip_list: IrqChipList,
     pub irq_desc: [IrqDesc; 1024],
 }
@@ -644,19 +709,51 @@ impl IrqChipCore {
             .irq_xlate(irq_data)
     }
 
+    /// Dispatch one root VIRQ and iteratively drain every cascaded target.
+    ///
+    /// Controller handlers enqueue child VIRQs into a bounded FIFO. This avoids
+    /// recursively borrowing the global IRQ_CHIP while a controller is already
+    /// mutably borrowed, and permits multiple child controllers on one parent.
     pub fn trigger_virq(&mut self, virq: u32, token: &mut CleanLockToken) {
-        if virq < 1024 {
-            let desc = &mut self.irq_desc[virq as usize];
-            match &mut desc.handler {
-                Some(handler) => {
-                    handler.irq_handler(virq, token);
-                }
-                _ => {
-                    if let Some(ic_idx) = desc.basic.child_ic_idx {
-                        self.irq_chip_list.chips[ic_idx].ic.irq_handler(virq, token);
-                    } else {
-                        irq_trigger(virq as u8, token);
-                    }
+        let mut dispatch = IrqDispatch::new();
+        if !dispatch.enqueue(virq) {
+            error!("invalid root virtual IRQ {} rejected", virq);
+            return;
+        }
+
+        while let Some(current_virq) = dispatch.next() {
+            let IrqChipCore {
+                irq_chip_list,
+                irq_desc,
+            } = self;
+            let Some(desc) = irq_desc.get_mut(current_virq as usize) else {
+                error!("virtual IRQ {} is outside the descriptor table", current_virq);
+                continue;
+            };
+
+            if let Some(handler) = desc.handler.as_mut() {
+                // A registered leaf handler retains precedence over cascades,
+                // matching the pre-fan-out behavior.
+                handler.irq_handler(current_virq, token);
+                continue;
+            }
+
+            if desc.basic.child_ic_indices.is_empty() {
+                irq_trigger(current_virq as u8, token);
+                continue;
+            }
+
+            for child_ic_idx in desc.basic.child_ic_indices.iter().copied() {
+                match irq_chip_list.chips.get_mut(child_ic_idx) {
+                    Some(child) => child.ic.irq_handler_with_dispatch(
+                        current_virq,
+                        token,
+                        &mut dispatch,
+                    ),
+                    None => error!(
+                        "virtual IRQ {} references missing child controller {}",
+                        current_virq, child_ic_idx
+                    ),
                 }
             }
         }
@@ -711,7 +808,7 @@ const INIT_IRQ_DESC: IrqDesc = IrqDesc {
         idx: 0,
         ic_idx: 0,
         ic_irq: 0,
-        child_ic_idx: None,
+        child_ic_indices: Vec::new(),
         used: false,
     },
     handler: INIT_HANDLER,
@@ -1128,5 +1225,41 @@ mod tests {
         let parents = alloc::vec![alloc::vec![1], alloc::vec![0]];
         assert_eq!(topological_order(&parents), None);
     }
+    #[test]
+    fn one_parent_virq_retains_multiple_distinct_child_controllers() {
+        let mut descriptor = super::IrqDescItem {
+            idx: 0,
+            ic_idx: 0,
+            child_ic_indices: Vec::new(),
+            ic_irq: 0,
+            used: false,
+        };
+
+        descriptor.add_child_controller(3);
+        descriptor.add_child_controller(7);
+        descriptor.add_child_controller(3);
+
+        assert_eq!(descriptor.child_ic_indices, alloc::vec![3, 7]);
+    }
+
+    #[test]
+    fn dispatch_queue_is_fifo_bounded_and_rejects_invalid_virqs() {
+        let mut dispatch = super::IrqDispatch::new();
+
+        for virq in 0..super::IRQ_DISPATCH_CAPACITY as u32 {
+            assert!(dispatch.enqueue(virq));
+        }
+
+        // Capacity is fixed for this root interrupt; no heap growth is allowed.
+        assert!(!dispatch.enqueue(200));
+        for virq in 0..super::IRQ_DISPATCH_CAPACITY as u32 {
+            assert_eq!(dispatch.next(), Some(virq));
+        }
+        assert_eq!(dispatch.next(), None);
+
+        let mut invalid = super::IrqDispatch::new();
+        assert!(!invalid.enqueue(1024));
+    }
+
 }
 
