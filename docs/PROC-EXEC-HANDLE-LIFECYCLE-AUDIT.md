@@ -277,3 +277,52 @@ Record the exact source SHA and each workflow run. Do not infer that a gate ran 
 ## Review policy
 
 Keep PR #17 open and unmerged. Keep the FD-transfer audit and this exec-lifecycle audit separate unless a shared source-level defect proves that combining them is necessary. Preserve all existing commits; no force-push, history rewrite, squash, or premature merge.
+
+
+## Final full-guest validation — 2026-12-23
+
+The earlier validation sections above describe intermediate checkpoints and are superseded by the completed integration run below.
+
+Bootloader full workflow [#51348183898](https://github.com/danimesq/bootloader/actions/runs/51348183898) completed successfully across all seven jobs. Its production guest job checked out this kernel commit exactly:
+
+`6c77991522c553b716dfdacd89484e05a05e6bd2`
+
+It also checked out Relibc commit `9d1708bf235f60dbeb167f86641b671fe17d13b2` and bootloader fixture commit `f9be88219440d2294d56a286c5c30fbf14e765e2`.
+
+The full guest used two real scheduler-managed kernel Contexts on QEMU Cortex-A7. It did not claim that the separate pthread-oriented C harness ran in the guest.
+
+### Ownership-scoped rollback proof
+
+The exec writer mapped the 16-page stack and paused before publication. The competing Context retained the exact destination `AddrSpaceWrapper`, unmapped the first page, and transferred a preallocated source grant into `0x7ffe0000`. The writer then hit the publication failpoint and executed the production `munmap_owned` rollback.
+
+Observed post-rollback snapshot:
+
+- Before: 16 overlapping grants, Arc strong count 3, free/used frames 19016/963.
+- After: exactly one overlapping grant remained at `0x7ffe0000`, Arc strong count 3, free/used frames 19031/948.
+- Exactly 15 original exec-owned stack data frames were released. The replacement grant used a different frame from the original stack and remained mapped.
+
+The guest passed replacement preservation, grant/frame/Arc accounting, and concurrent worker reaping.
+
+### Integration acceptance
+
+The same production guest passed the partial-frame allocation failpoint, publication rollback, mid-range collision, prefix rollback, retry-after-rollback, and every child startup stage for vectors, pointers, argc/argv, envp, auxv state, inherited capabilities and auxv terminator. It reached the production `current-addrspace-exec` startup stack and completed self-ForceKill.
+
+Final lifecycle evidence:
+
+`ARMV7: CONTEXT ADDRESS SPACE REF RELEASED id=2 remaining_strong_refs=0 FINAL`
+
+The successful workflow also passed the standalone AArch32 entry/FDT/memory-map QEMU smoke, production loader and kernel builds, Relibc/CRT0 AArch32 build, RedoxFS 0.8 setup, x86_64/aarch64 UEFI builds, formatting, and controlled rejection of the malformed GIC DTB.
+
+### Test-fixture corrections
+
+The full integration exposed and resolved issues confined to the fixture:
+
+- AArch32 snapshot reading now uses `SYS_READ2` with explicit offset zero and reads 60 bytes.
+- The post-race assembly path now branches around its `.ltorg` literal pool.
+- The self-ForceKill status capability lives at fd 19 because fd 5 is reused by the second Context through the shared filetable.
+
+These changes did not modify the architecture-independent ownership algorithm or the legacy fork/current-addrspace ABI.
+
+The complete evidence artifact is [`armv7-full-kernel-qemu-evidence` (ID 17669850827)](https://github.com/danimesq/bootloader/actions/runs/51348183898/artifacts/17669850827). It includes the serial logs/traces, negative-DTB logs, guest ELF, disassembly and symbol table.
+
+PR #18 remains draft pending review; no merge was performed.
