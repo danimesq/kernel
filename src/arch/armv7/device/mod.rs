@@ -38,6 +38,11 @@ pub unsafe fn init_devicetree(fdt: &Fdt<'_>) {
             if let Some(index) = IRQ_CHIP.phandle_to_ic_idx(phandle) {
                 ROOT_IC_IDX.store(index, Ordering::Release);
                 ROOT_IC_IDX_IS_SET.store(1, Ordering::Release);
+                info!(
+                    "ARMV7: ROOT INTERRUPT PARENT RESOLVED phandle={:#010x} controller_index={}",
+                    phandle.as_u32(),
+                    index
+                );
             } else {
                 warn!("ARMv7 root interrupt-parent does not name a registered controller");
             }

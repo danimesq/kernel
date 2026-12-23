@@ -18,7 +18,7 @@ pub(crate) fn new_irqchip(compatible: &str) -> Option<Box<dyn InterruptControlle
         Some(Box::new(gic::GicV2::new()))
     } else {
         warn!("no ARMv7 interrupt-controller driver for {:?}", compatible);
-        Some(Box::new(gic::Null))
+        None
     }
 }
 

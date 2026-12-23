@@ -1,10 +1,11 @@
-#[cfg(dtb)]
+#[cfg(any(dtb, test))]
 pub mod irqchip;
 pub mod serial;
 
-#[cfg(dtb)]
+#[cfg(any(dtb, test))]
 use crate::dtb::irqchip::IrqCell;
 use crate::startup::memory::{register_memory_region, BootloaderMemoryKind};
+use alloc::vec::Vec;
 use core::slice;
 use fdt::{
     properties::{
@@ -710,27 +711,52 @@ pub fn interrupt_parent<'a>(fdt: &Fdt<'a>, node: FdtNode<'a>) -> Option<FdtNode<
         Err(_) => return None,
     }
 
-    // The pinned fdt crate's typed InterruptParent parser does not follow an
-    // ancestor's explicit interrupt-parent. Walk the actual ancestry and
-    // decode each raw property without its panic-mode typed parser.
-    let mut ancestor = node.parent()?;
-    loop {
-        match fallible_raw_property_value(&ancestor, "interrupt-parent") {
+    // The FDT crate's parent() view intentionally contains only one level.
+    // Reconstruct the real ancestor chain from the depth-first node iterator
+    // so a root-level interrupt-parent is inherited by deeply nested devices.
+    // The FDT crate's all_nodes() iterator intentionally excludes "/".
+    // Add it explicitly because board-level interrupt-parent defaults are
+    // commonly declared at the root and inherited by every device below it.
+    let root = fdt.find_node("/")?;
+    let mut preceding = alloc::vec![(0usize, root)];
+    let mut node_depth = None;
+    for (depth, candidate) in fdt.all_nodes() {
+        if candidate.id() == node.id() {
+            node_depth = Some(depth);
+            break;
+        }
+        preceding.push((depth, candidate));
+    }
+    let node_depth = node_depth?;
+
+    let mut ancestor_depth = node_depth;
+    let mut direct_parent = None;
+    for (depth, ancestor) in preceding.iter().rev() {
+        if *depth >= ancestor_depth {
+            continue;
+        }
+        if ancestor_depth == node_depth && direct_parent.is_none() {
+            direct_parent = Some(*ancestor);
+        }
+        match fallible_raw_property_value(ancestor, "interrupt-parent") {
             Ok(Some(_)) => {
-                let phandle = raw_u32_property(&ancestor, "interrupt-parent")?;
+                let phandle = raw_u32_property(ancestor, "interrupt-parent")?;
                 return resolve_interrupt_phandle(fdt, phandle);
             }
             Ok(None) => {}
             Err(_) => return None,
         }
-        let Some(parent) = ancestor.parent() else {
-            break;
-        };
-        ancestor = parent;
+        ancestor_depth = *depth;
     }
 
-    // With no explicit provider, Device Tree defaults to the immediate parent.
-    node.parent()
+    // Without an inherited property, only a direct parent that is itself an
+    // interrupt controller is a valid implicit provider.
+    direct_parent.filter(|parent| {
+        fallible_raw_property_value(parent, "interrupt-controller")
+            .ok()
+            .flatten()
+            .is_some_and(|value| value.is_empty())
+    })
 }
 
 /// Return the phandle of the same inherited provider used by the
@@ -744,7 +770,7 @@ pub(crate) fn interrupt_parent_phandle<'a>(
     node_phandle(&parent)
 }
 
-#[cfg(dtb)]
+#[cfg(any(dtb, test))]
 pub(crate) fn decode_legacy_interrupt(bytes: &[u8], cells: usize, idx: usize) -> Option<IrqCell> {
     if !(1..=3).contains(&cells) {
         return None;
