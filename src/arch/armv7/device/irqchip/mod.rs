@@ -9,6 +9,7 @@ use crate::dtb::{
 };
 
 pub(crate) mod gic;
+mod r_intc;
 
 pub(crate) fn new_irqchip(compatible: &str) -> Option<Box<dyn InterruptController>> {
     if compatible.contains("arm,cortex-a15-gic")
@@ -16,6 +17,10 @@ pub(crate) fn new_irqchip(compatible: &str) -> Option<Box<dyn InterruptControlle
         || compatible.contains("arm,arm11mp-gic")
     {
         Some(Box::new(gic::GicV2::new()))
+    } else if compatible.contains("allwinner,sun8i-h3-r-intc")
+        || compatible.contains("allwinner,sun6i-a31-r-intc")
+    {
+        Some(Box::new(r_intc::RIntc::new()))
     } else {
         warn!("no ARMv7 interrupt-controller driver for {:?}", compatible);
         None
