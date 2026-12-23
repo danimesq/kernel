@@ -886,7 +886,11 @@ mod tests {
         const RESERVATION_MAP_SIZE: usize = 16;
         let structure_offset = HEADER_SIZE + RESERVATION_MAP_SIZE;
         let strings_offset = structure_offset + structure.len();
-        let total_size = strings_offset + strings.len();
+        let unpadded_total_size = strings_offset + strings.len();
+        let total_size = unpadded_total_size
+            .checked_add(3)
+            .expect("fixture DTB size does not overflow")
+            & !3;
 
         let mut blob = Vec::with_capacity(total_size);
         for value in [
@@ -908,6 +912,7 @@ mod tests {
         blob.extend_from_slice(&[0; RESERVATION_MAP_SIZE]);
         blob.extend_from_slice(&structure);
         blob.extend_from_slice(&strings);
+        pad_to_word(&mut blob);
         assert_eq!(blob.len(), total_size);
 
         blob.chunks_exact(4)
