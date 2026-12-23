@@ -211,6 +211,15 @@ fn inherited_interrupt_parent<'a>(
         .copied()
         .ok_or_else(|| irq_graph_error("interrupt node index is out of range"))?;
 
+    // A node-local interrupt-parent overrides every ancestor default. Check
+    // it before walking the tree, matching the Devicetree inheritance rules.
+    if let Some(value) = raw_property(&node, "interrupt-parent")? {
+        let bytes: [u8; 4] = value
+            .try_into()
+            .map_err(|_| irq_graph_error("interrupt-parent must contain one cell"))?;
+        return resolve_phandle(nodes, u32::from_be_bytes(bytes));
+    }
+
     // FDT all_nodes() is a depth-first pre-order walk. Walk the previously
     // visited nodes at successively smaller depths to inspect every ancestor,
     // including the root's default interrupt-parent property.
@@ -752,7 +761,266 @@ pub fn available_irqs_iter(_cpu_id: LogicalCpuId) -> impl Iterator<Item = u8> + 
 
 #[cfg(test)]
 mod tests {
-    use super::topological_order;
+    use super::{
+        collect_nodes, inherited_interrupt_parent, parse_controller_connections,
+        topological_order,
+    };
+    use crate::dtb::FallibleFdt;
+    use alloc::vec::Vec;
+
+    // Small in-memory DTB writer. Keeping the fixture synthetic makes the
+    // ancestry tests independent of board-specific binary DTB files.
+    struct TestNode {
+        name: &'static str,
+        properties: Vec<(&'static str, Vec<u8>)>,
+        children: Vec<TestNode>,
+    }
+
+    impl TestNode {
+        fn new(name: &'static str) -> Self {
+            Self {
+                name,
+                properties: Vec::new(),
+                children: Vec::new(),
+            }
+        }
+
+        fn property(&mut self, name: &'static str, value: Vec<u8>) {
+            self.properties.push((name, value));
+        }
+
+        fn string(&mut self, name: &'static str, value: &'static str) {
+            let mut bytes = value.as_bytes().to_vec();
+            bytes.push(0);
+            self.property(name, bytes);
+        }
+
+        fn marker(&mut self, name: &'static str) {
+            self.property(name, Vec::new());
+        }
+
+        fn cell(&mut self, name: &'static str, value: u32) {
+            self.cells(name, &[value]);
+        }
+
+        fn cells(&mut self, name: &'static str, values: &[u32]) {
+            let mut bytes = Vec::with_capacity(values.len() * 4);
+            for value in values {
+                bytes.extend_from_slice(&value.to_be_bytes());
+            }
+            self.property(name, bytes);
+        }
+    }
+
+    fn collect_property_names(node: &TestNode, names: &mut Vec<&'static str>) {
+        for (name, _) in &node.properties {
+            if !names.contains(name) {
+                names.push(name);
+            }
+        }
+        for child in &node.children {
+            collect_property_names(child, names);
+        }
+    }
+
+    fn push_be32(bytes: &mut Vec<u8>, value: u32) {
+        bytes.extend_from_slice(&value.to_be_bytes());
+    }
+
+    fn pad_to_word(bytes: &mut Vec<u8>) {
+        while bytes.len() % 4 != 0 {
+            bytes.push(0);
+        }
+    }
+
+    fn emit_node(
+        node: &TestNode,
+        names: &[(&'static str, u32)],
+        structure: &mut Vec<u8>,
+    ) {
+        push_be32(structure, 1); // FDT_BEGIN_NODE
+        structure.extend_from_slice(node.name.as_bytes());
+        structure.push(0);
+        pad_to_word(structure);
+
+        for (name, value) in &node.properties {
+            push_be32(structure, 3); // FDT_PROP
+            push_be32(
+                structure,
+                u32::try_from(value.len()).expect("fixture property length fits u32"),
+            );
+            let name_offset = names
+                .iter()
+                .find_map(|(candidate, offset)| (candidate == name).then_some(*offset))
+                .expect("fixture property name was collected");
+            push_be32(structure, name_offset);
+            structure.extend_from_slice(value);
+            pad_to_word(structure);
+        }
+
+        for child in &node.children {
+            emit_node(child, names, structure);
+        }
+        push_be32(structure, 2); // FDT_END_NODE
+    }
+
+    fn build_dtb(root: &TestNode) -> Vec<u32> {
+        let mut property_names = Vec::new();
+        collect_property_names(root, &mut property_names);
+
+        let mut strings = Vec::new();
+        let mut name_offsets = Vec::new();
+        for name in property_names {
+            let offset =
+                u32::try_from(strings.len()).expect("fixture strings table fits u32");
+            name_offsets.push((name, offset));
+            strings.extend_from_slice(name.as_bytes());
+            strings.push(0);
+        }
+
+        let mut structure = Vec::new();
+        emit_node(root, &name_offsets, &mut structure);
+        push_be32(&mut structure, 9); // FDT_END
+
+        const HEADER_SIZE: usize = 40;
+        const RESERVATION_MAP_SIZE: usize = 16;
+        let structure_offset = HEADER_SIZE + RESERVATION_MAP_SIZE;
+        let strings_offset = structure_offset + structure.len();
+        let total_size = strings_offset + strings.len();
+
+        let mut blob = Vec::with_capacity(total_size);
+        for value in [
+            0xD00D_FEED,
+            u32::try_from(total_size).expect("fixture DTB fits u32"),
+            u32::try_from(structure_offset).expect("structure offset fits u32"),
+            u32::try_from(strings_offset).expect("strings offset fits u32"),
+            u32::try_from(HEADER_SIZE).expect("reservation offset fits u32"),
+            17, // version
+            16, // last compatible version
+            0,  // boot CPU id
+            u32::try_from(strings.len()).expect("strings size fits u32"),
+            u32::try_from(structure.len()).expect("structure size fits u32"),
+        ] {
+            push_be32(&mut blob, value);
+        }
+
+        // Empty, terminated memory-reservation map.
+        blob.extend_from_slice(&[0; RESERVATION_MAP_SIZE]);
+        blob.extend_from_slice(&structure);
+        blob.extend_from_slice(&strings);
+        assert_eq!(blob.len(), total_size);
+
+        blob.chunks_exact(4)
+            .map(|word| u32::from_ne_bytes(word.try_into().expect("four-byte word")))
+            .collect()
+    }
+
+    fn h3_irq_fixture(root_parent: u32) -> TestNode {
+        let mut root = TestNode::new("");
+        root.cell("interrupt-parent", root_parent);
+
+        let mut gic = TestNode::new("interrupt-controller@1c81000");
+        gic.string("compatible", "arm,gic-400");
+        gic.marker("interrupt-controller");
+        gic.cell("phandle", 1);
+        gic.cell("#interrupt-cells", 3);
+        // The GIC's maintenance PPI is intrinsic to the GIC itself.
+        gic.cells("interrupts", &[1, 9, 4]);
+
+        let mut soc = TestNode::new("soc");
+
+        let mut r_intc = TestNode::new("interrupt-controller@1f00c00");
+        r_intc.string("compatible", "allwinner,sun8i-h3-r-intc");
+        r_intc.marker("interrupt-controller");
+        r_intc.cell("phandle", 0x66);
+        r_intc.cell("#interrupt-cells", 3);
+
+        let mut pio = TestNode::new("pinctrl@1c20800");
+        pio.string("compatible", "allwinner,sun8i-h3-pinctrl");
+        pio.marker("interrupt-controller");
+        pio.cell("phandle", 0x0A);
+        pio.cell("#interrupt-cells", 3);
+        // This node-local provider must override the root-level GIC default.
+        pio.cell("interrupt-parent", 0x66);
+        pio.cells("interrupts", &[0, 2, 4]);
+
+        let mut timer = TestNode::new("timer");
+        timer.string("compatible", "arm,armv7-timer");
+        // No local property: the root-level provider must be inherited.
+        timer.cells("interrupts", &[1, 14, 4]);
+
+        soc.children.extend([r_intc, pio, timer]);
+        root.children.extend([gic, soc]);
+        root
+    }
+
+    fn node_index(
+        nodes: &[(usize, crate::dtb::FallibleFdtNode<'_>)],
+        name: &str,
+    ) -> usize {
+        nodes
+            .iter()
+            .position(|(_, node)| node.name().is_ok_and(|node_name| node_name.name == name))
+            .expect("fixture node must exist")
+    }
+
+    #[test]
+    fn resolves_root_default_and_node_local_interrupt_parent_override() {
+        let words = build_dtb(&h3_irq_fixture(1));
+        let fdt = FallibleFdt::new_fallible(&words).expect("valid synthetic H3 FDT");
+        let nodes = collect_nodes(&fdt).expect("collect synthetic FDT nodes");
+
+        let timer_index = node_index(&nodes, "timer");
+        let timer_parent =
+            inherited_interrupt_parent(&nodes, timer_index).expect("root GIC default");
+        assert_eq!(
+            timer_parent.name().unwrap().name,
+            "interrupt-controller@1c81000"
+        );
+
+        let pio_index = node_index(&nodes, "pinctrl@1c20800");
+        let pio_parent =
+            inherited_interrupt_parent(&nodes, pio_index).expect("PIO local R_INTC override");
+        assert_eq!(
+            pio_parent.name().unwrap().name,
+            "interrupt-controller@1f00c00"
+        );
+
+        let connections =
+            parse_controller_connections(&nodes, pio_index).expect("valid PIO parent edge");
+        assert_eq!(connections.len(), 1);
+        assert_eq!(connections[0].parent_phandle.as_u32(), 0x66);
+        assert_eq!(
+            connections[0].parent_interrupt,
+            Some(super::IrqCell::L3(0, 2, 4))
+        );
+    }
+
+    #[test]
+    fn gic_maintenance_ppi_does_not_create_a_self_parent_edge() {
+        let words = build_dtb(&h3_irq_fixture(1));
+        let fdt = FallibleFdt::new_fallible(&words).expect("valid synthetic H3 FDT");
+        let nodes = collect_nodes(&fdt).expect("collect synthetic FDT nodes");
+        let gic_index = node_index(&nodes, "interrupt-controller@1c81000");
+
+        let connections =
+            parse_controller_connections(&nodes, gic_index).expect("valid GIC self-PPI");
+        assert!(
+            connections.is_empty(),
+            "the maintenance PPI must not become a graph edge back to the GIC"
+        );
+    }
+
+    #[test]
+    fn rejects_unresolved_inherited_interrupt_phandle() {
+        let words = build_dtb(&h3_irq_fixture(0xDEAD_BEEF));
+        let fdt = FallibleFdt::new_fallible(&words).expect("valid synthetic H3 FDT");
+        let nodes = collect_nodes(&fdt).expect("collect synthetic FDT nodes");
+        let timer_index = node_index(&nodes, "timer");
+
+        assert!(inherited_interrupt_parent(&nodes, timer_index).is_err());
+        assert!(parse_controller_connections(&nodes, timer_index).is_err());
+    }
 
     #[test]
     fn parents_are_initialized_before_their_children() {
