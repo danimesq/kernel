@@ -485,9 +485,10 @@ impl AddrSpaceWrapper {
     ) -> Result<UnmapVec> {
         let mut guard = self.acquire_write(token.downgrade());
         let mut flusher = Flusher::with_cpu_set(&self.used_by, &self.tlb_ack);
+        let addrspace: &mut AddrSpace = &mut guard;
         AddrSpace::munmap_owned_inner(
-            &mut guard.grants,
-            &mut guard.table.utable,
+            &mut addrspace.grants,
+            &mut addrspace.table.utable,
             &mut flusher,
             requested_span,
             owner,
