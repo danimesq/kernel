@@ -1,5 +1,7 @@
 #[cfg(any(dtb, test))]
 pub mod irqchip;
+#[cfg(any(dtb, test))]
+pub(crate) mod sunxi_r_intc;
 pub mod serial;
 
 #[cfg(any(dtb, test))]
