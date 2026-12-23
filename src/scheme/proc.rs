@@ -1597,6 +1597,7 @@ impl ProcScheme {
                         RELEASE_EXEC_PUBLISH.store(true, AtomicOrdering::Release);
                         Arc::clone(&*context::current())
                     }
+                    #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
                     "test-read-exec-rollback-stats" => {
                         if !EXEC_ROLLBACK_STATS_READY.load(AtomicOrdering::Acquire) {
                             return Err(Error::new(EAGAIN));
@@ -2478,7 +2479,7 @@ impl Handle {
     fn fsize(&self) -> Result<u64> {
         match self.kind {
             ContextHandle::Filetable { ref data, .. }
-            | ContextHandle::NewFiletable { ref data, .. } => Ok(data.len() as u64),
+            | ContextHandle::NewFiletable { ref data, .. }
             | ContextHandle::ExecRollbackStats { ref data } => Ok(data.len() as u64),
             _ => Ok(0),
         }
