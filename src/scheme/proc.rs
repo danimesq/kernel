@@ -189,7 +189,9 @@ enum ContextHandle {
 
     MmapMinAddr(Arc<AddrSpaceWrapper>),
     /// Snapshot of the latest feature-gated exec rollback observation.
-    ExecRollbackStats { data: Box<[u8]> },
+    ExecRollbackStats {
+        data: Box<[u8]>,
+    },
 }
 #[derive(Clone)]
 struct Handle {
@@ -222,9 +224,18 @@ static EXEC_PUBLISH_ABORTED: AtomicBool = AtomicBool::new(false);
 static EXEC_ROLLBACK_STATS_READY: AtomicBool = AtomicBool::new(false);
 #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
 static EXEC_ROLLBACK_STATS: [AtomicUsize; 12] = [
-    AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0),
-    AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0),
-    AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
 ];
 /// Owns the data-frame allocation stream for one exec stack mapping.
 ///
@@ -1602,9 +1613,8 @@ impl ProcScheme {
                         if !EXEC_ROLLBACK_STATS_READY.load(AtomicOrdering::Acquire) {
                             return Err(Error::new(EAGAIN));
                         }
-                        let mut bytes = Vec::with_capacity(
-                            EXEC_ROLLBACK_STATS.len() * size_of::<usize>(),
-                        );
+                        let mut bytes =
+                            Vec::with_capacity(EXEC_ROLLBACK_STATS.len() * size_of::<usize>());
                         for value in &EXEC_ROLLBACK_STATS {
                             bytes.extend_from_slice(
                                 &value.load(AtomicOrdering::Acquire).to_ne_bytes(),
