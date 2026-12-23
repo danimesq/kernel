@@ -1108,7 +1108,7 @@ fn exec_stack_rollback_probe(
 
     if phase == "AFTER" {
         let values = [
-            0x4558454353544154usize, // "EXECSTAT"
+            0x45585354usize, // "EXECSTAT"
             mapping.free_frames_before,
             mapping.used_frames_before,
             free_frames,
