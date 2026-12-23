@@ -93,6 +93,7 @@ pub struct SunxiPio {
     parent_virqs: [Option<usize>; 2],
     trigger_modes: [u8; 64],
     level_masked: [bool; 64],
+    enabled: [bool; 64],
 }
 
 impl SunxiPio {
@@ -109,6 +110,7 @@ impl SunxiPio {
             parent_virqs: [None; 2],
             trigger_modes: [EDGE_RISING; 64],
             level_masked: [false; 64],
+            enabled: [false; 64],
         }
     }
 
@@ -220,6 +222,7 @@ impl InterruptController for SunxiPio {
         self.parent_virqs = [None; 2];
         self.trigger_modes = [EDGE_RISING; 64];
         self.level_masked = [false; 64];
+        self.enabled = [false; 64];
 
         // Mask every EINT bank and clear only this variant's mapped pins.
         for bank in 0..self.variant.bank_count() {
@@ -278,7 +281,12 @@ impl InterruptController for SunxiPio {
         if self.level_masked[hwirq as usize] {
             let control = control_offset(bank);
             let current = read32(self.base, control);
-            write32(self.base, control, current | bit);
+            let next = if self.enabled[hwirq as usize] {
+                current | bit
+            } else {
+                current & !bit
+            };
+            write32(self.base, control, next);
             self.level_masked[hwirq as usize] = false;
         }
         unsafe {
@@ -292,9 +300,12 @@ impl InterruptController for SunxiPio {
         }
         let bank = (hwirq / IRQ_PER_BANK) as usize;
         let pin = hwirq % IRQ_PER_BANK;
+        self.enabled[hwirq as usize] = true;
         let control = control_offset(bank);
-        let current = read32(self.base, control);
-        write32(self.base, control, current | (1 << pin));
+        if !self.level_masked[hwirq as usize] {
+            let current = read32(self.base, control);
+            write32(self.base, control, current | (1 << pin));
+        }
     }
 
     fn irq_disable(&mut self, hwirq: u32) {
@@ -303,6 +314,7 @@ impl InterruptController for SunxiPio {
         }
         let bank = (hwirq / IRQ_PER_BANK) as usize;
         let pin = hwirq % IRQ_PER_BANK;
+        self.enabled[hwirq as usize] = false;
         let control = control_offset(bank);
         let current = read32(self.base, control);
         write32(self.base, control, current & !(1 << pin));
