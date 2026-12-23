@@ -473,7 +473,39 @@ impl AddrSpaceWrapper {
         token: &mut CleanLockToken,
     ) -> Result<UnmapVec> {
         let mut guard = self.acquire_write(token.downgrade());
-        let guard = &mut *guard;
+        self.munmap_locked(&mut guard, requested_span, unpin)
+    }
+
+    /// Roll back only grants associated with a specific mapping operation.
+    pub(crate) fn munmap_owned(
+        &self,
+        requested_span: PageSpan,
+        owner: &MappingOwner,
+        token: &mut CleanLockToken,
+    ) -> Result<UnmapVec> {
+        let mut guard = self.acquire_write(token.downgrade());
+        let mut flusher = Flusher::with_cpu_set(&self.used_by, &self.tlb_ack);
+        let addrspace: &mut AddrSpace = &mut guard;
+        AddrSpace::munmap_owned_inner(
+            &mut addrspace.grants,
+            &mut addrspace.table.utable,
+            &mut flusher,
+            requested_span,
+            owner,
+        )
+    }
+
+    /// Unmap a range while the caller already holds this address space's write guard.
+    ///
+    /// This lets multi-step mapping operations roll back under the same lock,
+    /// without exposing a window where another mapper can occupy the range.
+    pub(crate) fn munmap_locked(
+        &self,
+        guard: &mut AddrSpace,
+        requested_span: PageSpan,
+        unpin: bool,
+    ) -> Result<UnmapVec> {
+        assert_eq!(self.inner.as_mut_ptr(), guard as *mut AddrSpace);
 
         let mut flusher = Flusher::with_cpu_set(&self.used_by, &self.tlb_ack);
         AddrSpace::munmap_inner(
@@ -895,6 +927,65 @@ impl AddrSpace {
 
         Ok(notify_files)
     }
+
+    /// Unmap only grants installed by one mapping operation.
+    ///
+    /// Unlike a virtual-range munmap, this leaves unrelated grants untouched
+    /// even if they now occupy addresses inside the requested span.
+    fn munmap_owned_inner(
+        this_grants: &mut UserGrants,
+        this_mapper: &mut PageMapper,
+        this_flusher: &mut Flusher,
+        requested_span: PageSpan,
+        owner: &MappingOwner,
+    ) -> Result<UnmapVec> {
+        let owned_bases = this_grants
+            .conflicts(requested_span)
+            .filter_map(|(base, info)| {
+                info.mapping_owner
+                    .as_ref()
+                    .filter(|candidate| candidate.owns(owner))
+                    .map(|_| base)
+            })
+            .collect::<Vec<_>>();
+
+        // Preflight all owned grants before changing any mapping.
+        for base in &owned_bases {
+            let info = this_grants
+                .contains(*base)
+                .map(|(_, info)| info)
+                .ok_or(Error::new(EINVAL))?;
+            if !info.can_extract(false) {
+                return Err(Error::new(if info.is_pinned() { EBUSY } else { EINVAL }));
+            }
+        }
+
+        let mut notify_files = UnmapVec::new();
+        for base in owned_bases {
+            let grant = this_grants
+                .remove_containing(base)
+                .expect("owned grant disappeared under address-space write lock");
+            let intersection = grant.span().intersection(requested_span);
+            let (before, owned, after) = grant
+                .extract(intersection)
+                .expect("owned grant extraction must fit its own span");
+
+            if let Some(before) = before {
+                this_grants.insert(before);
+            }
+            if let Some(after) = after {
+                this_grants.insert(after);
+            }
+
+            let unmap_result = owned.unmap(this_mapper, this_flusher);
+            if !unmap_result.is_empty() {
+                notify_files.push(unmap_result);
+            }
+        }
+
+        Ok(notify_files)
+    }
+
     pub fn mmap_anywhere(
         &mut self,
         dst_lock: &AddrSpaceWrapper,
@@ -1411,12 +1502,32 @@ impl UserGrants {
     }
 }
 
+/// Identity shared by the grants created by one mapping operation.
+///
+/// The identity survives grant splitting, allowing deferred rollback to remove
+/// only the original mapping's grants rather than any later mapping at the
+/// same virtual addresses.
+#[derive(Debug, Clone)]
+pub(crate) struct MappingOwner(Arc<()>);
+
+impl MappingOwner {
+    pub(crate) fn new() -> Self {
+        Self(Arc::new(()))
+    }
+
+    fn owns(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
 #[derive(Debug)]
 pub struct GrantInfo {
     page_count: usize,
     flags: PageFlags<RmmA>,
     // TODO: Rename to unmapped?
     mapped: bool,
+    /// Optional identity for the operation that installed this grant.
+    pub(crate) mapping_owner: Option<MappingOwner>,
     pub(crate) provider: Provider,
 }
 
@@ -1484,6 +1595,7 @@ impl Grant {
         Grant {
             base,
             info: GrantInfo {
+                mapping_owner: None,
                 page_count: 1,
                 flags,
                 mapped: true,
@@ -1531,6 +1643,7 @@ impl Grant {
         Ok(Grant {
             base: page,
             info: GrantInfo {
+                mapping_owner: None,
                 page_count: 1,
                 flags,
                 mapped: true,
@@ -1574,6 +1687,7 @@ impl Grant {
         Ok(Grant {
             base: span.base,
             info: GrantInfo {
+                mapping_owner: None,
                 page_count: span.count,
                 flags,
                 mapped: true,
@@ -1589,6 +1703,22 @@ impl Grant {
         mem_policy: NumaMemoryPolicy,
     ) -> Result<Grant, Enomem> {
         let mut frame_allocator = TheFrameAllocator(mem_policy);
+        Self::zeroed_phys_contiguous_with_allocator(
+            span,
+            flags,
+            mapper,
+            flusher,
+            &mut frame_allocator,
+        )
+    }
+
+    pub(crate) fn zeroed_phys_contiguous_with_allocator(
+        span: PageSpan,
+        flags: PageFlags<RmmA>,
+        mapper: &mut PageMapper,
+        flusher: &mut Flusher,
+        frame_allocator: &mut impl FrameAllocator,
+    ) -> Result<Grant, Enomem> {
         let base = Frame::containing(
             frame_allocator
                 .allocate(FrameCount::new(span.count))
@@ -1622,6 +1752,7 @@ impl Grant {
         Ok(Grant {
             base: span.base,
             info: GrantInfo {
+                mapping_owner: None,
                 page_count: span.count,
                 flags,
                 mapped: true,
@@ -1669,6 +1800,7 @@ impl Grant {
         Ok(Grant {
             base: span.base,
             info: GrantInfo {
+                mapping_owner: None,
                 page_count: span.count,
                 flags,
                 mapped: true,
@@ -1700,6 +1832,7 @@ impl Grant {
         Ok(Grant {
             base: dst_base,
             info: GrantInfo {
+                mapping_owner: None,
                 page_count: src_info.page_count,
                 flags: src_info.flags,
                 mapped: true,
@@ -1827,6 +1960,7 @@ impl Grant {
         Ok(Self {
             base: span.base,
             info: GrantInfo {
+                mapping_owner: None,
                 page_count: span.count,
                 mapped: true,
                 flags: new_flags,
@@ -1995,6 +2129,7 @@ impl Grant {
         Ok(Grant {
             base: dst_base,
             info: GrantInfo {
+                mapping_owner: None,
                 page_count,
                 flags,
                 mapped: true,
@@ -2151,6 +2286,7 @@ impl Grant {
         Ok(Grant {
             base: dst_base,
             info: GrantInfo {
+                mapping_owner: None,
                 page_count,
                 flags,
                 mapped: true,
@@ -2384,6 +2520,7 @@ impl Grant {
         let before_grant = before_span.map(|span| Grant {
             base: span.base,
             info: GrantInfo {
+                mapping_owner: self.info.mapping_owner.clone(),
                 flags: self.info.flags,
                 mapped: self.info.mapped,
                 page_count: span.count,
@@ -2436,6 +2573,7 @@ impl Grant {
         let after_grant = after_span.map(|span| Grant {
             base: span.base,
             info: GrantInfo {
+                mapping_owner: self.info.mapping_owner.clone(),
                 flags: self.info.flags,
                 mapped: self.info.mapped,
                 page_count: span.count,
@@ -3533,6 +3671,7 @@ mod page_flags_width_tests {
         grants.insert(test_grant(
             first,
             GrantInfo {
+                mapping_owner: None,
                 page_count: 1,
                 flags,
                 mapped: false,
@@ -3545,6 +3684,7 @@ mod page_flags_width_tests {
         grants.insert(test_grant(
             second,
             GrantInfo {
+                mapping_owner: None,
                 page_count: 1,
                 flags,
                 mapped: false,
@@ -3575,6 +3715,7 @@ mod page_flags_width_tests {
         grants.insert(test_grant(
             base,
             GrantInfo {
+                mapping_owner: None,
                 page_count: 1,
                 flags,
                 mapped: false,
@@ -3608,6 +3749,7 @@ mod page_flags_width_tests {
         grants.insert(test_grant(
             base,
             GrantInfo {
+                mapping_owner: None,
                 page_count: 1,
                 flags: PageFlags::<RmmA>::new(),
                 mapped: false,
@@ -4024,6 +4166,7 @@ mod page_flags_width_tests {
 
     fn allocated_grant_info(flags: PageFlags<RmmA>) -> GrantInfo {
         GrantInfo {
+            mapping_owner: None,
             page_count: 1,
             flags,
             // This helper only compares metadata. It does not own a live

@@ -3,10 +3,13 @@ use crate::{
         self,
         context::{HardBlockedReason, LockedFdTbl, SignalState},
         file::InternalFlags,
-        memory::{handle_notify_files, AddrSpace, AddrSpaceWrapper, Grant, PageSpan, UnmapVec},
+        memory::{
+            handle_notify_files, AddrSpace, AddrSpaceWrapper, Grant, MappingOwner, PageSpan,
+            UnmapVec,
+        },
         unblock_context, wakeup_context, Context, ContextLock, Status,
     },
-    memory::{Page, VirtualAddress, PAGE_SIZE},
+    memory::{Page, RmmA, TheFrameAllocator, VirtualAddress, PAGE_SIZE},
     numa, ptrace,
     scheme::{
         memory::{MemoryScheme, MemoryType},
@@ -14,7 +17,10 @@ use crate::{
     },
     sync::{CleanLockToken, LockToken, RwLock, L1, L4},
     syscall::{
-        data::{GrantDesc, Map, SetSighandlerData, Stat},
+        data::{
+            ExecStackAuxv, ExecStackHeader, GrantDesc, Map, SetSighandlerData, Stat,
+            EXEC_STACK_HAS_CWD, EXEC_STACK_MAGIC, EXEC_STACK_VERSION,
+        },
         error::*,
         flag::*,
         usercopy::{UserSliceRo, UserSliceRw, UserSliceWo},
@@ -23,6 +29,8 @@ use crate::{
 };
 
 use super::{CallerCtx, KernelSchemes, OpenResult, StrOrBytes};
+#[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+use crate::context::memory::Provider;
 use ::syscall::{ProcSchemeAttrs, SigProcControl, Sigcontrol};
 use alloc::{
     boxed::Box,
@@ -43,7 +51,25 @@ use hashbrown::{
     hash_map::{DefaultHashBuilder, Entry},
     HashMap,
 };
+use rmm::{Arch as _, FrameAllocator, FrameCount, FrameUsage, PhysicalAddress};
 use syscall::{data::GlobalSchemes, CpuSet, Error, NumaMemoryPolicy};
+
+fn restore_exec_handle_reservation(
+    id: usize,
+    context: &Arc<ContextLock>,
+    token: &mut CleanLockToken,
+) {
+    let mut handles = HANDLES.write(token.token());
+    if let Some(selection) = handles.get_mut(&id)
+        && Arc::ptr_eq(&selection.context, context)
+        && matches!(
+            &selection.kind,
+            ContextHandle::CurrentAddrSpaceExecInProgress
+        )
+    {
+        selection.kind = ContextHandle::CurrentAddrSpaceExec;
+    }
+}
 
 fn read_from(dst: UserSliceWo, src: &[u8], offset: u64) -> Result<usize> {
     let avail_src = usize::try_from(offset)
@@ -141,6 +167,10 @@ enum ContextHandle {
         addrspace: Arc<AddrSpaceWrapper>,
     },
     CurrentAddrSpace,
+    /// Receives argv/envp/auxv data and asks the kernel to build the new process stack.
+    CurrentAddrSpaceExec,
+    /// An exec request owns this handle while it maps and publishes its new stack.
+    CurrentAddrSpaceExecInProgress,
 
     AwaitingAddrSpaceChange {
         new: Arc<AddrSpaceWrapper>,
@@ -161,6 +191,10 @@ enum ContextHandle {
     SchedAffinity,
 
     MmapMinAddr(Arc<AddrSpaceWrapper>),
+    /// Snapshot of the latest feature-gated exec rollback observation.
+    ExecRollbackStats {
+        data: Box<[u8]>,
+    },
 }
 #[derive(Clone)]
 struct Handle {
@@ -177,6 +211,92 @@ static HANDLES: RwLock<L1, HashMap<usize, Handle>> =
 static FAIL_NEXT_CONTEXT_PUBLISH: AtomicBool = AtomicBool::new(false);
 #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
 static FAIL_NEXT_ADDRSPACE_CONFIG: AtomicBool = AtomicBool::new(false);
+#[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+static FAIL_NEXT_EXEC_PUBLISH: AtomicBool = AtomicBool::new(false);
+#[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+static FAIL_NEXT_EXEC_STACK_FRAME_AFTER: AtomicUsize = AtomicUsize::new(usize::MAX);
+#[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+static PAUSE_EXEC_BEFORE_PUBLISH: AtomicBool = AtomicBool::new(false);
+#[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+static EXEC_PUBLISH_PAUSED: AtomicBool = AtomicBool::new(false);
+#[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+static RELEASE_EXEC_PUBLISH: AtomicBool = AtomicBool::new(false);
+#[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+static EXEC_PUBLISH_ABORTED: AtomicBool = AtomicBool::new(false);
+#[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+static EXEC_ROLLBACK_STATS_READY: AtomicBool = AtomicBool::new(false);
+#[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+static EXEC_ROLLBACK_STATS: [AtomicUsize; 15] = [
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+];
+/// Owns the data-frame allocation stream for one exec stack mapping.
+///
+/// The optional failpoint is applied only to these stack data-frame requests;
+/// page-table allocations continue through the address space's independent
+/// PageMapper allocator.
+struct ExecStackFrameAllocator {
+    inner: TheFrameAllocator,
+    fail_after: Option<usize>,
+    failed: bool,
+}
+
+impl ExecStackFrameAllocator {
+    fn new(fail_after: Option<usize>) -> Self {
+        Self {
+            inner: TheFrameAllocator(NumaMemoryPolicy::NodeLocalLeniant),
+            fail_after,
+            failed: false,
+        }
+    }
+}
+
+unsafe impl FrameAllocator for ExecStackFrameAllocator {
+    fn allocate(&mut self, count: FrameCount) -> Option<PhysicalAddress> {
+        if let Some(remaining) = self.fail_after {
+            if remaining == 0 {
+                self.fail_after = None;
+                self.failed = true;
+                return None;
+            }
+            self.fail_after = Some(remaining - 1);
+        }
+
+        self.inner.allocate(count)
+    }
+
+    unsafe fn free(&mut self, address: PhysicalAddress, count: FrameCount) {
+        unsafe { self.inner.free(address, count) }
+    }
+
+    fn usage(&self) -> FrameUsage {
+        self.inner.usage()
+    }
+}
+
+struct MappedExecStack {
+    sp: usize,
+    base: usize,
+    page_count: usize,
+    owner: MappingOwner,
+    free_frames_before: usize,
+    used_frames_before: usize,
+    #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+    origin_first_frame: usize,
+}
 
 #[cfg(feature = "debugger")]
 #[allow(dead_code)]
@@ -201,6 +321,386 @@ pub fn foreach_addrsp(
     }
 }
 
+#[cfg(test)]
+mod exec_stack_tests {
+    use super::*;
+    use alloc::vec;
+
+    fn request_payload(
+        header: &ExecStackHeader,
+        auxv: &[ExecStackAuxv],
+        argv: &[u8],
+        env: &[u8],
+    ) -> Vec<u8> {
+        let mut payload = Vec::new();
+        let header_bytes = unsafe {
+            core::slice::from_raw_parts(
+                (header as *const ExecStackHeader).cast::<u8>(),
+                size_of::<ExecStackHeader>(),
+            )
+        };
+        payload.extend_from_slice(header_bytes);
+        for entry in auxv {
+            let bytes = unsafe {
+                core::slice::from_raw_parts(
+                    (entry as *const ExecStackAuxv).cast::<u8>(),
+                    size_of::<ExecStackAuxv>(),
+                )
+            };
+            payload.extend_from_slice(bytes);
+        }
+        payload.extend_from_slice(argv);
+        payload.extend_from_slice(env);
+        payload
+    }
+
+    fn read_word(image: &[u8], stack_base: usize, address: usize) -> usize {
+        let offset = address - stack_base;
+        let bytes = image
+            .get(offset..offset + size_of::<usize>())
+            .expect("stack word must be in the image");
+        usize::from_ne_bytes(bytes.try_into().expect("native word size"))
+    }
+
+    fn required_auxv() -> Vec<ExecStackAuxv> {
+        vec![
+            ExecStackAuxv {
+                key: EXEC_AT_REDOX_INHERITED_SIGIGNMASK,
+                value: 0,
+            },
+            ExecStackAuxv {
+                key: EXEC_AT_REDOX_INHERITED_SIGPROCMASK,
+                value: 0,
+            },
+            ExecStackAuxv {
+                key: EXEC_AT_REDOX_UMASK,
+                value: 0o022,
+            },
+            ExecStackAuxv {
+                key: EXEC_AT_REDOX_PROC_FD,
+                value: 3,
+            },
+            ExecStackAuxv {
+                key: EXEC_AT_REDOX_THR_FD,
+                value: 4,
+            },
+            ExecStackAuxv {
+                key: EXEC_AT_REDOX_NS_FD,
+                value: usize::MAX,
+            },
+            ExecStackAuxv {
+                key: EXEC_AT_REDOX_CWD_FD,
+                value: usize::MAX,
+            },
+            ExecStackAuxv {
+                key: EXEC_AT_REDOX_FILETABLE_FD,
+                value: usize::MAX,
+            },
+        ]
+    }
+
+    #[test]
+    fn kernel_builds_aligned_arg_env_and_auxv_tables() {
+        let argv = b"/bin/example\0--flag\0";
+        let env = b"MODE=test\0";
+        let auxv = required_auxv();
+        let header = ExecStackHeader {
+            magic: EXEC_STACK_MAGIC,
+            version: EXEC_STACK_VERSION,
+            flags: 0,
+            reserved: 0,
+            addrspace_fd: 5,
+            entry: PAGE_SIZE * 2,
+            stack_top: crate::USER_END_OFFSET,
+            stack_size: 64 * 1024,
+            argc: 2,
+            argv_size: argv.len(),
+            envc: 1,
+            env_size: env.len(),
+            auxc: auxv.len(),
+            cwd_size: 0,
+        };
+        let payload = request_payload(&header, &auxv, argv, env);
+
+        let (image, stack_base, sp) =
+            build_exec_stack_image(&payload, &header).expect("valid exec stack request");
+        assert_eq!(sp % 8, 0);
+        assert_eq!(read_word(&image, stack_base, sp), 2);
+
+        let argv0 = read_word(&image, stack_base, sp + size_of::<usize>());
+        let argv1 = read_word(&image, stack_base, sp + size_of::<usize>() * 2);
+        let argv_null = read_word(&image, stack_base, sp + size_of::<usize>() * 3);
+        assert_ne!(argv0, 0);
+        assert_ne!(argv1, 0);
+        assert_eq!(argv_null, 0);
+
+        let envp = sp + size_of::<usize>() * 4;
+        let env0 = read_word(&image, stack_base, envp);
+        let env_null = read_word(&image, stack_base, envp + size_of::<usize>());
+        assert_ne!(env0, 0);
+        assert_eq!(env_null, 0);
+
+        let argv0_offset = argv0 - stack_base;
+        assert_eq!(
+            image.get(argv0_offset..argv0_offset + b"/bin/example".len()),
+            Some(&b"/bin/example"[..])
+        );
+        let env0_offset = env0 - stack_base;
+        assert_eq!(
+            image.get(env0_offset..env0_offset + b"MODE=test".len()),
+            Some(&b"MODE=test"[..])
+        );
+
+        let auxv_start = envp + size_of::<usize>() * 2;
+        let mut cursor = auxv_start;
+        let mut saw_page_size = false;
+        loop {
+            let key = read_word(&image, stack_base, cursor);
+            let value = read_word(&image, stack_base, cursor + size_of::<usize>());
+            cursor += size_of::<usize>() * 2;
+            if key == EXEC_AT_NULL {
+                assert_eq!(value, 0);
+                break;
+            }
+            if key == EXEC_AT_PAGESZ {
+                assert_eq!(value, PAGE_SIZE);
+                saw_page_size = true;
+            }
+        }
+        assert!(saw_page_size);
+    }
+
+    #[test]
+    fn kernel_rejects_exec_stack_without_required_capabilities() {
+        let argv = b"program\0";
+        let env = b"";
+        let mut auxv = required_auxv();
+        auxv.retain(|entry| entry.key != EXEC_AT_REDOX_THR_FD);
+        let header = ExecStackHeader {
+            magic: EXEC_STACK_MAGIC,
+            version: EXEC_STACK_VERSION,
+            flags: 0,
+            reserved: 0,
+            addrspace_fd: 5,
+            entry: PAGE_SIZE * 2,
+            stack_top: crate::USER_END_OFFSET,
+            stack_size: 64 * 1024,
+            argc: 1,
+            argv_size: argv.len(),
+            envc: 0,
+            env_size: env.len(),
+            auxc: auxv.len(),
+            cwd_size: 0,
+        };
+        let payload = request_payload(&header, &auxv, argv, env);
+        assert!(build_exec_stack_image(&payload, &header).is_err());
+    }
+
+    #[test]
+    fn kernel_rejects_duplicate_auxv_entries() {
+        let argv = b"program\0";
+        let env = b"";
+        let mut auxv = required_auxv();
+        auxv.push(auxv[0]);
+
+        let header = ExecStackHeader {
+            magic: EXEC_STACK_MAGIC,
+            version: EXEC_STACK_VERSION,
+            flags: 0,
+            reserved: 0,
+            addrspace_fd: 5,
+            entry: PAGE_SIZE * 2,
+            stack_top: crate::USER_END_OFFSET,
+            stack_size: 64 * 1024,
+            argc: 1,
+            argv_size: argv.len(),
+            envc: 0,
+            env_size: env.len(),
+            auxc: auxv.len(),
+            cwd_size: 0,
+        };
+        let payload = request_payload(&header, &auxv, argv, env);
+
+        assert!(build_exec_stack_image(&payload, &header).is_err());
+    }
+
+    #[test]
+    fn kernel_rejects_caller_supplied_at_null() {
+        let argv = b"program\0";
+        let env = b"";
+        let mut auxv = required_auxv();
+        auxv.push(ExecStackAuxv {
+            key: EXEC_AT_NULL,
+            value: 0,
+        });
+
+        let header = ExecStackHeader {
+            magic: EXEC_STACK_MAGIC,
+            version: EXEC_STACK_VERSION,
+            flags: 0,
+            reserved: 0,
+            addrspace_fd: 5,
+            entry: PAGE_SIZE * 2,
+            stack_top: crate::USER_END_OFFSET,
+            stack_size: 64 * 1024,
+            argc: 1,
+            argv_size: argv.len(),
+            envc: 0,
+            env_size: env.len(),
+            auxc: auxv.len(),
+            cwd_size: 0,
+        };
+        let payload = request_payload(&header, &auxv, argv, env);
+
+        assert!(build_exec_stack_image(&payload, &header).is_err());
+    }
+
+    #[test]
+    fn kernel_rejects_missing_required_auxv_keys() {
+        for missing_key in [
+            EXEC_AT_REDOX_INHERITED_SIGIGNMASK,
+            EXEC_AT_REDOX_INHERITED_SIGPROCMASK,
+            EXEC_AT_REDOX_UMASK,
+            EXEC_AT_REDOX_PROC_FD,
+            EXEC_AT_REDOX_THR_FD,
+            EXEC_AT_REDOX_NS_FD,
+            EXEC_AT_REDOX_CWD_FD,
+            EXEC_AT_REDOX_FILETABLE_FD,
+        ] {
+            let argv = b"program\0";
+            let env = b"";
+            let mut auxv = required_auxv();
+            auxv.retain(|entry| entry.key != missing_key);
+            let header = ExecStackHeader {
+                magic: EXEC_STACK_MAGIC,
+                version: EXEC_STACK_VERSION,
+                flags: 0,
+                reserved: 0,
+                addrspace_fd: 5,
+                entry: PAGE_SIZE * 2,
+                stack_top: crate::USER_END_OFFSET,
+                stack_size: 64 * 1024,
+                argc: 1,
+                argv_size: argv.len(),
+                envc: 0,
+                env_size: env.len(),
+                auxc: auxv.len(),
+                cwd_size: 0,
+            };
+            let payload = request_payload(&header, &auxv, argv, env);
+
+            assert!(
+                build_exec_stack_image(&payload, &header).is_err(),
+                "missing auxv key {missing_key} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn kernel_rejects_unset_mandatory_proc_and_thread_fds() {
+        for invalid_key in [EXEC_AT_REDOX_PROC_FD, EXEC_AT_REDOX_THR_FD] {
+            let argv = b"program\0";
+            let env = b"";
+            let mut auxv = required_auxv();
+            auxv.iter_mut()
+                .find(|entry| entry.key == invalid_key)
+                .expect("required key exists")
+                .value = usize::MAX;
+
+            let header = ExecStackHeader {
+                magic: EXEC_STACK_MAGIC,
+                version: EXEC_STACK_VERSION,
+                flags: 0,
+                reserved: 0,
+                addrspace_fd: 5,
+                entry: PAGE_SIZE * 2,
+                stack_top: crate::USER_END_OFFSET,
+                stack_size: 64 * 1024,
+                argc: 1,
+                argv_size: argv.len(),
+                envc: 0,
+                env_size: env.len(),
+                auxc: auxv.len(),
+                cwd_size: 0,
+            };
+            let payload = request_payload(&header, &auxv, argv, env);
+
+            assert!(
+                build_exec_stack_image(&payload, &header).is_err(),
+                "mandatory FD key {invalid_key} must reject usize::MAX"
+            );
+        }
+    }
+
+    #[test]
+    fn kernel_rejects_unterminated_argv_and_malformed_env_entries() {
+        let auxv = required_auxv();
+        let argv = b"unterminated";
+        let env = b"";
+        let header = ExecStackHeader {
+            magic: EXEC_STACK_MAGIC,
+            version: EXEC_STACK_VERSION,
+            flags: 0,
+            reserved: 0,
+            addrspace_fd: 5,
+            entry: PAGE_SIZE * 2,
+            stack_top: crate::USER_END_OFFSET,
+            stack_size: 64 * 1024,
+            argc: 1,
+            argv_size: argv.len(),
+            envc: 0,
+            env_size: env.len(),
+            auxc: auxv.len(),
+            cwd_size: 0,
+        };
+        let payload = request_payload(&header, &auxv, argv, env);
+        assert!(build_exec_stack_image(&payload, &header).is_err());
+
+        let argv = b"program\0";
+        let env = b"MISSING_EQUALS\0";
+        let header = ExecStackHeader {
+            magic: EXEC_STACK_MAGIC,
+            version: EXEC_STACK_VERSION,
+            flags: 0,
+            reserved: 0,
+            addrspace_fd: 5,
+            entry: PAGE_SIZE * 2,
+            stack_top: crate::USER_END_OFFSET,
+            stack_size: 64 * 1024,
+            argc: 1,
+            argv_size: argv.len(),
+            envc: 1,
+            env_size: env.len(),
+            auxc: auxv.len(),
+            cwd_size: 0,
+        };
+        let payload = request_payload(&header, &auxv, argv, env);
+        assert!(build_exec_stack_image(&payload, &header).is_err());
+    }
+
+    #[test]
+    fn kernel_rejects_auxv_count_overflow() {
+        let header = ExecStackHeader {
+            magic: EXEC_STACK_MAGIC,
+            version: EXEC_STACK_VERSION,
+            flags: 0,
+            reserved: 0,
+            addrspace_fd: 5,
+            entry: PAGE_SIZE * 2,
+            stack_top: crate::USER_END_OFFSET,
+            stack_size: 64 * 1024,
+            argc: 0,
+            argv_size: 0,
+            envc: 0,
+            env_size: 0,
+            auxc: usize::MAX,
+            cwd_size: 0,
+        };
+
+        assert!(exec_stack_payload_slices(&[], &header).is_err());
+    }
+}
+
 fn new_handle(
     (handle, fl): (Handle, InternalFlags),
     token: &mut CleanLockToken,
@@ -208,6 +708,640 @@ fn new_handle(
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     let _ = HANDLES.write(token.token()).insert(id, handle);
     Ok((id, fl))
+}
+
+// ELF auxiliary-vector keys used by the Redox exec startup ABI.
+const EXEC_AT_NULL: usize = 0;
+const EXEC_AT_PAGESZ: usize = 6;
+const EXEC_AT_REDOX_INITIAL_CWD_PTR: usize = 32;
+const EXEC_AT_REDOX_INITIAL_CWD_LEN: usize = 33;
+const EXEC_AT_REDOX_INHERITED_SIGIGNMASK: usize = 34;
+const EXEC_AT_REDOX_INHERITED_SIGPROCMASK: usize = 36;
+const EXEC_AT_REDOX_UMASK: usize = 40;
+const EXEC_AT_REDOX_PROC_FD: usize = 41;
+const EXEC_AT_REDOX_THR_FD: usize = 42;
+const EXEC_AT_REDOX_NS_FD: usize = 43;
+const EXEC_AT_REDOX_CWD_FD: usize = 44;
+const EXEC_AT_REDOX_FILETABLE_FD: usize = 45;
+
+const MAX_EXEC_STACK_REQUEST: usize = 2 * 1024 * 1024;
+const MAX_EXEC_STACK_BYTES: usize = 16 * 1024 * 1024;
+const MAX_EXEC_STACK_STRINGS: usize = 4096;
+const MAX_EXEC_STACK_AUXV: usize = 128;
+
+fn read_exec_stack_payload(buf: UserSliceRo) -> Result<Vec<u8>> {
+    if buf.len() < size_of::<ExecStackHeader>() || buf.len() > MAX_EXEC_STACK_REQUEST {
+        return Err(Error::new(E2BIG));
+    }
+
+    let mut payload = Vec::new();
+    payload
+        .try_reserve_exact(buf.len())
+        .map_err(|_| Error::new(ENOMEM))?;
+    payload.resize(buf.len(), 0);
+    buf.copy_to_slice(&mut payload)?;
+    Ok(payload)
+}
+
+fn parse_exec_stack_header(payload: &[u8]) -> Result<ExecStackHeader> {
+    if payload.len() < size_of::<ExecStackHeader>() {
+        return Err(Error::new(EINVAL));
+    }
+
+    // The request originates in userspace and need not be naturally aligned.
+    let header = unsafe { core::ptr::read_unaligned(payload.as_ptr().cast::<ExecStackHeader>()) };
+
+    if header.magic != EXEC_STACK_MAGIC
+        || header.version != EXEC_STACK_VERSION
+        || header.reserved != 0
+        || header.flags & !EXEC_STACK_HAS_CWD != 0
+    {
+        return Err(Error::new(EINVAL));
+    }
+    if header.argc > MAX_EXEC_STACK_STRINGS
+        || header.envc > MAX_EXEC_STACK_STRINGS
+        || header.auxc > MAX_EXEC_STACK_AUXV
+    {
+        return Err(Error::new(E2BIG));
+    }
+
+    let auxv_bytes = header
+        .auxc
+        .checked_mul(size_of::<ExecStackAuxv>())
+        .ok_or(Error::new(E2BIG))?;
+    let expected_size = size_of::<ExecStackHeader>()
+        .checked_add(auxv_bytes)
+        .and_then(|size| size.checked_add(header.argv_size))
+        .and_then(|size| size.checked_add(header.env_size))
+        .and_then(|size| size.checked_add(header.cwd_size))
+        .ok_or(Error::new(E2BIG))?;
+    if expected_size != payload.len() {
+        return Err(Error::new(EINVAL));
+    }
+    if (header.flags & EXEC_STACK_HAS_CWD == 0) != (header.cwd_size == 0) {
+        return Err(Error::new(EINVAL));
+    }
+    if header.stack_size < PAGE_SIZE
+        || header.stack_size > MAX_EXEC_STACK_BYTES
+        || !header.stack_size.is_multiple_of(PAGE_SIZE)
+        || !header.stack_top.is_multiple_of(PAGE_SIZE)
+        || !header.stack_top.is_multiple_of(8)
+        || header.stack_top > crate::USER_END_OFFSET
+        || header.stack_top.checked_sub(header.stack_size).is_none()
+        || header.stack_top - header.stack_size < PAGE_SIZE
+        || header.entry == 0
+        || header.entry >= crate::USER_END_OFFSET
+    {
+        return Err(Error::new(EINVAL));
+    }
+
+    Ok(header)
+}
+
+fn exec_stack_payload_slices<'a>(
+    payload: &'a [u8],
+    header: &ExecStackHeader,
+) -> Result<(&'a [u8], &'a [u8], &'a [u8], Vec<ExecStackAuxv>)> {
+    let auxv_bytes = header
+        .auxc
+        .checked_mul(size_of::<ExecStackAuxv>())
+        .ok_or(Error::new(E2BIG))?;
+    let auxv_start = size_of::<ExecStackHeader>();
+    let argv_start = auxv_start
+        .checked_add(auxv_bytes)
+        .ok_or(Error::new(E2BIG))?;
+    let env_start = argv_start
+        .checked_add(header.argv_size)
+        .ok_or(Error::new(E2BIG))?;
+    let cwd_start = env_start
+        .checked_add(header.env_size)
+        .ok_or(Error::new(E2BIG))?;
+
+    let argv = payload
+        .get(argv_start..env_start)
+        .ok_or(Error::new(EINVAL))?;
+    let env = payload
+        .get(env_start..cwd_start)
+        .ok_or(Error::new(EINVAL))?;
+    let cwd = payload.get(cwd_start..).ok_or(Error::new(EINVAL))?;
+
+    let mut auxv = Vec::new();
+    auxv.try_reserve_exact(header.auxc)
+        .map_err(|_| Error::new(ENOMEM))?;
+    for index in 0..header.auxc {
+        let offset = auxv_start
+            .checked_add(
+                index
+                    .checked_mul(size_of::<ExecStackAuxv>())
+                    .ok_or(Error::new(E2BIG))?,
+            )
+            .ok_or(Error::new(E2BIG))?;
+        let entry = unsafe {
+            core::ptr::read_unaligned(
+                payload
+                    .get(offset..)
+                    .ok_or(Error::new(EINVAL))?
+                    .as_ptr()
+                    .cast::<ExecStackAuxv>(),
+            )
+        };
+        auxv.push(entry);
+    }
+
+    Ok((argv, env, cwd, auxv))
+}
+
+fn split_exec_stack_strings<'a>(blob: &'a [u8], count: usize) -> Result<Vec<&'a [u8]>> {
+    let mut strings = Vec::new();
+    strings
+        .try_reserve_exact(count)
+        .map_err(|_| Error::new(ENOMEM))?;
+
+    let mut remaining = blob;
+    for _ in 0..count {
+        let nul = remaining
+            .iter()
+            .position(|byte| *byte == 0)
+            .ok_or(Error::new(EINVAL))?;
+        let (value, rest) = remaining.split_at(nul);
+        strings.push(value);
+        remaining = rest.get(1..).ok_or(Error::new(EINVAL))?;
+    }
+    if !remaining.is_empty() {
+        return Err(Error::new(EINVAL));
+    }
+    Ok(strings)
+}
+
+fn push_exec_stack_word(image: &mut [u8], cursor: &mut usize, value: usize) -> Result<()> {
+    let next = cursor
+        .checked_sub(size_of::<usize>())
+        .ok_or(Error::new(E2BIG))?;
+    image
+        .get_mut(next..*cursor)
+        .ok_or(Error::new(E2BIG))?
+        .copy_from_slice(&value.to_ne_bytes());
+    *cursor = next;
+    Ok(())
+}
+
+fn append_exec_stack_string(
+    image: &mut [u8],
+    cursor: &mut usize,
+    stack_base: usize,
+    value: &[u8],
+) -> Result<usize> {
+    let size = value.len().checked_add(1).ok_or(Error::new(E2BIG))?;
+    let end = cursor.checked_add(size).ok_or(Error::new(E2BIG))?;
+    if end > image.len() {
+        return Err(Error::new(E2BIG));
+    }
+    let address = stack_base.checked_add(*cursor).ok_or(Error::new(E2BIG))?;
+    let value_end = cursor.checked_add(value.len()).ok_or(Error::new(E2BIG))?;
+    image
+        .get_mut(*cursor..value_end)
+        .ok_or(Error::new(E2BIG))?
+        .copy_from_slice(value);
+    *image.get_mut(value_end).ok_or(Error::new(E2BIG))? = 0;
+    *cursor = end;
+    Ok(address)
+}
+
+fn set_exec_auxv(auxv: &mut Vec<ExecStackAuxv>, key: usize, value: usize) -> Result<()> {
+    if let Some(entry) = auxv.iter_mut().find(|entry| entry.key == key) {
+        entry.value = value;
+        return Ok(());
+    }
+    auxv.try_reserve(1).map_err(|_| Error::new(ENOMEM))?;
+    auxv.push(ExecStackAuxv { key, value });
+    Ok(())
+}
+
+fn build_exec_stack_image(
+    payload: &[u8],
+    header: &ExecStackHeader,
+) -> Result<(Vec<u8>, usize, usize)> {
+    let (argv_blob, env_blob, cwd_blob, mut auxv) = exec_stack_payload_slices(payload, header)?;
+    let argv = split_exec_stack_strings(argv_blob, header.argc)?;
+    let env = split_exec_stack_strings(env_blob, header.envc)?;
+
+    for entry in &env {
+        let equals = entry
+            .iter()
+            .position(|byte| *byte == b'=')
+            .ok_or(Error::new(EINVAL))?;
+        if equals == 0 {
+            return Err(Error::new(EINVAL));
+        }
+    }
+    if header.flags & EXEC_STACK_HAS_CWD != 0 && cwd_blob.contains(&0) {
+        return Err(Error::new(EINVAL));
+    }
+
+    for (index, entry) in auxv.iter().enumerate() {
+        if entry.key == EXEC_AT_NULL
+            || auxv
+                .get(index + 1..)
+                .is_some_and(|rest| rest.iter().any(|other| other.key == entry.key))
+        {
+            return Err(Error::new(EINVAL));
+        }
+    }
+
+    // These are the capabilities and inherited process state used by redox-rt.
+    for required in [
+        EXEC_AT_REDOX_INHERITED_SIGIGNMASK,
+        EXEC_AT_REDOX_INHERITED_SIGPROCMASK,
+        EXEC_AT_REDOX_UMASK,
+        EXEC_AT_REDOX_PROC_FD,
+        EXEC_AT_REDOX_THR_FD,
+        EXEC_AT_REDOX_NS_FD,
+        EXEC_AT_REDOX_CWD_FD,
+        EXEC_AT_REDOX_FILETABLE_FD,
+    ] {
+        if !auxv.iter().any(|entry| entry.key == required) {
+            return Err(Error::new(EINVAL));
+        }
+    }
+    for required_fd in [EXEC_AT_REDOX_PROC_FD, EXEC_AT_REDOX_THR_FD] {
+        if auxv
+            .iter()
+            .find(|entry| entry.key == required_fd)
+            .is_none_or(|entry| entry.value == usize::MAX)
+        {
+            return Err(Error::new(EBADF));
+        }
+    }
+
+    // The kernel owns the page-size value, not the requesting runtime.
+    set_exec_auxv(&mut auxv, EXEC_AT_PAGESZ, PAGE_SIZE)?;
+
+    let cwd_ptr_present = auxv
+        .iter()
+        .any(|entry| entry.key == EXEC_AT_REDOX_INITIAL_CWD_PTR);
+    let cwd_len_present = auxv
+        .iter()
+        .any(|entry| entry.key == EXEC_AT_REDOX_INITIAL_CWD_LEN);
+    if header.flags & EXEC_STACK_HAS_CWD != 0 {
+        if cwd_ptr_present != cwd_len_present {
+            return Err(Error::new(EINVAL));
+        }
+        set_exec_auxv(&mut auxv, EXEC_AT_REDOX_INITIAL_CWD_PTR, 0)?;
+        set_exec_auxv(&mut auxv, EXEC_AT_REDOX_INITIAL_CWD_LEN, header.cwd_size)?;
+    } else if cwd_ptr_present || cwd_len_present {
+        return Err(Error::new(EINVAL));
+    }
+
+    let stack_base = header.stack_top - header.stack_size;
+    let mut image = Vec::new();
+    image
+        .try_reserve_exact(header.stack_size)
+        .map_err(|_| Error::new(ENOMEM))?;
+    image.resize(header.stack_size, 0);
+
+    // String pointees live at the low end of the stack mapping.
+    let mut data_cursor = 0;
+    let mut argv_ptrs = Vec::new();
+    argv_ptrs
+        .try_reserve_exact(argv.len())
+        .map_err(|_| Error::new(ENOMEM))?;
+    for arg in &argv {
+        argv_ptrs.push(append_exec_stack_string(
+            &mut image,
+            &mut data_cursor,
+            stack_base,
+            arg,
+        )?);
+    }
+
+    let mut env_ptrs = Vec::new();
+    env_ptrs
+        .try_reserve_exact(env.len())
+        .map_err(|_| Error::new(ENOMEM))?;
+    for value in &env {
+        env_ptrs.push(append_exec_stack_string(
+            &mut image,
+            &mut data_cursor,
+            stack_base,
+            value,
+        )?);
+    }
+
+    if header.flags & EXEC_STACK_HAS_CWD != 0 {
+        let cwd_ptr = append_exec_stack_string(&mut image, &mut data_cursor, stack_base, cwd_blob)?;
+        set_exec_auxv(&mut auxv, EXEC_AT_REDOX_INITIAL_CWD_PTR, cwd_ptr)?;
+    }
+
+    // Include the required ELF terminator and align the final AArch32 SP to AAPCS32.
+    auxv.try_reserve(1).map_err(|_| Error::new(ENOMEM))?;
+    auxv.push(ExecStackAuxv {
+        key: EXEC_AT_NULL,
+        value: 0,
+    });
+
+    let table_words = auxv
+        .len()
+        .checked_mul(2)
+        .and_then(|words| words.checked_add(env_ptrs.len() + 1))
+        .and_then(|words| words.checked_add(argv_ptrs.len() + 1))
+        .and_then(|words| words.checked_add(1))
+        .ok_or(Error::new(E2BIG))?;
+    let table_bytes = table_words
+        .checked_mul(size_of::<usize>())
+        .ok_or(Error::new(E2BIG))?;
+    if table_bytes > header.stack_size {
+        return Err(Error::new(E2BIG));
+    }
+
+    let mut cursor = image.len();
+    if (header.stack_top - table_bytes) % 8 != 0 {
+        push_exec_stack_word(&mut image, &mut cursor, 0)?;
+    }
+
+    for entry in auxv.iter().rev() {
+        push_exec_stack_word(&mut image, &mut cursor, entry.value)?;
+        push_exec_stack_word(&mut image, &mut cursor, entry.key)?;
+    }
+
+    push_exec_stack_word(&mut image, &mut cursor, 0)?;
+    for pointer in env_ptrs.iter().rev() {
+        push_exec_stack_word(&mut image, &mut cursor, *pointer)?;
+    }
+
+    push_exec_stack_word(&mut image, &mut cursor, 0)?;
+    for pointer in argv_ptrs.iter().rev() {
+        push_exec_stack_word(&mut image, &mut cursor, *pointer)?;
+    }
+    push_exec_stack_word(&mut image, &mut cursor, header.argc)?;
+
+    if cursor < data_cursor {
+        return Err(Error::new(E2BIG));
+    }
+    let sp = stack_base.checked_add(cursor).ok_or(Error::new(E2BIG))?;
+    if !sp.is_multiple_of(8) {
+        return Err(Error::new(EINVAL));
+    }
+
+    Ok((image, stack_base, sp))
+}
+
+#[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+fn exec_stack_rollback_probe(
+    addrspace: &Arc<AddrSpaceWrapper>,
+    mapping: &MappedExecStack,
+    phase: &str,
+    token: &mut CleanLockToken,
+) {
+    let first_page = Page::containing_address(VirtualAddress::new(mapping.base));
+    let span = PageSpan::new(first_page, mapping.page_count);
+    let mut lock_token = token.token();
+    let guard = addrspace.acquire_read(lock_token.downgrade());
+
+    let (grant_present, grant_base, phys_contiguous_grant) =
+        if let Some((base, info)) = guard.grants.contains(first_page) {
+            (
+                true,
+                base.start_address().data() as usize,
+                matches!(
+                    &info.provider,
+                    Provider::Allocated {
+                        phys_contiguous: true,
+                        ..
+                    }
+                ),
+            )
+        } else {
+            (false, 0, false)
+        };
+    let current_frame = guard
+        .table
+        .utable
+        .translate(VirtualAddress::new(mapping.base))
+        .map_or(usize::MAX, |(physical, _)| physical.data() as usize);
+    let origin_frame_matches = current_frame == mapping.origin_first_frame;
+    let overlapping_grants = guard.grants.conflicts(span).count();
+    let addrspace_refs = Arc::strong_count(addrspace);
+    let free_frames = crate::memory::free_frames();
+    let used_frames = crate::memory::used_frames();
+
+    if phase == "BEFORE" {
+        // The guest replaces only the first page; the remaining 15 exec-owned
+        // pages must be removed by the owner-scoped rollback.
+        EXEC_ROLLBACK_STATS[12].store(free_frames, AtomicOrdering::Release);
+        EXEC_ROLLBACK_STATS[13].store(used_frames, AtomicOrdering::Release);
+        EXEC_ROLLBACK_STATS[14].store(overlapping_grants, AtomicOrdering::Release);
+    }
+
+    if phase == "AFTER" {
+        let values = [
+            0x45585354usize, // "EXECSTAT"
+            mapping.free_frames_before,
+            mapping.used_frames_before,
+            free_frames,
+            used_frames,
+            addrspace_refs,
+            grant_present as usize,
+            grant_base,
+            phys_contiguous_grant as usize,
+            origin_frame_matches as usize,
+            overlapping_grants,
+            current_frame,
+        ];
+        for (slot, value) in EXEC_ROLLBACK_STATS.iter().zip(values) {
+            slot.store(value, AtomicOrdering::Release);
+        }
+        EXEC_ROLLBACK_STATS_READY.store(true, AtomicOrdering::Release);
+    }
+
+    println!(
+        "ARMV7: EXEC STACK ROLLBACK {phase} base={:#x} pages={} grant_present={} grant_base={:#x} phys_contiguous_grant={} origin_frame={:#x} current_frame={:#x} origin_frame_matches={} changed_mapping={} overlapping_grants={} addrspace_refs={} free_frames={} used_frames={}",
+        mapping.base,
+        mapping.page_count,
+        grant_present,
+        grant_base,
+        phys_contiguous_grant,
+        mapping.origin_first_frame,
+        current_frame,
+        origin_frame_matches,
+        grant_present && (!phys_contiguous_grant || !origin_frame_matches),
+        overlapping_grants,
+        addrspace_refs,
+        free_frames,
+        used_frames,
+    );
+}
+
+fn unmap_exec_stack(
+    addrspace: &Arc<AddrSpaceWrapper>,
+    mapping: &MappedExecStack,
+    token: &mut CleanLockToken,
+) -> Result<()> {
+    let first_page = Page::containing_address(VirtualAddress::new(mapping.base));
+    let span = PageSpan::new(first_page, mapping.page_count);
+
+    #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+    exec_stack_rollback_probe(addrspace, mapping, "BEFORE", token);
+
+    // The mapping may have been unmapped and replaced while publication was
+    // pending. Roll back only the grants carrying this exec attempt's owner.
+    let notify_files = addrspace.munmap_owned(span, &mapping.owner, token)?;
+    handle_notify_files(notify_files, token);
+
+    #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+    exec_stack_rollback_probe(addrspace, mapping, "AFTER", token);
+
+    Ok(())
+}
+
+fn map_exec_stack(
+    addrspace: &Arc<AddrSpaceWrapper>,
+    payload: &[u8],
+    header: &ExecStackHeader,
+    token: &mut CleanLockToken,
+) -> Result<MappedExecStack> {
+    let (image, stack_base, sp) = match build_exec_stack_image(payload, header) {
+        Ok(image) => image,
+        Err(error) => {
+            #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+            {
+                PAUSE_EXEC_BEFORE_PUBLISH.store(false, AtomicOrdering::Release);
+                EXEC_PUBLISH_ABORTED.store(true, AtomicOrdering::Release);
+            }
+            return Err(error);
+        }
+    };
+    let map_flags = MapFlags::MAP_FIXED_NOREPLACE | MapFlags::PROT_READ | MapFlags::PROT_WRITE;
+
+    #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+    let fail_after = match FAIL_NEXT_EXEC_STACK_FRAME_AFTER.swap(usize::MAX, AtomicOrdering::AcqRel)
+    {
+        usize::MAX => None,
+        count => Some(count),
+    };
+    #[cfg(not(all(target_arch = "arm", feature = "armv7-forcekill-probe")))]
+    let fail_after = None;
+
+    let mut frame_allocator = ExecStackFrameAllocator::new(fail_after);
+    let owner = MappingOwner::new();
+    let free_before = crate::memory::free_frames();
+    let used_before = crate::memory::used_frames();
+    #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+    EXEC_ROLLBACK_STATS_READY.store(false, AtomicOrdering::Release);
+
+    let mut lock_token = token.token();
+    let mut addrspace_guard = addrspace.acquire_write(lock_token.downgrade());
+
+    // The stack image is copied through the inactive address space's physical
+    // mappings below. Do not use Grant::zeroed here: it maps every untouched
+    // page to the shared read-only zero frame for copy-on-write. Writing the
+    // image through the direct map would bypass COW and alias every stack page
+    // to the same physical frame. Allocate one private writable frame per page.
+    //
+    // Keep track of the successfully installed prefix. A later MAP_FIXED_NOREPLACE
+    // collision or allocation failure must not leave that prefix behind and poison
+    // a retry of exec on the same destination address space.
+    let mut mapped_pages = 0;
+    let map_result = (|| -> Result<()> {
+        for page_offset in (0..header.stack_size).step_by(PAGE_SIZE) {
+            let page = Page::containing_address(VirtualAddress::new(stack_base + page_offset));
+            addrspace_guard.mmap(
+                addrspace,
+                Some(page),
+                NonZeroUsize::new(1).ok_or(Error::new(EINVAL))?,
+                map_flags,
+                None,
+                |page, flags, mapper, flusher| {
+                    let mut grant = Grant::zeroed_phys_contiguous_with_allocator(
+                        PageSpan::new(page, 1),
+                        flags,
+                        mapper,
+                        flusher,
+                        &mut frame_allocator,
+                    )?;
+                    grant.info.mapping_owner = Some(owner.clone());
+                    Ok(grant)
+                },
+            )?;
+            mapped_pages += 1;
+        }
+
+        // The destination address space is inactive. Copy through its page-table
+        // translation and the kernel's physical direct map, never through the
+        // caller's current user mapping.
+        for page_offset in (0..header.stack_size).step_by(PAGE_SIZE) {
+            let virtual_address = VirtualAddress::new(stack_base + page_offset);
+            let (physical_address, _) = addrspace_guard
+                .table
+                .utable
+                .translate(virtual_address)
+                .ok_or(Error::new(EFAULT))?;
+            let destination = RmmA::phys_to_virt(physical_address).data() as *mut u8;
+            let source = image
+                .get(page_offset..page_offset + PAGE_SIZE)
+                .ok_or(Error::new(EFAULT))?;
+            unsafe {
+                core::ptr::copy_nonoverlapping(source.as_ptr(), destination, PAGE_SIZE);
+            }
+        }
+
+        Ok(())
+    })();
+
+    if let Err(error) = map_result {
+        // Roll back only pages installed by this invocation. The address-space
+        // write lock remains held, so the range cannot be reused between the
+        // failed mapping and its cleanup.
+        let cleanup = if mapped_pages != 0 {
+            let first_page = Page::containing_address(VirtualAddress::new(stack_base));
+            Some(addrspace.munmap_locked(
+                &mut addrspace_guard,
+                PageSpan::new(first_page, mapped_pages),
+                false,
+            ))
+        } else {
+            None
+        };
+        drop(addrspace_guard);
+
+        if let Some(cleanup) = cleanup {
+            let notify_files = cleanup?;
+            handle_notify_files(notify_files, token);
+        }
+
+        if frame_allocator.failed {
+            let free_after = crate::memory::free_frames();
+            let used_after = crate::memory::used_frames();
+            println!(
+                "ARMV7: EXEC STACK FRAME ALLOCATION FAILPOINT CLEAN free_before={} free_after={} used_before={} used_after={} mapped_pages={}",
+                free_before, free_after, used_before, used_after, mapped_pages
+            );
+        }
+        #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+        {
+            PAUSE_EXEC_BEFORE_PUBLISH.store(false, AtomicOrdering::Release);
+            EXEC_PUBLISH_ABORTED.store(true, AtomicOrdering::Release);
+        }
+        return Err(error);
+    }
+
+    #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+    let origin_first_frame = addrspace_guard
+        .table
+        .utable
+        .translate(VirtualAddress::new(stack_base))
+        .map_or(usize::MAX, |(physical, _)| physical.data() as usize);
+
+    drop(addrspace_guard);
+    Ok(MappedExecStack {
+        sp,
+        base: stack_base,
+        page_count: header.stack_size / PAGE_SIZE,
+        owner,
+        free_frames_before: free_before,
+        used_frames_before: used_before,
+        #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+        origin_first_frame,
+    })
 }
 
 enum OpenTy {
@@ -251,6 +1385,12 @@ impl ProcScheme {
                 true,
             ),
             "current-addrspace" => (ContextHandle::CurrentAddrSpace, false),
+            "current-addrspace-exec" => (ContextHandle::CurrentAddrSpaceExec, false),
+            // A kernel Context currently represents one userspace thread. Expose
+            // that context as redox-rt's managed initial thread capability.
+            // This must remain OpenViaDup: exec validates AT_REDOX_THR_FD against
+            // the exact Context selected by current-addrspace-exec.
+            "thread-0" => (ContextHandle::OpenViaDup, false),
             "current-filetable" => (ContextHandle::CurrentFiletable, false),
             "regs/float" => (ContextHandle::Regs(RegsKind::Float), false),
             "regs/int" => (ContextHandle::Regs(RegsKind::Int), false),
@@ -318,6 +1458,7 @@ impl ProcScheme {
             },
             OpenTy::Auth => {
                 extern "C" fn ret() {}
+                let mut special_kind = None;
                 let context = match operation_str.ok_or(Error::new(ENOENT))? {
                     "new-context" => {
                         let id = NonZeroUsize::new(NEXT_ID.fetch_add(1, Ordering::Relaxed))
@@ -407,6 +1548,104 @@ impl ProcScheme {
                         FAIL_NEXT_ADDRSPACE_CONFIG.store(true, AtomicOrdering::Release);
                         Arc::clone(&*context::current())
                     }
+                    #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+                    "test-fail-exec-publish" => {
+                        FAIL_NEXT_EXEC_PUBLISH.store(true, AtomicOrdering::Release);
+                        Arc::clone(&*context::current())
+                    }
+                    #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+                    "test-fail-exec-stack-frame-after-one" => {
+                        FAIL_NEXT_EXEC_STACK_FRAME_AFTER.store(1, AtomicOrdering::Release);
+                        Arc::clone(&*context::current())
+                    }
+                    #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+                    "test-mark-exec-handle-in-progress" => {
+                        let context = Arc::clone(&*context::current());
+                        let mut handles = HANDLES.write(token.token());
+                        let selection = handles
+                            .values_mut()
+                            .find(|selection| {
+                                Arc::ptr_eq(&selection.context, &context)
+                                    && matches!(
+                                        &selection.kind,
+                                        ContextHandle::CurrentAddrSpaceExec
+                                    )
+                            })
+                            .ok_or(Error::new(ENOENT))?;
+                        selection.kind = ContextHandle::CurrentAddrSpaceExecInProgress;
+                        context
+                    }
+                    #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+                    "test-release-exec-handle-in-progress" => {
+                        let context = Arc::clone(&*context::current());
+                        let mut handles = HANDLES.write(token.token());
+                        let selection = handles
+                            .values_mut()
+                            .find(|selection| {
+                                Arc::ptr_eq(&selection.context, &context)
+                                    && matches!(
+                                        &selection.kind,
+                                        ContextHandle::CurrentAddrSpaceExecInProgress
+                                    )
+                            })
+                            .ok_or(Error::new(ENOENT))?;
+                        selection.kind = ContextHandle::CurrentAddrSpaceExec;
+                        context
+                    }
+                    // Arm a one-shot rendezvous at the successful-map / publication boundary.
+                    // The exec worker yields through the scheduler until a second worker releases it.
+                    #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+                    "test-arm-exec-publish-pause" => {
+                        EXEC_PUBLISH_PAUSED.store(false, AtomicOrdering::Release);
+                        RELEASE_EXEC_PUBLISH.store(false, AtomicOrdering::Release);
+                        EXEC_PUBLISH_ABORTED.store(false, AtomicOrdering::Release);
+                        PAUSE_EXEC_BEFORE_PUBLISH.store(true, AtomicOrdering::Release);
+                        Arc::clone(&*context::current())
+                    }
+                    // Wait until the exec worker has mapped its stack and reached the rendezvous.
+                    #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+                    "test-wait-exec-publish-pause" => {
+                        let context = Arc::clone(&*context::current());
+                        // A failed exec must not strand the sibling forever if it
+                        // never reaches the successful-map rendezvous.
+                        let mut yields = 0usize;
+                        while !EXEC_PUBLISH_PAUSED.load(AtomicOrdering::Acquire)
+                            && !EXEC_PUBLISH_ABORTED.load(AtomicOrdering::Acquire)
+                            && yields < 10_000
+                        {
+                            context::switch(token);
+                            yields += 1;
+                        }
+                        if EXEC_PUBLISH_ABORTED.load(AtomicOrdering::Acquire)
+                            || !EXEC_PUBLISH_PAUSED.load(AtomicOrdering::Acquire)
+                        {
+                            return Err(Error::new(ETIMEDOUT));
+                        }
+                        context
+                    }
+                    // Release the paused exec worker after the competing worker has completed.
+                    #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+                    "test-release-exec-publish-pause" => {
+                        RELEASE_EXEC_PUBLISH.store(true, AtomicOrdering::Release);
+                        Arc::clone(&*context::current())
+                    }
+                    #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+                    "test-read-exec-rollback-stats" => {
+                        if !EXEC_ROLLBACK_STATS_READY.load(AtomicOrdering::Acquire) {
+                            return Err(Error::new(EAGAIN));
+                        }
+                        let mut bytes =
+                            Vec::with_capacity(EXEC_ROLLBACK_STATS.len() * size_of::<usize>());
+                        for value in &EXEC_ROLLBACK_STATS {
+                            bytes.extend_from_slice(
+                                &value.load(AtomicOrdering::Acquire).to_ne_bytes(),
+                            );
+                        }
+                        special_kind = Some(ContextHandle::ExecRollbackStats {
+                            data: bytes.into_boxed_slice(),
+                        });
+                        Arc::clone(&*context::current())
+                    }
                     "cur-context" => Arc::clone(&*context::current()),
                     _ => return Err(Error::new(ENOENT)),
                 };
@@ -414,7 +1653,7 @@ impl ProcScheme {
                 (
                     Handle {
                         context,
-                        kind: ContextHandle::OpenViaDup,
+                        kind: special_kind.unwrap_or(ContextHandle::OpenViaDup),
                     },
                     false,
                 )
@@ -573,6 +1812,8 @@ impl KernelScheme for ProcScheme {
                         target_arch = "riscv64"
                     ))]
                     regs.set_arg1(arg1);
+                    #[cfg(target_arch = "arm")]
+                    let _ = arg1;
 
                     Ok(context.set_addr_space(Some(new), token))
                 })?;
@@ -993,6 +2234,12 @@ impl KernelScheme for ProcScheme {
                     const GRANT_FD_PREFIX: &[u8] = b"grant-fd-";
 
                     let kind = match buf {
+                        // Test-only capability clone: retain the exact same address-space Arc
+                        // while a concurrent exec worker is paused between mapping and publish.
+                        #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+                        b"test-retain" => ContextHandle::AddrSpace {
+                            addrspace: Arc::clone(addrspace),
+                        },
                         // TODO: Better way to obtain new empty address spaces, perhaps using SYS_OPEN. But
                         // in that case, what scheme?
                         b"empty" => ContextHandle::AddrSpace {
@@ -1145,11 +2392,132 @@ fn verify_scheme(scheme: KernelSchemes) -> Result<()> {
     }
     Ok(())
 }
+
+/// Return an auxv value only after the wire-format parser has bounded the table.
+fn exec_auxv_value(auxv: &[ExecStackAuxv], key: usize) -> Result<usize> {
+    auxv.iter()
+        .find(|entry| entry.key == key)
+        .map(|entry| entry.value)
+        .ok_or(Error::new(EINVAL))
+}
+
+/// Check that an inherited descriptor is still present in the calling file table
+/// and that its backing scheme reference can still be upgraded.
+fn validate_exec_open_fd(fd: usize, token: &mut CleanLockToken) -> Result<()> {
+    if fd == usize::MAX {
+        return Err(Error::new(EBADF));
+    }
+
+    extract_scheme_number(fd, token).map(|_| ())
+}
+
+/// The thread capability must be a live kernel ProcScheme OpenViaDup handle
+/// for exactly the context selected by current-addrspace-exec.
+fn validate_exec_thread_fd(
+    fd: usize,
+    context: &Arc<ContextLock>,
+    token: &mut CleanLockToken,
+) -> Result<()> {
+    let (scheme, number) = extract_scheme_number(fd, token)?;
+    verify_scheme(scheme)?;
+
+    let handles = HANDLES.read(token.token());
+    match handles.get(&number) {
+        Some(Handle {
+            context: owner,
+            kind: ContextHandle::OpenViaDup,
+        }) if Arc::ptr_eq(owner, context) => Ok(()),
+        _ => Err(Error::new(EBADF)),
+    }
+}
+
+/// The inherited filetable capability must refer to the selected context's
+/// current table, not a stale or staged table from a different exec/fork path.
+fn validate_exec_filetable_fd(
+    fd: usize,
+    context: &Arc<ContextLock>,
+    token: &mut CleanLockToken,
+) -> Result<()> {
+    let (scheme, number) = extract_scheme_number(fd, token)?;
+    verify_scheme(scheme)?;
+
+    let expected_filetable = Arc::clone(&context.read(token.token()).files);
+    let handles = HANDLES.read(token.token());
+    match handles.get(&number) {
+        Some(Handle {
+            context: owner,
+            kind:
+                ContextHandle::Filetable {
+                    filetable,
+                    binary_format: true,
+                    ..
+                },
+        }) if Arc::ptr_eq(owner, context)
+            && filetable
+                .upgrade()
+                .is_some_and(|actual| Arc::ptr_eq(&actual, &expected_filetable)) =>
+        {
+            Ok(())
+        }
+        _ => Err(Error::new(EBADF)),
+    }
+}
+
+/// The process capability must be a live ProcScheme authority or context
+/// handle owned by the process being replaced, not merely an unrelated open FD.
+fn validate_exec_proc_fd(
+    fd: usize,
+    context: &Arc<ContextLock>,
+    token: &mut CleanLockToken,
+) -> Result<()> {
+    let (scheme, number) = extract_scheme_number(fd, token)?;
+    verify_scheme(scheme)?;
+
+    let handles = HANDLES.read(token.token());
+    match handles.get(&number) {
+        Some(Handle {
+            context: owner,
+            kind: ContextHandle::Authority | ContextHandle::OpenViaDup,
+        }) if Arc::ptr_eq(owner, context) => Ok(()),
+        _ => Err(Error::new(EBADF)),
+    }
+}
+
+/// Validate inherited capabilities against the live caller FdTbl and, for
+/// kernel-owned ProcScheme handles, against the exact object in HANDLES.
+fn validate_exec_capability_fds(
+    payload: &[u8],
+    header: &ExecStackHeader,
+    context: &Arc<ContextLock>,
+    token: &mut CleanLockToken,
+) -> Result<()> {
+    let (_, _, _, auxv) = exec_stack_payload_slices(payload, header)?;
+
+    let proc_fd = exec_auxv_value(&auxv, EXEC_AT_REDOX_PROC_FD)?;
+    let thread_fd = exec_auxv_value(&auxv, EXEC_AT_REDOX_THR_FD)?;
+    let namespace_fd = exec_auxv_value(&auxv, EXEC_AT_REDOX_NS_FD)?;
+    let cwd_fd = exec_auxv_value(&auxv, EXEC_AT_REDOX_CWD_FD)?;
+    let filetable_fd = exec_auxv_value(&auxv, EXEC_AT_REDOX_FILETABLE_FD)?;
+
+    // Process, namespace and cwd capabilities may be backed by different schemes.
+    // Their live FileDescription must exist, and its scheme reference must upgrade.
+    validate_exec_proc_fd(proc_fd, context, token)?;
+    if namespace_fd != usize::MAX {
+        validate_exec_open_fd(namespace_fd, token)?;
+    }
+    if cwd_fd != usize::MAX {
+        validate_exec_open_fd(cwd_fd, token)?;
+    }
+
+    validate_exec_thread_fd(thread_fd, context, token)?;
+    validate_exec_filetable_fd(filetable_fd, context, token)
+}
 impl Handle {
     fn fsize(&self) -> Result<u64> {
         match self.kind {
             ContextHandle::Filetable { ref data, .. }
-            | ContextHandle::NewFiletable { ref data, .. } => Ok(data.len() as u64),
+            | ContextHandle::NewFiletable { ref data, .. }
+            | ContextHandle::ExecRollbackStats { ref data } => Ok(data.len() as u64),
             _ => Ok(0),
         }
     }
@@ -1392,6 +2760,161 @@ impl ContextHandle {
 
                 Ok(size_of::<usize>())
             }
+            ContextHandle::CurrentAddrSpaceExecInProgress => Err(Error::new(EBUSY)),
+            ContextHandle::CurrentAddrSpaceExec => {
+                let written = buf.len();
+                let payload = read_exec_stack_payload(buf)?;
+                let header = parse_exec_stack_header(&payload)?;
+
+                validate_exec_capability_fds(&payload, &header, &context, token)?;
+
+                let (hopefully_this_scheme, number) =
+                    extract_scheme_number(header.addrspace_fd, token)?;
+                verify_scheme(hopefully_this_scheme)?;
+
+                let new_addrspace = {
+                    let handles = HANDLES.read(token.token());
+                    match handles.get(&number) {
+                        Some(Handle {
+                            kind: ContextHandle::AddrSpace { addrspace },
+                            context: owner,
+                        }) if Arc::ptr_eq(owner, &context) => Arc::clone(addrspace),
+                        _ => return Err(Error::new(EBADF)),
+                    }
+                };
+
+                // Reserve this handle before doing any address-space work. A
+                // concurrent writer must not build a second stack, and close()
+                // may remove the reservation while mapping is in progress.
+                {
+                    let mut handles = HANDLES.write(token.token());
+                    let selection = handles.get_mut(&id).ok_or(Error::new(EBADF))?;
+                    if !Arc::ptr_eq(&selection.context, &context) {
+                        return Err(Error::new(EBADF));
+                    }
+                    if matches!(&selection.kind, ContextHandle::CurrentAddrSpaceExec) {
+                        selection.kind = ContextHandle::CurrentAddrSpaceExecInProgress;
+                    } else if matches!(
+                        &selection.kind,
+                        ContextHandle::CurrentAddrSpaceExecInProgress
+                    ) {
+                        return Err(Error::new(EBUSY));
+                    } else {
+                        return Err(Error::new(EBADF));
+                    }
+                }
+
+                let mapping = match map_exec_stack(&new_addrspace, &payload, &header, token) {
+                    Ok(mapping) => mapping,
+                    Err(error) => {
+                        restore_exec_handle_reservation(id, &context, token);
+                        return Err(error);
+                    }
+                };
+
+                // The snapshot records live ownership references at the same boundary
+                // exercised by the sibling pthread harness.
+                #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+                println!(
+                    "ARMV7: EXEC STACK READY handle_id={} base={:#x} pages={} context_refs={} addrspace_refs={} free_before={} used_before={}",
+                    id,
+                    mapping.base,
+                    mapping.page_count,
+                    Arc::strong_count(&context),
+                    Arc::strong_count(&new_addrspace),
+                    mapping.free_frames_before,
+                    mapping.used_frames_before,
+                );
+
+                // This test-only rendezvous is deliberately after the address-space
+                // write guard has been released and before HANDLES publication. A second
+                // scheduled worker can now close the exec/destination handle or exercise
+                // the address-space API, making the interleaving deterministic without
+                // sleeps or a busy loop that would starve a single-core scheduler.
+                #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+                if PAUSE_EXEC_BEFORE_PUBLISH.swap(false, AtomicOrdering::AcqRel) {
+                    EXEC_PUBLISH_PAUSED.store(true, AtomicOrdering::Release);
+                    while !RELEASE_EXEC_PUBLISH.load(AtomicOrdering::Acquire) {
+                        context::switch(token);
+                    }
+                    EXEC_PUBLISH_PAUSED.store(false, AtomicOrdering::Release);
+                    RELEASE_EXEC_PUBLISH.store(false, AtomicOrdering::Release);
+                }
+
+                #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+                let fail_publish = FAIL_NEXT_EXEC_PUBLISH.swap(false, AtomicOrdering::AcqRel);
+                #[cfg(not(all(target_arch = "arm", feature = "armv7-forcekill-probe")))]
+                let fail_publish = false;
+                let mut published = false;
+                let mut publish_error = Error::new(EBADF);
+                {
+                    let mut handles = HANDLES.write(token.token());
+
+                    let target_is_live = matches!(
+                        handles.get(&number),
+                        Some(Handle {
+                            kind: ContextHandle::AddrSpace { addrspace },
+                            context: owner,
+                        }) if Arc::ptr_eq(owner, &context)
+                            && Arc::ptr_eq(addrspace, &new_addrspace)
+                    );
+
+                    let exec_is_reserved = matches!(
+                        handles.get(&id),
+                        Some(Handle {
+                            context: owner,
+                            kind: ContextHandle::CurrentAddrSpaceExecInProgress,
+                        }) if Arc::ptr_eq(owner, &context)
+                    );
+
+                    if exec_is_reserved && target_is_live && !fail_publish {
+                        let selection = handles
+                            .get_mut(&id)
+                            .expect("reserved exec handle disappeared");
+                        *selection = Handle {
+                            context: Arc::clone(&context),
+                            kind: ContextHandle::AwaitingAddrSpaceChange {
+                                new: Arc::clone(&new_addrspace),
+                                new_sp: mapping.sp,
+                                new_ip: header.entry,
+                                arg1: None,
+                            },
+                        };
+                        published = true;
+                    } else {
+                        if exec_is_reserved {
+                            let selection = handles
+                                .get_mut(&id)
+                                .expect("reserved exec handle disappeared");
+                            selection.kind = ContextHandle::CurrentAddrSpaceExec;
+                        }
+                        if fail_publish {
+                            publish_error = Error::new(ENOMEM);
+                        }
+                    }
+                }
+
+                if !published {
+                    unmap_exec_stack(&new_addrspace, &mapping, token)?;
+                    let free_after = crate::memory::free_frames();
+                    let used_after = crate::memory::used_frames();
+
+                    if fail_publish {
+                        println!(
+                            "ARMV7: EXEC STACK PUBLISH FAILPOINT CLEAN free_before={} free_after={} used_before={} used_after={} handle_restored=true context_refs={} addrspace_refs={}",
+                            mapping.free_frames_before,
+                            free_after,
+                            mapping.used_frames_before,
+                            used_after,
+                            Arc::strong_count(&context),
+                            Arc::strong_count(&new_addrspace),
+                        );
+                    }
+                    return Err(publish_error);
+                }
+
+                Ok(written)
+            }
             ContextHandle::CurrentAddrSpace => {
                 let mut iter = buf.usizes();
                 let addrspace_fd = iter.next().ok_or(Error::new(EINVAL))??;
@@ -1403,28 +2926,71 @@ impl ContextHandle {
                 verify_scheme(hopefully_this_scheme)?;
 
                 let debug_id = context.read(token.token()).debug_id;
-                let mut handles = HANDLES.write(token.token());
-                let (new_addrspace, source_refs_before) = match handles.get(&number) {
-                    Some(Handle {
-                        kind: ContextHandle::AddrSpace { addrspace },
-                        ..
-                    }) => {
-                        let refs_before = Arc::strong_count(addrspace);
-                        (Arc::clone(addrspace), refs_before)
-                    }
-                    _ => {
-                        #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
-                        println!(
-                            "ARMV7: PROC ADDRSPACE CONFIG INVALID SOURCE REJECTED id={} unchanged=true",
-                            debug_id
-                        );
-                        return Err(Error::new(EBADF));
+                // Snapshot the source AddrSpace without holding HANDLES across
+                // its read lock. The probe below needs a second lock token.
+                let (new_addrspace, _source_refs_before) = {
+                    let handles = HANDLES.read(token.token());
+                    match handles.get(&number) {
+                        Some(Handle {
+                            kind: ContextHandle::AddrSpace { addrspace },
+                            ..
+                        }) => {
+                            let refs_before = Arc::strong_count(addrspace);
+                            (Arc::clone(addrspace), refs_before)
+                        }
+                        _ => {
+                            #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+                            println!(
+                                "ARMV7: PROC ADDRSPACE CONFIG INVALID SOURCE REJECTED id={} unchanged=true",
+                                debug_id
+                            );
+                            return Err(Error::new(EBADF));
+                        }
                     }
                 };
 
+                #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+                {
+                    let page = Page::containing_address(VirtualAddress::new(sp));
+                    let (has_grant, has_pte) = {
+                        let mut lock_token = token.token();
+                        let addrspace = new_addrspace.acquire_read(lock_token.downgrade());
+                        (
+                            addrspace.grants.contains(page).is_some(),
+                            addrspace
+                                .table
+                                .utable
+                                .translate(VirtualAddress::new(sp))
+                                .is_some(),
+                        )
+                    };
+                    let current_matches = AddrSpace::current()
+                        .is_ok_and(|current| Arc::ptr_eq(&current, &new_addrspace));
+                    println!(
+                        "ARMV7: PROC ADDRSPACE SOURCE id={} ptr={:p} current_matches={} sp={:#x} ip={:#x} stack_grant={} stack_pte={}",
+                        debug_id,
+                        Arc::as_ptr(&new_addrspace),
+                        current_matches,
+                        sp,
+                        ip,
+                        has_grant,
+                        has_pte
+                    );
+                }
+
+                // Reacquire the handle table after releasing the AddrSpace read
+                // lock, then revalidate both the target and the source capability.
+                let mut handles = HANDLES.write(token.token());
                 if !matches!(
                     handles.get(&id).map(|handle| &handle.kind),
                     Some(ContextHandle::CurrentAddrSpace)
+                ) {
+                    return Err(Error::new(EBADF));
+                }
+                if !matches!(
+                    handles.get(&number).map(|handle| &handle.kind),
+                    Some(ContextHandle::AddrSpace { addrspace })
+                        if Arc::ptr_eq(addrspace, &new_addrspace)
                 ) {
                     return Err(Error::new(EBADF));
                 }
@@ -1441,7 +3007,7 @@ impl ContextHandle {
                     };
                     println!(
                         "ARMV7: PROC ADDRSPACE CONFIG FAILPOINT CLEAN id={} source_refs_before={} source_refs_after={} handle_unchanged=true",
-                        debug_id, source_refs_before, source_refs_after
+                        debug_id, _source_refs_before, source_refs_after
                     );
                     return Err(Error::new(ENOMEM));
                 }
@@ -1753,6 +3319,7 @@ impl ContextHandle {
             }
 
             ContextHandle::Filetable { data, .. } => read_from(buf, data, offset),
+            ContextHandle::ExecRollbackStats { data } => read_from(buf, data, offset),
             ContextHandle::MmapMinAddr(addrspace) => {
                 let mmap_min = {
                     let mut token = token.token();
@@ -2057,11 +3624,33 @@ fn write_env_regs(
     regs: EnvRegisters,
     token: &mut CleanLockToken,
 ) -> Result<()> {
+    #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+    let requested_tp = regs.tp;
     if context::is_current(&context) {
-        context::current()
-            .write(token.token())
-            .write_current_env_regs(regs)
+        let current_context = context::current();
+        let mut current = current_context.write(token.token());
+        current.write_current_env_regs(regs)?;
+        #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+        {
+            let observed = current
+                .read_current_env_regs()
+                .map_or(usize::MAX, |env| env.tp);
+            let saved = current.read_env_regs().map_or(usize::MAX, |env| env.tp);
+            println!(
+                "ARMV7: PROC ENV TP id={} requested={:#x} observed={:#x} saved={:#x}",
+                current.debug_id, requested_tp, observed, saved
+            );
+        }
+        Ok(())
     } else {
+        #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+        {
+            let debug_id = context.read(token.token()).debug_id;
+            println!(
+                "ARMV7: PROC ENV TP NOT CURRENT id={} requested={:#x}",
+                debug_id, requested_tp
+            );
+        }
         try_stop_context(context, token, |context, _| context.write_env_regs(regs))
     }
 }

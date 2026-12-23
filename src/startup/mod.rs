@@ -170,6 +170,12 @@ pub(crate) struct Bootstrap {
     env: &'static [u8],
 }
 
+impl Bootstrap {
+    pub(crate) fn env(&self) -> &'static [u8] {
+        self.env
+    }
+}
+
 static BOOTSTRAP: spin::Once<Bootstrap> = spin::Once::new();
 pub(crate) static AP_READY: AtomicBool = AtomicBool::new(false);
 static BSP_READY: AtomicBool = AtomicBool::new(false);

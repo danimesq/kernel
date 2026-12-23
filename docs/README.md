@@ -18,6 +18,7 @@ This directory contains the engineering plan for bringing Redox OS to 32-bit ARM
 | [Full Redox OS roadmap](ARMV7-REDOX-OS-PORT-ROADMAP.md) | End-to-end OS port across kernel, Relibc, bootloader, build system, cookbook, initfs, packages, drivers, and console/desktop milestones |
 | [H3 / Orange Pi PC hardware inventory](ARMV7-H3-ORANGEPI-PC-HARDWARE-INVENTORY.md) | Pinned U-Boot H3 bindings, QEMU memory map, UART/CCU/PIO/GIC/timers/MMC/EMAC/USB/TWI resources, Redox implementation status, and staged bring-up gates |
 | [FD transfer and partial-failure audit](FD-TRANSFER-PARTIAL-FAILURE-AUDIT.md) | Continuation checkpoint for Proc lifecycle failpoints, transferred-FD cleanup, scheme rejection paths, and regression-test requirements |
+| [Proc exec-handle lifecycle audit](PROC-EXEC-HANDLE-LIFECYCLE-AUDIT.md) | Lock and Arc ownership map for `current-addrspace-exec`, publication/rollback race hypothesis, deterministic concurrency regression plan, and legacy `current-addrspace` / fork compatibility invariants |
 
 The repository's original [AArch64 port outline](../ARM-AARCH64-PORT-OUTLINE.md) remains a useful architecture-port reference. ARMv7-A is a distinct AArch32 implementation and must not reuse AArch64 register, exception, or page-table code without an explicit compatibility layer.
 
