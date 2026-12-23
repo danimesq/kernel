@@ -69,6 +69,49 @@ fn valid_mask(bank: usize) -> u32 {
     }
 }
 
+fn pending_mask(status: u32, enabled: u32, valid: u32) -> u32 {
+    status & enabled & valid
+}
+
+fn w1c_mask(pending: u32, queued: u32) -> u32 {
+    pending & queued
+}
+
+fn queue_pending(
+    bank: usize,
+    pending: u32,
+    virq_map: &[Option<usize>; 64],
+    trigger_modes: &[u8; 64],
+    level_masked: &mut [bool; 64],
+    dispatch: &mut IrqDispatch,
+) -> (u32, u32) {
+    let mut queued = 0u32;
+    let mut level_mask = 0u32;
+
+    for pin in 0..IRQ_PER_BANK {
+        let bit = 1u32 << pin;
+        if pending & bit == 0 {
+            continue;
+        }
+
+        let hwirq = bank as u32 * IRQ_PER_BANK + pin;
+        let Some(virq) = virq_map[hwirq as usize] else {
+            continue;
+        };
+        if !dispatch.enqueue(virq as u32) {
+            continue;
+        }
+
+        queued |= bit;
+        if matches!(trigger_modes[hwirq as usize], LEVEL_HIGH | LEVEL_LOW) {
+            level_mask |= bit;
+            level_masked[hwirq as usize] = true;
+        }
+    }
+
+    (queued, level_mask)
+}
+
 fn irq_bank_base(bank: usize) -> u32 {
     IRQ_REGS_OFFSET + bank as u32 * IRQ_MEM_SIZE
 }
@@ -170,41 +213,23 @@ impl SunxiPio {
 
         for _ in 0..MAX_DRAIN_PASSES {
             let enabled = read32(self.base, control) & valid;
-            let pending = read32(self.base, status) & enabled & valid;
+            let pending = pending_mask(read32(self.base, status), enabled, valid);
             if pending == 0 {
                 break;
             }
 
-            let mut handled = 0u32;
-            let mut level_mask = 0u32;
-            for pin in 0..IRQ_PER_BANK {
-                let bit = 1u32 << pin;
-                if pending & bit == 0 {
-                    continue;
-                }
-
-                let hwirq = bank as u32 * IRQ_PER_BANK + pin;
-                let Some(virq) = self.virq_map[hwirq as usize] else {
-                    // Do not clear an interrupt that has no descriptor.
-                    continue;
-                };
-                if !dispatch.enqueue(virq as u32) {
-                    // Leave it pending so the asserted parent line retries it.
-                    warn!(
-                        "H3 PIO dispatch queue full: bank={}, EINT{}, VIRQ={}",
-                        bank, pin, virq
-                    );
-                    continue;
-                }
-
-                handled |= bit;
-                if matches!(self.trigger_modes[hwirq as usize], LEVEL_HIGH | LEVEL_LOW) {
-                    level_mask |= bit;
-                    self.level_masked[hwirq as usize] = true;
-                }
-            }
-
+            let (handled, level_mask) = queue_pending(
+                bank,
+                pending,
+                &self.virq_map,
+                &self.trigger_modes,
+                &mut self.level_masked,
+                dispatch,
+            );
             if handled == 0 {
+                // Nothing could be queued; leave every source pending so the
+                // asserted parent line retries after the current root EOI.
+                warn!("H3 PIO dispatch queue full or no descriptor in bank {}", bank);
                 break;
             }
 
@@ -218,7 +243,7 @@ impl SunxiPio {
 
             // W1C only the sources successfully queued. Unrelated bits and
             // queue-overflow sources remain pending for a later pass/entry.
-            write32(self.base, status, handled);
+            write32(self.base, status, w1c_mask(pending, handled));
             unsafe {
                 core::arch::asm!("dsb sy", options(nostack, preserves_flags));
             }
@@ -394,7 +419,11 @@ impl InterruptController for SunxiPio {
 
 #[cfg(test)]
 mod tests {
-    use super::{gpio_to_hwirq, trigger_mode, valid_mask};
+    use super::{
+        gpio_to_hwirq, pending_mask, queue_pending, trigger_mode, valid_mask, w1c_mask,
+        EDGE_RISING, LEVEL_HIGH,
+    };
+    use crate::dtb::irqchip::IrqDispatch;
 
     #[test]
     fn maps_only_h3_main_pio_eint_pins() {
@@ -422,5 +451,112 @@ mod tests {
         assert_eq!(trigger_mode(4), Some(2));
         assert_eq!(trigger_mode(8), Some(3));
         assert_eq!(trigger_mode(5), None);
+    }
+
+    #[test]
+    fn filters_disabled_and_unmapped_pending_bits() {
+        assert_eq!(
+            pending_mask(0b1111, 0b1101, 0b0111),
+            0b0101
+        );
+    }
+
+    #[test]
+    fn queues_multiple_eints_in_pin_order_and_clears_only_queued_bits() {
+        let mut map = [None; 64];
+        map[0] = Some(200);
+        map[5] = Some(205);
+        map[21] = Some(221);
+        let modes = [EDGE_RISING; 64];
+        let mut level_masked = [false; 64];
+        let mut dispatch = IrqDispatch::new();
+        let pending = (1 << 0) | (1 << 5) | (1 << 21);
+
+        let (queued, level) =
+            queue_pending(0, pending, &map, &modes, &mut level_masked, &mut dispatch);
+
+        assert_eq!(queued, pending);
+        assert_eq!(level, 0);
+        assert_eq!(w1c_mask(pending, queued), pending);
+        assert_eq!(dispatch.next(), Some(200));
+        assert_eq!(dispatch.next(), Some(205));
+        assert_eq!(dispatch.next(), Some(221));
+        assert_eq!(dispatch.next(), None);
+    }
+
+    #[test]
+    fn dispatches_bank_one_eints_with_their_global_hwirq_ids() {
+        let mut map = [None; 64];
+        map[32] = Some(232);
+        map[45] = Some(245);
+        let modes = [EDGE_RISING; 64];
+        let mut level_masked = [false; 64];
+        let mut dispatch = IrqDispatch::new();
+        let pending = (1 << 0) | (1 << 13);
+
+        let (queued, _) =
+            queue_pending(1, pending, &map, &modes, &mut level_masked, &mut dispatch);
+
+        assert_eq!(queued, pending);
+        assert_eq!(dispatch.next(), Some(232));
+        assert_eq!(dispatch.next(), Some(245));
+    }
+
+    #[test]
+    fn leaves_unqueued_sources_pending_for_retry() {
+        let mut map = [None; 64];
+        map[0] = Some(200);
+        let modes = [EDGE_RISING; 64];
+        let mut level_masked = [false; 64];
+        let mut dispatch = IrqDispatch::new();
+        for irq in 0..128 {
+            assert!(dispatch.enqueue(irq));
+        }
+
+        let pending = 1;
+        let (queued, _) =
+            queue_pending(0, pending, &map, &modes, &mut level_masked, &mut dispatch);
+
+        assert_eq!(queued, 0);
+        assert_eq!(w1c_mask(pending, queued), 0);
+    }
+
+    #[test]
+    fn observes_new_pending_bits_on_the_next_scan_pass() {
+        let mut map = [None; 64];
+        map[0] = Some(200);
+        map[1] = Some(201);
+        let modes = [EDGE_RISING; 64];
+        let mut level_masked = [false; 64];
+        let mut dispatch = IrqDispatch::new();
+
+        let first = 1 << 0;
+        let second = (1 << 0) | (1 << 1);
+        let (first_queued, _) =
+            queue_pending(0, first, &map, &modes, &mut level_masked, &mut dispatch);
+        let (second_queued, _) =
+            queue_pending(0, second & !first, &map, &modes, &mut level_masked, &mut dispatch);
+
+        assert_eq!(first_queued, first);
+        assert_eq!(second_queued, 1 << 1);
+        assert_eq!(dispatch.next(), Some(200));
+        assert_eq!(dispatch.next(), Some(201));
+    }
+
+    #[test]
+    fn masks_level_sources_until_their_acknowledgement() {
+        let mut map = [None; 64];
+        map[3] = Some(203);
+        let mut modes = [EDGE_RISING; 64];
+        modes[3] = LEVEL_HIGH;
+        let mut level_masked = [false; 64];
+        let mut dispatch = IrqDispatch::new();
+
+        let (queued, level) =
+            queue_pending(0, 1 << 3, &map, &modes, &mut level_masked, &mut dispatch);
+
+        assert_eq!(queued, 1 << 3);
+        assert_eq!(level, 1 << 3);
+        assert!(level_masked[3]);
     }
 }
