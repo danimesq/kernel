@@ -158,7 +158,7 @@ The standalone Relibc bridge and pthread-oriented C harness are present in `dani
 
 This uses two real kernel Contexts rather than claiming the full guest regression runs through `pthread_create`. The Contexts execute userspace instructions independently and synchronize through the kernel scheduler. The standalone C pthread harness remains a compile-only experiment until the separate `new-thread` path is available.
 
-The replacement page originates in an already allocated live grant, so its physical frame cannot alias the stack frame being rolled back. If the existing range-based rollback unmaps that page, the test is expected to fail: the grant check will observe a free range and the global frame counts will show the transferred frame being released. This is an intended regression signal, not a passing result.
+The replacement page originates in an already allocated live grant, so its physical frame cannot alias the original stack frame. The pre-rollback snapshot must contain 16 grants in the stack interval (15 original exec-owned pages plus the replacement). The post-rollback snapshot must contain exactly one grant, the replacement, and the global free/used frame counters must show exactly 15 original stack data frames released. If the cleanup leaves the original grants or removes the replacement, the grant count, mapping identity or frame delta assertions fail.
 
 **The C harness and the feature-gated runtime bridge have passed cross-compilation in earlier checkpoints**, but the exact same-Arc `test-retain` change is being revalidated in the current workflows. Compilation is not runtime execution. The current kernel workflow's `scripts/test-armv7-qemu.sh` remains an isolated entry/FDT/PL011 smoke boot; it does not boot the full Redox userspace and does not execute this pthread harness. No production defect has yet been confirmed, and no production behavior has been changed.
 
@@ -175,7 +175,7 @@ The kernel's post-rollback snapshot contains:
 4. Whether a grant remains at the first stack page, its base, provider-contiguity property, and overlap count.
 5. The current physical frame and whether it matches the original stack frame.
 
-The expected successful preservation assertions are one replacement grant at the original stack base, a physical frame different from the original first stack frame, one overlapping grant, and global frame counters equal to the pre-exec baseline. The count equality is expected because the replacement frame was allocated before that baseline and is transferred, not newly allocated, during the paused interleaving.
+The expected successful selective-cleanup assertions are 16 overlapping grants immediately before rollback, then exactly one replacement grant at the original stack base afterward; the replacement frame differs from the original first stack frame, the destination Arc strong count remains exactly 3, and free/used frame counters change by exactly +15/-15 across cleanup. Comparing the immediate pre/post cleanup counts avoids conflating page-table allocation lifetime with the 15 data frames owned by the exec attempt.
 
 The independent `test-fail-exec-stack-frame-after-one` probe is armed after the publication-race case is cleaned up. The harness expects `ENOMEM` for that partial allocation failure and then issues another exec to prove retry remains possible.
 
