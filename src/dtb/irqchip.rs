@@ -97,6 +97,11 @@ pub trait InterruptController: InterruptHandler {
     ) {
         self.irq_handler(irq, token);
     }
+
+    /// Notify a controller that one of its parent specifiers was attached
+    /// to a concrete parent VIRQ. Multi-line cascades use this to associate
+    /// each physical parent input with the correct local bank.
+    fn irq_parent_connected(&mut self, _parent_interrupt: IrqCell, _parent_virq: usize) {}
 }
 
 /// The host test build exercises FDT graph parsing without an architecture
@@ -654,6 +659,11 @@ impl IrqChipList {
                         .irq_xlate(parent_interrupt)
                         .map_err(|_| irq_graph_error("parent controller rejected child interrupt specifier"))?
                 };
+                self.chips
+                    .get_mut(current_index)
+                    .ok_or_else(|| irq_graph_error("current child controller index is out of range"))?
+                    .ic
+                    .irq_parent_connected(parent_interrupt, virq);
                 let descriptor = irq_desc
                     .get_mut(virq)
                     .ok_or_else(|| irq_graph_error("translated virtual IRQ exceeds descriptor table"))?;
@@ -721,11 +731,15 @@ impl IrqChipCore {
     /// Controller handlers enqueue child VIRQs into a bounded FIFO. This avoids
     /// recursively borrowing the global IRQ_CHIP while a controller is already
     /// mutably borrowed, and permits multiple child controllers on one parent.
-    pub fn trigger_virq(&mut self, virq: u32, token: &mut CleanLockToken) {
+    pub fn trigger_virq(&mut self, virq: u32, token: &mut CleanLockToken) -> bool {
+        let cascaded_root = self
+            .irq_desc
+            .get(virq as usize)
+            .is_some_and(|desc| desc.handler.is_none() && !desc.basic.child_ic_indices.is_empty());
         let mut dispatch = IrqDispatch::new();
         if !dispatch.enqueue(virq) {
             error!("invalid root virtual IRQ {} rejected", virq);
-            return;
+            return false;
         }
 
         while let Some(current_virq) = dispatch.next() {
@@ -766,6 +780,8 @@ impl IrqChipCore {
                 }
             }
         }
+
+        cascaded_root
     }
 
     pub fn init(&mut self, fdt_opt: Option<&Fdt>) -> Result<()> {

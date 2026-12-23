@@ -11,19 +11,25 @@ use crate::{
 pub(crate) fn dispatch() {
     let (raw_iar, hwirq, virq) = irqchip::acknowledge_root();
 
-    let mut token = unsafe { CleanLockToken::new() };
-    let handled = ipi::handle(hwirq, raw_iar)
-        || crate::arch::device::generic_timer::handle(hwirq, raw_iar, &mut token);
-
-    if !handled {
-        if let Some(virq) = virq.filter(|virq| *virq < 1024) {
-            unsafe { IRQ_CHIP.trigger_virq(virq as u32, &mut token) };
-        }
+    if ipi::handle(hwirq, raw_iar) {
+        return;
     }
 
-    // Every acknowledged, non-spurious root interrupt completes exactly once.
-    // Preserve the raw IAR because GICv2 EOIR includes the source CPU field.
-    if hwirq < 1020 {
+    let mut token = unsafe { CleanLockToken::new() };
+    if crate::arch::device::generic_timer::handle(hwirq, raw_iar, &mut token) {
+        return;
+    }
+
+    if let Some(virq) = virq.filter(|virq| *virq < 1024) {
+        let cascaded = unsafe { IRQ_CHIP.trigger_virq(virq as u32, &mut token) };
+        // Cascaded handlers have completed their local W1C/dispatch work, so
+        // the parent GIC line must be EOI'd now. Leaf IRQs retain the existing
+        // userspace/kernel-handler acknowledgement contract.
+        if cascaded && hwirq < 1020 {
+            irqchip::end_root(raw_iar);
+        }
+    } else if hwirq < 1020 {
+        // IDs 1020..1023 are special/spurious GIC values and must not be EOI'd.
         irqchip::end_root(raw_iar);
     }
 }
