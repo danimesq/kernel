@@ -202,7 +202,7 @@ This is direct evidence that the range-based rollback removed the concurrent rep
 
 Production fix: each multi-page mapping may now carry a `MappingOwner` identity in its `GrantInfo`. `Grant::extract` preserves the identity when a grant is split. Exec stack pages share one owner token, and deferred rollback calls `AddrSpaceWrapper::munmap_owned`, which preflights and unmaps only grants whose owner identity matches the exec attempt. Unrelated grants in the requested span are left intact. The fix is architecture-independent; only the rendezvous, failpoints, and stats remain ARMv7 test instrumentation.
 
-The bootloader workflow is being rerun against the fixed kernel commit `629cfffae5a808725280ebb40bf7741f37d6b466`. Acceptance remains pending until QEMU emits the replacement-preserved, frame/Arc-accounting, worker-reaped and retry markers.
+The bootloader workflow is being rerun against the fixed kernel commit `1ad250942fdfa5b9243eada9b5f0b4b73ee5765a`. Acceptance remains pending until QEMU emits the replacement-preserved, frame/Arc-accounting, worker-reaped and retry markers.
 
 ## Compatibility invariants
 
