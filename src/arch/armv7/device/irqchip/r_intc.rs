@@ -114,11 +114,15 @@ impl RIntc {
         let hwirq = self
             .nmi_parent_hwirq
             .ok_or_else(|| Error::new(EINVAL))?;
-        if enabled {
+        let result = if enabled {
             super::gic::enable_local_irq(hwirq)
         } else {
             super::gic::disable_local_irq(hwirq)
+        };
+        if result.is_ok() {
+            dsb();
         }
+        result
     }
 }
 
