@@ -147,15 +147,16 @@ The parent source already contains feature-gated ARMv7 probes:
 
 The partial-frame failpoint is scoped to stack data-frame allocation; page-table allocation uses the address-space mapper's separate allocator. The in-progress marker probes the handle state but is not, by itself, a real concurrent execution test.
 
-The paired userspace harness is now present in `danimesq/relibc#4` on branch `audit/exec-stack-rollback-harness-20261222`. Its current design:
+The standalone Relibc bridge and pthread-oriented C harness are present in `danimesq/relibc#4` on branch `audit/exec-stack-rollback-harness-20261222`; they are cross-compile coverage, not the full guest runtime test. The full guest regression is wired into `danimesq/bootloader#5` on branch `armv7/exec-stack-rollback-qemu-20261222`. It boots the production ARMv7 loader, RedoxFS, the real kernel and userspace on QEMU Cortex-A7 and uses two real scheduler-managed kernel Contexts:
 
-- The main pthread calls `execve("/bin/true")` with independent publication-failure and partial-frame failpoints.
-- A real sibling pthread waits at the scheduler-cooperative rendezvous using its own TCB thread capability.
-- `fexec_impl` publishes the exact in-flight destination descriptor to a feature-gated bridge.
-- The sibling retains the exact same `AddrSpaceWrapper` Arc using the kernel-only `test-retain` ProcScheme dup selector. This is important: the ordinary `empty` selector creates a new address space, and an empty dup payload is not a same-object duplicate.
-- The sibling unmaps the 1 MiB stack span through `ADDRSPACE_OP_MUNMAP`, then transfers a preallocated, dirtied page from the live source address space into the vacated stack base through `ADDRSPACE_OP_TRANSFER`.
-- It releases the first worker. The forced publication failure enters production rollback.
-- The harness checks with `MAP_FIXED_NOREPLACE` whether the transferred page survives, reads the kernel snapshot of grants/frame counts/Arc references, removes its replacement grant, and then tests the independent partial-frame failure and retry.
+- Context A builds the real `current-addrspace-exec` request and pauses after stack mapping.
+- Context B shares A's filetable and source address space, waits at the kernel rendezvous, and obtains a test-only second handle to the same destination `Arc<AddrSpaceWrapper>` through `test-retain`.
+- B unmaps the complete stack range, transfers a preallocated and dirtied source grant into the original stack base via `ADDRSPACE_OP_TRANSFER`, then releases A.
+- A resumes into the forced publication failure and the unchanged production rollback path.
+- A reads the kernel snapshot and asserts grant presence/base, provider type, source-vs-original frame identity, overlap count, Arc strong count, and free/used frame counter equality. It also uses `MAP_FIXED_NOREPLACE` to verify the replacement page is still occupied.
+- A removes the replacement, ForceKills/reaps B, and continues the independent partial-frame failure, collision, and retry tests.
+
+This uses two real kernel Contexts rather than claiming the full guest regression runs through `pthread_create`. The Contexts execute userspace instructions independently and synchronize through the kernel scheduler. The standalone C pthread harness remains a compile-only experiment until the separate `new-thread` path is available.
 
 The replacement page originates in an already allocated live grant, so its physical frame cannot alias the stack frame being rolled back. If the existing range-based rollback unmaps that page, the test is expected to fail: the grant check will observe a free range and the global frame counts will show the transferred frame being released. This is an intended regression signal, not a passing result.
 
@@ -184,6 +185,14 @@ The independent `test-fail-exec-stack-frame-after-one` probe is armed after the 
 - The formatting differences from that run have been corrected in this branch. A new run was triggered after the changes, and a further run is in progress after adding the exact same-Arc `test-retain` path.
 - Relibc harness compile run `51205167545` passed the feature-gated bridge compile, AArch32 C harness syntax compile, and non-ARM skip-path compile. This run predates the `test-retain` correction. The current branch version is under revalidation.
 - The latest kernel/Relibc workflows must be checked again before claiming any new pass. No workflow currently demonstrates execution of the pthread harness inside a booted Redox system.
+
+## Full guest QEMU integration
+
+The full-system fixture is under bootloader PR #5. The workflow checks out the exact probe-enabled kernel commit and boots the production ARMv7 loader plus RedoxFS/userspace on QEMU Cortex-A7. Its userspace assembly creates a second kernel Context sharing the active source address space and filetable. The worker waits at the exec writer's post-map/pre-publication rendezvous, retains the exact inactive target Arc via the gated `test-retain` selector, unmaps the stack span, and transfers an already-allocated source page into its base. This gives a legal, deterministic remap between the mapping lock release and the rollback lock reacquisition.
+
+The baseline for frame assertions is captured after the replacement source page was allocated and dirtied, but before stack allocation. Therefore a preserved replacement should leave free/used counters equal to that baseline after rollback. The prior full-kernel guest run `51140387202` demonstrated that ordinary stack publication rollback without a replacement returns `free_before=85088/free_after=85088` and `used_before=668/used_after=668`; this is a baseline for interpreting the new one-frame delta.
+
+The new guest QEMU run is still pending. No production behavior has been changed and no regression result is claimed until the updated fixture reaches the new serial assertions.
 
 ## Compatibility invariants
 
