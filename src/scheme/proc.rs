@@ -223,7 +223,10 @@ static EXEC_PUBLISH_ABORTED: AtomicBool = AtomicBool::new(false);
 #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
 static EXEC_ROLLBACK_STATS_READY: AtomicBool = AtomicBool::new(false);
 #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
-static EXEC_ROLLBACK_STATS: [AtomicUsize; 12] = [
+static EXEC_ROLLBACK_STATS: [AtomicUsize; 15] = [
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
     AtomicUsize::new(0),
     AtomicUsize::new(0),
     AtomicUsize::new(0),
@@ -1117,6 +1120,14 @@ fn exec_stack_rollback_probe(
     let addrspace_refs = Arc::strong_count(addrspace);
     let free_frames = crate::memory::free_frames();
     let used_frames = crate::memory::used_frames();
+
+    if phase == "BEFORE" {
+        // The guest replaces only the first page; the remaining 15 exec-owned
+        // pages must be removed by the owner-scoped rollback.
+        EXEC_ROLLBACK_STATS[12].store(free_frames, AtomicOrdering::Release);
+        EXEC_ROLLBACK_STATS[13].store(used_frames, AtomicOrdering::Release);
+        EXEC_ROLLBACK_STATS[14].store(overlapping_grants, AtomicOrdering::Release);
+    }
 
     if phase == "AFTER" {
         let values = [
