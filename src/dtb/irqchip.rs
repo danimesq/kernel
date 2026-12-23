@@ -62,6 +62,15 @@ pub enum IrqCell {
     L3(u32, u32, u32),
 }
 
+fn parse_irq_cell(irq_data: &[u32]) -> Result<IrqCell, Error> {
+    match irq_data.len() {
+        1 => Ok(IrqCell::L1(irq_data[0])),
+        2 => Ok(IrqCell::L2(irq_data[0], irq_data[1])),
+        3 => Ok(IrqCell::L3(irq_data[0], irq_data[1], irq_data[2])),
+        _ => Err(Error::new(EINVAL)),
+    }
+}
+
 pub trait InterruptController: InterruptHandler {
     fn irq_init(
         &mut self,
@@ -711,23 +720,26 @@ impl IrqChipCore {
         self.irq_chip_list.chips[ic_idx].ic.irq_to_virq(hwirq)
     }
 
-    pub fn irq_xlate(&mut self, ic_idx: usize, irq_data: &[u32]) -> Result<usize, Error> {
-        let irq_data = match irq_data.len() {
-            1 => IrqCell::L1(irq_data[0]),
-            2 => IrqCell::L2(irq_data[0], irq_data[1]),
-            3 => IrqCell::L3(irq_data[0], irq_data[1], irq_data[2]),
-            _ => return Err(Error::new(EINVAL)),
-        };
-        let controller = self
-            .irq_chip_list
+    pub fn irq_xlate(&self, ic_idx: usize, irq_data: &[u32]) -> Result<usize, Error> {
+        let irq_data = parse_irq_cell(irq_data)?;
+        self.irq_chip_list
+            .chips
+            .get(ic_idx)
+            .ok_or_else(|| Error::new(EINVAL))?
+            .ic
+            .irq_xlate(irq_data)
+    }
+
+    /// Program the trigger type for a translated device IRQ before reserving it.
+    pub fn irq_configure(&mut self, ic_idx: usize, irq_data: &[u32]) -> Result<(), Error> {
+        let irq_data = parse_irq_cell(irq_data)?;
+        self.irq_chip_list
             .chips
             .get_mut(ic_idx)
-            .ok_or_else(|| Error::new(EINVAL))?;
-        controller
+            .ok_or_else(|| Error::new(EINVAL))?
             .ic
             .irq_configure(irq_data)
-            .map_err(|_| Error::new(EINVAL))?;
-        controller.ic.irq_xlate(irq_data)
+            .map_err(|_| Error::new(EINVAL))
     }
 
     /// Dispatch one root VIRQ and iteratively drain every cascaded target.
