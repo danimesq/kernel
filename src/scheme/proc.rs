@@ -1079,7 +1079,7 @@ fn exec_stack_rollback_probe(
     let mut lock_token = token.token();
     let guard = addrspace.acquire_read(lock_token.downgrade());
 
-    let (grant_present, grant_base, exec_owned) =
+    let (grant_present, grant_base, phys_contiguous_grant) =
         if let Some((base, info)) = guard.grants.contains(first_page) {
             (
                 true,
@@ -1116,7 +1116,7 @@ fn exec_stack_rollback_probe(
             addrspace_refs,
             grant_present as usize,
             grant_base,
-            exec_owned as usize,
+            phys_contiguous_grant as usize,
             origin_frame_matches as usize,
             overlapping_grants,
             current_frame,
@@ -1128,16 +1128,16 @@ fn exec_stack_rollback_probe(
     }
 
     println!(
-        "ARMV7: EXEC STACK ROLLBACK {phase} base={:#x} pages={} grant_present={} grant_base={:#x} exec_owned={} origin_frame={:#x} current_frame={:#x} origin_frame_matches={} changed_mapping={} overlapping_grants={} addrspace_refs={} free_frames={} used_frames={}",
+        "ARMV7: EXEC STACK ROLLBACK {phase} base={:#x} pages={} grant_present={} grant_base={:#x} phys_contiguous_grant={} origin_frame={:#x} current_frame={:#x} origin_frame_matches={} changed_mapping={} overlapping_grants={} addrspace_refs={} free_frames={} used_frames={}",
         mapping.base,
         mapping.page_count,
         grant_present,
         grant_base,
-        exec_owned,
+        phys_contiguous_grant,
         mapping.origin_first_frame,
         current_frame,
         origin_frame_matches,
-        grant_present && (!exec_owned || !origin_frame_matches),
+        grant_present && (!phys_contiguous_grant || !origin_frame_matches),
         overlapping_grants,
         addrspace_refs,
         free_frames,
