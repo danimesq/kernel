@@ -202,7 +202,17 @@ This is direct evidence that the range-based rollback removed the concurrent rep
 
 Production fix: each multi-page mapping may now carry a `MappingOwner` identity in its `GrantInfo`. `Grant::extract` preserves the identity when a grant is split. Exec stack pages share one owner token, and deferred rollback calls `AddrSpaceWrapper::munmap_owned`, which preflights and unmaps only grants whose owner identity matches the exec attempt. Unrelated grants in the requested span are left intact. The fix is architecture-independent; only the rendezvous, failpoints, and stats remain ARMv7 test instrumentation.
 
-The bootloader workflow is being rerun against the fixed kernel commit `1ad250942fdfa5b9243eada9b5f0b4b73ee5765a`. Acceptance remains pending until QEMU emits the replacement-preserved, frame/Arc-accounting, worker-reaped and retry markers.
+The kernel's complete AArch32 workflow `51210716788` completed successfully, including formatting, harness/runtime cross-checks, host ownership/UserScheme tests, full ARMv7 kernel check, feature-gated probe compile, ELF link/metadata, QEMU smoke and final enforcement.
+
+The full guest QEMU workflow `51210734628` booted the production ARMv7 loader, kernel, Relibc/CRT0 and RedoxFS. Its interleaving reached both rollback snapshots and showed the ownership-scoped fix behaving as intended:
+
+- Before cleanup: 16 overlapping grants, destination Arc refs 3, free/used frames 19022/961. The replacement at `0x7ffe0000` had a different frame from the original exec stack.
+- After cleanup: exactly one overlapping grant remained at `0x7ffe0000`, Arc refs remained 3, free/used frames were 19037/946.
+- Delta: exactly 15 original exec-stack data frames were returned, and the replacement grant/frame survived.
+
+The QEMU job nevertheless failed because the assembly harness emitted `EXEC STACK REPLACEMENT ROLLBACK REGRESSION FAILED` before the success markers. The logged kernel state is consistent with the expected selective rollback, so this is currently an unresolved guest assertion or stats-read/layout mismatch, not evidence that the production fix removed the replacement.
+
+Bootloader commit `f83a9bddcc5817ab6397f58411f800fa388dc5ac` adds serial checkpoints after the snapshot read and each assertion. Workflow `51225261283` is queued to identify the exact failing comparison. Do not claim the full guest regression green until that run emits all success markers and completes the retry/cleanup checks.
 
 ## Compatibility invariants
 
