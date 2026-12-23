@@ -74,7 +74,7 @@ impl Bcm2835ArmInterruptController {
             return Err(Error::new(EINVAL));
         }
     }
-    unsafe fn parse_inner(fdt: &Fdt, node: &FdtNode) -> Result<(usize, usize, Option<usize>)> {
+    unsafe fn parse_inner<'a>(fdt: &Fdt<'a>, node: &FdtNode<'a>) -> Result<(usize, usize, Option<usize>)> {
         unsafe {
             //assert address_cells == 0x1, size_cells == 0x1
             let mem = node
