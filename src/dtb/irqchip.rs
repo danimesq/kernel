@@ -762,6 +762,9 @@ impl IrqChipCore {
     pub fn init(&mut self, fdt_opt: Option<&Fdt>) -> Result<()> {
         for (i, desc) in self.irq_desc.iter_mut().enumerate() {
             desc.basic.idx = i;
+            // The device tree can be reinitialized; do not retain stale
+            // cascade links from a previous controller graph.
+            desc.basic.child_ic_indices.clear();
         }
         if let Some(fdt) = fdt_opt {
             let fallible_fdt = crate::dtb::fallible_global_dtb()
