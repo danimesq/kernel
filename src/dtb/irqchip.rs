@@ -927,7 +927,7 @@ mod tests {
             .collect()
     }
 
-    fn h3_irq_fixture(root_parent: u32) -> TestNode {
+    fn h3_irq_fixture(root_parent: u32, h3_linux_parent_overrides: bool) -> TestNode {
         let mut root = TestNode::new("");
         root.cell("interrupt-parent", root_parent);
 
@@ -954,24 +954,29 @@ mod tests {
         pio.marker("interrupt-controller");
         pio.cell("phandle", 0x0A);
         pio.cell("#interrupt-cells", 3);
-        // The real H3 PIO controller inherits the root-level GIC provider.
+        if h3_linux_parent_overrides {
+            // Current Linux DTS routes main PIO through the RTC-domain R_INTC.
+            pio.cell("interrupt-parent", 0x66);
+        }
         pio.cells("interrupts", &[0, 11, 4]);
 
-        let mut local_irq_client = TestNode::new("irq-client@0");
-        // A node-local provider must override the root-level GIC default.
-        // This synthetic client exercises the R_INTC domain without claiming
-        // that the H3 main PIO controller is parented by R_INTC.
-        local_irq_client.cell("interrupt-parent", 0x66);
-        local_irq_client.cells("interrupts", &[0, 2, 4]);
+        let mut r_pio = TestNode::new("pinctrl@1f02c00");
+        r_pio.string("compatible", "allwinner,sun8i-h3-r-pinctrl");
+        r_pio.marker("interrupt-controller");
+        r_pio.cell("phandle", 0x67);
+        r_pio.cell("#interrupt-cells", 3);
+        if h3_linux_parent_overrides {
+            r_pio.cell("interrupt-parent", 0x66);
+        }
+        r_pio.cells("interrupts", &[0, 45, 4]);
 
         let mut timer = TestNode::new("timer");
         timer.string("compatible", "arm,armv7-timer");
         // No local property: the root-level provider must be inherited.
         timer.cells("interrupts", &[1, 14, 4]);
 
-        soc.children
-            .extend([r_intc, pio, local_irq_client, timer]);
-        root.children.extend([gic, soc]);
+        soc.children.extend([r_intc, pio, r_pio]);
+        root.children.extend([gic, timer, soc]);
         root
     }
 
@@ -986,63 +991,88 @@ mod tests {
     }
 
     #[test]
-    fn resolves_root_default_and_node_local_interrupt_parent_override() {
-        let words = build_dtb(&h3_irq_fixture(1));
-        let fdt = FallibleFdt::new_fallible(&words).expect("valid synthetic H3 FDT");
-        let nodes = collect_nodes(&fdt).expect("collect synthetic FDT nodes");
+    fn resolves_h3_linux_local_parents_and_u_boot_inherited_defaults() {
+        // The current Linux H3 DTS routes the main and RTC-domain PIO
+        // interrupt controllers through R_INTC, while R_INTC itself inherits
+        // the root GIC provider.
+        let linux_words = build_dtb(&h3_irq_fixture(1, true));
+        let linux_fdt =
+            FallibleFdt::new_fallible(&linux_words).expect("valid synthetic Linux H3 FDT");
+        let linux_nodes = collect_nodes(&linux_fdt).expect("collect Linux H3 FDT nodes");
 
-        let timer_index = node_index(&nodes, "timer");
+        let timer_index = node_index(&linux_nodes, "timer");
         let timer_parent =
-            inherited_interrupt_parent(&nodes, timer_index).expect("root GIC default");
+            inherited_interrupt_parent(&linux_nodes, timer_index).expect("root GIC default");
         assert_eq!(
             timer_parent.name().unwrap().name,
             "interrupt-controller@1c81000"
         );
 
-        let r_intc_index = node_index(&nodes, "interrupt-controller@1f00c00");
-        let r_intc_parent =
-            inherited_interrupt_parent(&nodes, r_intc_index).expect("R_INTC root GIC default");
+        let r_intc_index = node_index(&linux_nodes, "interrupt-controller@1f00c00");
+        let r_intc_parent = inherited_interrupt_parent(&linux_nodes, r_intc_index)
+            .expect("R_INTC inherits the root GIC provider");
         assert_eq!(
             r_intc_parent.name().unwrap().name,
             "interrupt-controller@1c81000"
         );
 
-        let pio_index = node_index(&nodes, "pinctrl@1c20800");
+        let pio_index = node_index(&linux_nodes, "pinctrl@1c20800");
         let pio_parent =
-            inherited_interrupt_parent(&nodes, pio_index).expect("H3 PIO root GIC default");
+            inherited_interrupt_parent(&linux_nodes, pio_index).expect("main PIO local R_INTC");
         assert_eq!(
             pio_parent.name().unwrap().name,
-            "interrupt-controller@1c81000"
+            "interrupt-controller@1f00c00"
         );
         let pio_connections =
-            parse_controller_connections(&nodes, pio_index).expect("valid PIO parent edge");
+            parse_controller_connections(&linux_nodes, pio_index).expect("main PIO parent edge");
         assert_eq!(pio_connections.len(), 1);
-        assert_eq!(pio_connections[0].parent_phandle.as_u32(), 1);
+        assert_eq!(pio_connections[0].parent_phandle.as_u32(), 0x66);
         assert_eq!(
             pio_connections[0].parent_interrupt,
             Some(super::IrqCell::L3(0, 11, 4))
         );
 
-        let client_index = node_index(&nodes, "irq-client@0");
-        let client_parent = inherited_interrupt_parent(&nodes, client_index)
-            .expect("node-local R_INTC override");
+        let r_pio_index = node_index(&linux_nodes, "pinctrl@1f02c00");
+        let r_pio_parent =
+            inherited_interrupt_parent(&linux_nodes, r_pio_index).expect("R_PIO local R_INTC");
         assert_eq!(
-            client_parent.name().unwrap().name,
+            r_pio_parent.name().unwrap().name,
             "interrupt-controller@1f00c00"
         );
-        let client_connections = parse_controller_connections(&nodes, client_index)
-            .expect("valid node-local R_INTC edge");
-        assert_eq!(client_connections.len(), 1);
-        assert_eq!(client_connections[0].parent_phandle.as_u32(), 0x66);
+        let r_pio_connections = parse_controller_connections(&linux_nodes, r_pio_index)
+            .expect("R_PIO parent edge");
+        assert_eq!(r_pio_connections.len(), 1);
+        assert_eq!(r_pio_connections[0].parent_phandle.as_u32(), 0x66);
         assert_eq!(
-            client_connections[0].parent_interrupt,
-            Some(super::IrqCell::L3(0, 2, 4))
+            r_pio_connections[0].parent_interrupt,
+            Some(super::IrqCell::L3(0, 45, 4))
         );
+
+        // The pinned U-Boot DTB used by the QEMU boot path omits those local
+        // overrides, so both PIO controllers inherit the root GIC default.
+        let u_boot_words = build_dtb(&h3_irq_fixture(1, false));
+        let u_boot_fdt =
+            FallibleFdt::new_fallible(&u_boot_words).expect("valid synthetic U-Boot H3 FDT");
+        let u_boot_nodes = collect_nodes(&u_boot_fdt).expect("collect U-Boot H3 FDT nodes");
+
+        for name in ["pinctrl@1c20800", "pinctrl@1f02c00"] {
+            let index = node_index(&u_boot_nodes, name);
+            let parent = inherited_interrupt_parent(&u_boot_nodes, index)
+                .expect("PIO inherits root GIC provider when no local override exists");
+            assert_eq!(
+                parent.name().unwrap().name,
+                "interrupt-controller@1c81000"
+            );
+            let connections =
+                parse_controller_connections(&u_boot_nodes, index).expect("PIO GIC edge");
+            assert_eq!(connections.len(), 1);
+            assert_eq!(connections[0].parent_phandle.as_u32(), 1);
+        }
     }
 
     #[test]
     fn gic_maintenance_ppi_does_not_create_a_self_parent_edge() {
-        let words = build_dtb(&h3_irq_fixture(1));
+        let words = build_dtb(&h3_irq_fixture(1, true));
         let fdt = FallibleFdt::new_fallible(&words).expect("valid synthetic H3 FDT");
         let nodes = collect_nodes(&fdt).expect("collect synthetic FDT nodes");
         let gic_index = node_index(&nodes, "interrupt-controller@1c81000");
@@ -1057,7 +1087,7 @@ mod tests {
 
     #[test]
     fn rejects_unresolved_inherited_interrupt_phandle() {
-        let words = build_dtb(&h3_irq_fixture(0xDEAD_BEEF));
+        let words = build_dtb(&h3_irq_fixture(0xDEAD_BEEF, true));
         let fdt = FallibleFdt::new_fallible(&words).expect("valid synthetic H3 FDT");
         let nodes = collect_nodes(&fdt).expect("collect synthetic FDT nodes");
         let timer_index = node_index(&nodes, "timer");
