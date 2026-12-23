@@ -83,7 +83,7 @@ pub unsafe fn init(fdt: &Fdt<'_>) {
     };
     let config = TIMER.call_once(|| config);
     info!(
-        "ARM architected physical timer: {} Hz, HW IRQ {}, virtual IRQ {}",
+        "ARMV7: ARCHITECTED TIMER PPI14 READY frequency={}Hz GIC_HW_IRQ={} VIRQ={}",
         frequency, config.hwirq, config.virq
     );
 
