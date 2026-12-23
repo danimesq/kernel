@@ -369,6 +369,9 @@ impl InterruptController for GicV2 {
     fn irq_configure(&mut self, irq_data: IrqCell) -> Result<()> {
         let (hwirq, flags) = match irq_data {
             IrqCell::L3(0, irq, flags) => (irq.checked_add(32), flags),
+            // PPIs are level-sensitive in the H3 timer/CPU interrupt paths;
+            // their local configuration remains at the GIC reset default.
+            IrqCell::L3(1, _, flags) if matches!(flags & 0xF, 4 | 8) => return Ok(()),
             _ => return Err(Error::new(EINVAL)),
         };
         let hwirq = hwirq.ok_or_else(|| Error::new(EINVAL))?;
