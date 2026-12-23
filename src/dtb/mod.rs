@@ -1,4 +1,4 @@
-#[cfg(dtb)]
+#[cfg(any(dtb, test))]
 pub mod irqchip;
 pub mod serial;
 
