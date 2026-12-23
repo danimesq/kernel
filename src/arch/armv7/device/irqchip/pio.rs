@@ -1,0 +1,427 @@
+//! Allwinner H3 main PIO external-interrupt controller.
+ 
+ use core::ptr::{read_volatile, write_volatile};
+ 
+ use crate::{
+     dtb::{
+         irqchip::{
+             InterruptController, InterruptHandler, IrqCell, IrqDesc, IrqDispatch,
+         },
+         translate_mmio_address, Fdt, FdtNode,
+     },
+     sync::CleanLockToken,
+ };
+ use syscall::{error::{Error, EINVAL}, Result};
+ 
+ const IRQ_REGS_OFFSET: u32 = 0x200;
+ const IRQ_CFG_REG_OFFSET: u32 = 0x00;
+ const IRQ_CTRL_REG_OFFSET: u32 = 0x10;
+ const IRQ_STATUS_REG_OFFSET: u32 = 0x14;
+ const IRQ_MEM_SIZE: u32 = 0x20;
+ const IRQ_CFG_BITS: u32 = 4;
+ const IRQ_CFG_PER_REG: u32 = 8;
+ const IRQ_PER_BANK: u32 = 32;
+ const MAX_DRAIN_PASSES: usize = 8;
+ 
+ const EDGE_RISING: u8 = 0;
+ const EDGE_FALLING: u8 = 1;
+ const LEVEL_HIGH: u8 = 2;
+ const LEVEL_LOW: u8 = 3;
+ const EDGE_BOTH: u8 = 4;
+ 
+ const MAIN_BANK0_MASK: u32 = (1 << 22) - 1;
+ const MAIN_BANK1_MASK: u32 = (1 << 14) - 1;
+ 
+ fn read32(base: usize, offset: u32) -> u32 {
+     unsafe { read_volatile((base + offset as usize) as *const u32) }
+ }
+ 
+ fn write32(base: usize, offset: u32, value: u32) {
+     unsafe { write_volatile((base + offset as usize) as *mut u32, value) }
+ }
+ 
+ fn gpio_to_hwirq(gpio_bank: u32, pin: u32) -> Option<u32> {
+     match gpio_bank {
+         // PA0..PA21 are EINT bank 0.
+         0 if pin < 22 => Some(pin),
+         // PG0..PG13 are EINT bank 1.
+         6 if pin < 14 => Some(IRQ_PER_BANK + pin),
+         _ => None,
+     }
+ }
+ 
+ fn trigger_mode(flags: u32) -> Option<u8> {
+     match flags & 0xF {
+         1 => Some(EDGE_RISING),
+         2 => Some(EDGE_FALLING),
+         3 => Some(EDGE_BOTH),
+         4 => Some(LEVEL_HIGH),
+         8 => Some(LEVEL_LOW),
+         _ => None,
+     }
+ }
+ 
+ fn valid_mask(bank: usize) -> u32 {
+     match bank {
+         0 => MAIN_BANK0_MASK,
+         1 => MAIN_BANK1_MASK,
+         _ => 0,
+     }
+ }
+ 
+ fn irq_bank_base(bank: usize) -> u32 {
+     IRQ_REGS_OFFSET + bank as u32 * IRQ_MEM_SIZE
+ }
+ 
+ fn config_offset(bank: usize, pin: u32) -> (u32, u32) {
+     let offset = irq_bank_base(bank) + IRQ_CFG_REG_OFFSET + (pin / IRQ_CFG_PER_REG) * 4;
+     let shift = (pin % IRQ_CFG_PER_REG) * IRQ_CFG_BITS;
+     (offset, shift)
+ }
+ 
+ fn control_offset(bank: usize) -> u32 {
+     irq_bank_base(bank) + IRQ_CTRL_REG_OFFSET
+ }
+ 
+ fn status_offset(bank: usize) -> u32 {
+     irq_bank_base(bank) + IRQ_STATUS_REG_OFFSET
+ }
+ 
+ fn parse(fdt: &Fdt<'_>) -> Result<(usize, usize)> {
+     let node = fdt
+         .all_nodes()
+         .find_map(|(_, node)| {
+             let compatible = crate::dtb::raw_property_value(&node, "compatible")?;
+             (compatible.last() == Some(&0)
+                 && compatible
+                     .split(|byte| *byte == 0)
+                     .any(|entry| entry == b"allwinner,sun8i-h3-pinctrl"))
+             .then_some(node)
+         })
+         .ok_or_else(|| Error::new(EINVAL))?;
+ 
+     let registers = node
+         .fallible()
+         .reg()
+         .map_err(|_| Error::new(EINVAL))?
+         .ok_or_else(|| Error::new(EINVAL))?;
+     let region = registers
+         .iter::<usize, usize>()
+         .next()
+         .and_then(|entry| entry.ok())
+         .ok_or_else(|| Error::new(EINVAL))?;
+     let required = (IRQ_REGS_OFFSET
+         + IRQ_MEM_SIZE
+         + IRQ_STATUS_REG_OFFSET
+         + 4) as usize;
+     if region.len < required {
+         return Err(Error::new(EINVAL));
+     }
+     let address = translate_mmio_address(fdt, &node, &region)
+         .and_then(|address| crate::PHYS_OFFSET.checked_add(address))
+         .ok_or_else(|| Error::new(EINVAL))?;
+     Ok((address, region.len))
+ }
+ 
+ pub struct SunxiPio {
+     base: usize,
+     size: usize,
+     virq_map: [Option<usize>; 64],
+     parent_virqs: [Option<usize>; 2],
+     trigger_modes: [u8; 64],
+     level_masked: [bool; 64],
+ }
+ 
+ impl SunxiPio {
+     pub const fn new() -> Self {
+         Self {
+             base: 0,
+             size: 0,
+             virq_map: [None; 64],
+             parent_virqs: [None; 2],
+             trigger_modes: [EDGE_RISING; 64],
+             level_masked: [false; 64],
+         }
+     }
+ 
+     fn set_config(&mut self, hwirq: u32, mode: u8) -> Result<()> {
+         if self.base == 0 || hwirq >= 64 || self.virq_map[hwirq as usize].is_none() {
+             return Err(Error::new(EINVAL));
+         }
+         let bank = (hwirq / IRQ_PER_BANK) as usize;
+         let pin = hwirq % IRQ_PER_BANK;
+         let (offset, shift) = config_offset(bank, pin);
+         let mut value = read32(self.base, offset);
+         value &= !(0xF << shift);
+         value |= u32::from(mode) << shift;
+         write32(self.base, offset, value);
+         self.trigger_modes[hwirq as usize] = mode;
+         Ok(())
+     }
+ 
+     fn dispatch_bank(&mut self, bank: usize, dispatch: &mut IrqDispatch) {
+         if self.base == 0 || bank >= 2 {
+             return;
+         }
+ 
+         let valid = valid_mask(bank);
+         let control = control_offset(bank);
+         let status = status_offset(bank);
+ 
+         for _ in 0..MAX_DRAIN_PASSES {
+             let enabled = read32(self.base, control) & valid;
+             let pending = read32(self.base, status) & enabled & valid;
+             if pending == 0 {
+                 break;
+             }
+ 
+             let mut handled = 0u32;
+             let mut level_mask = 0u32;
+             for pin in 0..IRQ_PER_BANK {
+                 let bit = 1u32 << pin;
+                 if pending & bit == 0 {
+                     continue;
+                 }
+ 
+                 let hwirq = bank as u32 * IRQ_PER_BANK + pin;
+                 let Some(virq) = self.virq_map[hwirq as usize] else {
+                     // Do not clear an interrupt that has no descriptor.
+                     continue;
+                 };
+                 if !dispatch.enqueue(virq as u32) {
+                     // Leave it pending so the asserted parent line retries it.
+                     warn!(
+                         "H3 PIO dispatch queue full: bank={}, EINT{}, VIRQ={}",
+                         bank, pin, virq
+                     );
+                     continue;
+                 }
+ 
+                 handled |= bit;
+                 if matches!(self.trigger_modes[hwirq as usize], LEVEL_HIGH | LEVEL_LOW) {
+                     level_mask |= bit;
+                     self.level_masked[hwirq as usize] = true;
+                 }
+             }
+ 
+             if handled == 0 {
+                 break;
+             }
+ 
+             // Mask level-triggered sources until their consumer acknowledges
+             // the VIRQ. This prevents a still-asserted level from spinning the
+             // parent GIC while the event is being delivered.
+             if level_mask != 0 {
+                 let current = read32(self.base, control);
+                 write32(self.base, control, current & !level_mask);
+             }
+ 
+             // W1C only the sources successfully queued. Unrelated bits and
+             // queue-overflow sources remain pending for a later pass/entry.
+             write32(self.base, status, handled);
+             unsafe {
+                 core::arch::asm!("dsb sy", options(nostack, preserves_flags));
+             }
+         }
+     }
+ }
+ 
+ impl InterruptHandler for SunxiPio {
+     fn irq_handler(&mut self, _irq: u32, _token: &mut CleanLockToken) {
+         // Cascaded dispatch uses irq_handler_with_dispatch below.
+     }
+ }
+ 
+ impl InterruptController for SunxiPio {
+     fn irq_handler_with_dispatch(
+         &mut self,
+         parent_virq: u32,
+         _token: &mut CleanLockToken,
+         dispatch: &mut IrqDispatch,
+     ) {
+         let Some(bank) = self
+             .parent_virqs
+             .iter()
+             .position(|virq| *virq == Some(parent_virq as usize))
+         else {
+             error!(
+                 "H3 main PIO received unknown parent VIRQ {}",
+                 parent_virq
+             );
+             return;
+         };
+ 
+         self.dispatch_bank(bank, dispatch);
+     }
+ 
+     fn irq_parent_connected(&mut self, parent_interrupt: IrqCell, parent_virq: usize) {
+         let bank = match parent_interrupt {
+             // Main PIO's two upstream lines map to EINT register banks 0 and 1.
+             IrqCell::L3(0, 11, _) => Some(0),
+             IrqCell::L3(0, 17, _) => Some(1),
+             _ => None,
+         };
+         if let Some(bank) = bank {
+             self.parent_virqs[bank] = Some(parent_virq);
+         } else {
+             error!(
+                 "H3 main PIO rejected unexpected parent interrupt specifier: {:?}",
+                 parent_interrupt
+             );
+         }
+     }
+ 
+     fn irq_init(
+         &mut self,
+         fdt_opt: Option<&Fdt>,
+         irq_desc: &mut [IrqDesc; 1024],
+         ic_idx: usize,
+         irq_idx: &mut usize,
+     ) -> Result<()> {
+         let fdt = fdt_opt.ok_or_else(|| Error::new(EINVAL))?;
+         let (base, size) = parse(fdt)?;
+         self.base = base;
+         self.size = size;
+ 
+         // Mask both EINT banks and clear only the H3 pins that actually have
+         // EINT mappings. No status outside these masks is touched.
+         for bank in 0..2 {
+             write32(self.base, control_offset(bank), 0);
+             write32(self.base, status_offset(bank), valid_mask(bank));
+         }
+ 
+         let mut allocated = 0usize;
+         for bank in 0..2 {
+             let mask = valid_mask(bank);
+             for pin in 0..IRQ_PER_BANK {
+                 if mask & (1 << pin) == 0 {
+                     continue;
+                 }
+ 
+                 let hwirq = bank as u32 * IRQ_PER_BANK + pin;
+                 let virq = *irq_idx;
+                 let descriptor = irq_desc.get_mut(virq).ok_or_else(|| Error::new(EINVAL))?;
+                 descriptor.basic.ic_idx = ic_idx;
+                 descriptor.basic.ic_irq = hwirq;
+                 descriptor.basic.used = true;
+                 self.virq_map[hwirq as usize] = Some(virq);
+                 *irq_idx = irq_idx.checked_add(1).ok_or_else(|| Error::new(EINVAL))?;
+                 allocated += 1;
+             }
+         }
+ 
+         if allocated != 36 {
+             return Err(Error::new(EINVAL));
+         }
+ 
+         info!(
+             "Allwinner H3 main PIO initialized: base={:#010x}, size={:#x}, {} EINTs across two banks",
+             self.base, self.size, allocated
+         );
+         Ok(())
+     }
+ 
+     fn irq_ack(&mut self) -> u32 {
+         1023
+     }
+ 
+     fn irq_eoi(&mut self, hwirq: u32) {
+         if self.base == 0 || hwirq >= 64 || self.virq_map[hwirq as usize].is_none() {
+             return;
+         }
+ 
+         let bank = (hwirq / IRQ_PER_BANK) as usize;
+         let pin = hwirq % IRQ_PER_BANK;
+         let bit = 1u32 << pin;
+         write32(self.base, status_offset(bank), bit);
+ 
+         if self.level_masked[hwirq as usize] {
+             let control = control_offset(bank);
+             let current = read32(self.base, control);
+             write32(self.base, control, current | bit);
+             self.level_masked[hwirq as usize] = false;
+         }
+         unsafe {
+             core::arch::asm!("dsb sy", options(nostack, preserves_flags));
+         }
+     }
+ 
+     fn irq_enable(&mut self, hwirq: u32) {
+         if self.base == 0 || hwirq >= 64 || self.virq_map[hwirq as usize].is_none() {
+             return;
+         }
+         let bank = (hwirq / IRQ_PER_BANK) as usize;
+         let pin = hwirq % IRQ_PER_BANK;
+         let control = control_offset(bank);
+         let current = read32(self.base, control);
+         write32(self.base, control, current | (1 << pin));
+     }
+ 
+     fn irq_disable(&mut self, hwirq: u32) {
+         if self.base == 0 || hwirq >= 64 || self.virq_map[hwirq as usize].is_none() {
+             return;
+         }
+         let bank = (hwirq / IRQ_PER_BANK) as usize;
+         let pin = hwirq % IRQ_PER_BANK;
+         let control = control_offset(bank);
+         let current = read32(self.base, control);
+         write32(self.base, control, current & !(1 << pin));
+     }
+ 
+     fn irq_configure(&mut self, irq_data: IrqCell) -> Result<()> {
+         let (gpio_bank, pin, flags) = match irq_data {
+             IrqCell::L3(gpio_bank, pin, flags) => (gpio_bank, pin, flags),
+             _ => return Err(Error::new(EINVAL)),
+         };
+         let hwirq = gpio_to_hwirq(gpio_bank, pin).ok_or_else(|| Error::new(EINVAL))?;
+         let mode = trigger_mode(flags).ok_or_else(|| Error::new(EINVAL))?;
+         self.set_config(hwirq, mode)
+     }
+ 
+     fn irq_xlate(&self, irq_data: IrqCell) -> Result<usize> {
+         let hwirq = match irq_data {
+             IrqCell::L3(gpio_bank, pin, _) => {
+                 gpio_to_hwirq(gpio_bank, pin).ok_or_else(|| Error::new(EINVAL))?
+             }
+             _ => return Err(Error::new(EINVAL)),
+         };
+         self.virq_map[hwirq as usize].ok_or_else(|| Error::new(EINVAL))
+     }
+ 
+     fn irq_to_virq(&self, hwirq: u32) -> Option<usize> {
+         self.virq_map.get(hwirq as usize).copied().flatten()
+     }
+ }
+ 
+ #[cfg(test)]
+ mod tests {
+     use super::{gpio_to_hwirq, trigger_mode, valid_mask};
+ 
+     #[test]
+     fn maps_only_h3_main_pio_eint_pins() {
+         assert_eq!(gpio_to_hwirq(0, 0), Some(0));
+         assert_eq!(gpio_to_hwirq(0, 21), Some(21));
+         assert_eq!(gpio_to_hwirq(6, 0), Some(32));
+         assert_eq!(gpio_to_hwirq(6, 13), Some(45));
+         assert_eq!(gpio_to_hwirq(0, 22), None);
+         assert_eq!(gpio_to_hwirq(1, 0), None);
+         assert_eq!(gpio_to_hwirq(6, 14), None);
+     }
+ 
+     #[test]
+     fn valid_masks_cover_exactly_thirty_six_eints() {
+         assert_eq!(valid_mask(0).count_ones(), 22);
+         assert_eq!(valid_mask(1).count_ones(), 14);
+         assert_eq!(valid_mask(2), 0);
+     }
+ 
+     #[test]
+     fn decodes_linux_irq_trigger_types() {
+         assert_eq!(trigger_mode(1), Some(0));
+         assert_eq!(trigger_mode(2), Some(1));
+         assert_eq!(trigger_mode(3), Some(4));
+         assert_eq!(trigger_mode(4), Some(2));
+         assert_eq!(trigger_mode(8), Some(3));
+         assert_eq!(trigger_mode(5), None);
+     }
+ }
