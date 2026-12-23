@@ -77,7 +77,8 @@ jobs:
             src/arch/armv7/device/irqchip/pio.rs \
             src/arch/armv7/device/irqchip/r_intc.rs \
             src/dtb/mod.rs \
-            src/dtb/sunxi_pio.rs 2>&1 | tee -a rustfmt.log
+            src/dtb/sunxi_pio.rs \
+            src/dtb/sunxi_r_intc.rs 2>&1 | tee -a rustfmt.log
 
       - name: Check the AArch32 syscall ABI crate
         id: syscall_check
