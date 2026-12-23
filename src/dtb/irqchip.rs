@@ -1,8 +1,7 @@
 use super::{FallibleFdt, FallibleFdtNode, Fdt};
-use crate::{
-    arch::device::irqchip::new_irqchip, cpu_set::LogicalCpuId, scheme::irq::irq_trigger,
-    sync::CleanLockToken,
-};
+#[cfg(dtb)]
+use crate::arch::device::irqchip::new_irqchip;
+use crate::{cpu_set::LogicalCpuId, scheme::irq::irq_trigger, sync::CleanLockToken};
 use alloc::{boxed::Box, vec::Vec};
 use fdt::properties::PHandle;
 use syscall::{Error, Result, EINVAL};
@@ -40,6 +39,14 @@ pub trait InterruptController: InterruptHandler {
     }
     fn irq_xlate(&self, irq_data: IrqCell) -> Result<usize>;
     fn irq_to_virq(&self, hwirq: u32) -> Option<usize>;
+}
+
+/// The host test build exercises FDT graph parsing without an architecture
+/// interrupt-controller backend. Production builds use the target-specific
+/// factory imported above.
+#[cfg(all(test, not(dtb)))]
+fn new_irqchip(_compatible: &str) -> Option<Box<dyn InterruptController>> {
+    None
 }
 
 pub struct IrqConnection {
