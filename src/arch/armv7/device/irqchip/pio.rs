@@ -83,7 +83,7 @@ fn queue_pending(
     virq_map: &[Option<usize>; 64],
     trigger_modes: &[u8; 64],
     level_masked: &mut [bool; 64],
-    dispatch: &mut IrqDispatch,
+    mut enqueue: impl FnMut(usize) -> bool,
 ) -> (u32, u32) {
     let mut queued = 0u32;
     let mut level_mask = 0u32;
@@ -98,7 +98,7 @@ fn queue_pending(
         let Some(virq) = virq_map[hwirq as usize] else {
             continue;
         };
-        if !dispatch.enqueue(virq as u32) {
+        if !enqueue(virq) {
             continue;
         }
 
@@ -224,7 +224,7 @@ impl SunxiPio {
                 &self.virq_map,
                 &self.trigger_modes,
                 &mut self.level_masked,
-                dispatch,
+                |virq| dispatch.enqueue(virq as u32),
             );
             if handled == 0 {
                 // Nothing could be queued; leave every source pending so the
@@ -246,6 +246,13 @@ impl SunxiPio {
             write32(self.base, status, w1c_mask(pending, handled));
             unsafe {
                 core::arch::asm!("dsb sy", options(nostack, preserves_flags));
+            }
+
+            // Queue-full or unmapped sources remain pending. Return to the
+            // root dispatcher instead of spinning on a queue that cannot drain
+            // until this controller handler returns.
+            if handled != pending {
+                break;
             }
         }
     }
@@ -423,7 +430,6 @@ mod tests {
         gpio_to_hwirq, pending_mask, queue_pending, trigger_mode, valid_mask, w1c_mask,
         EDGE_RISING, LEVEL_HIGH,
     };
-    use crate::dtb::irqchip::IrqDispatch;
 
     #[test]
     fn maps_only_h3_main_pio_eint_pins() {
@@ -455,10 +461,7 @@ mod tests {
 
     #[test]
     fn filters_disabled_and_unmapped_pending_bits() {
-        assert_eq!(
-            pending_mask(0b1111, 0b1101, 0b0111),
-            0b0101
-        );
+        assert_eq!(pending_mask(0b1111, 0b1101, 0b0111), 0b0101);
     }
 
     #[test]
@@ -469,19 +472,27 @@ mod tests {
         map[21] = Some(221);
         let modes = [EDGE_RISING; 64];
         let mut level_masked = [false; 64];
-        let mut dispatch = IrqDispatch::new();
+        let mut seen = [usize::MAX; 3];
+        let mut seen_len = 0;
         let pending = (1 << 0) | (1 << 5) | (1 << 21);
 
-        let (queued, level) =
-            queue_pending(0, pending, &map, &modes, &mut level_masked, &mut dispatch);
+        let (queued, level) = queue_pending(
+            0,
+            pending,
+            &map,
+            &modes,
+            &mut level_masked,
+            |virq| {
+                seen[seen_len] = virq;
+                seen_len += 1;
+                true
+            },
+        );
 
         assert_eq!(queued, pending);
         assert_eq!(level, 0);
         assert_eq!(w1c_mask(pending, queued), pending);
-        assert_eq!(dispatch.next(), Some(200));
-        assert_eq!(dispatch.next(), Some(205));
-        assert_eq!(dispatch.next(), Some(221));
-        assert_eq!(dispatch.next(), None);
+        assert_eq!(&seen[..seen_len], &[200, 205, 221]);
     }
 
     #[test]
@@ -491,15 +502,25 @@ mod tests {
         map[45] = Some(245);
         let modes = [EDGE_RISING; 64];
         let mut level_masked = [false; 64];
-        let mut dispatch = IrqDispatch::new();
+        let mut seen = [usize::MAX; 2];
+        let mut seen_len = 0;
         let pending = (1 << 0) | (1 << 13);
 
-        let (queued, _) =
-            queue_pending(1, pending, &map, &modes, &mut level_masked, &mut dispatch);
+        let (queued, _) = queue_pending(
+            1,
+            pending,
+            &map,
+            &modes,
+            &mut level_masked,
+            |virq| {
+                seen[seen_len] = virq;
+                seen_len += 1;
+                true
+            },
+        );
 
         assert_eq!(queued, pending);
-        assert_eq!(dispatch.next(), Some(232));
-        assert_eq!(dispatch.next(), Some(245));
+        assert_eq!(&seen[..seen_len], &[232, 245]);
     }
 
     #[test]
@@ -508,14 +529,10 @@ mod tests {
         map[0] = Some(200);
         let modes = [EDGE_RISING; 64];
         let mut level_masked = [false; 64];
-        let mut dispatch = IrqDispatch::new();
-        for irq in 0..128 {
-            assert!(dispatch.enqueue(irq));
-        }
-
         let pending = 1;
+
         let (queued, _) =
-            queue_pending(0, pending, &map, &modes, &mut level_masked, &mut dispatch);
+            queue_pending(0, pending, &map, &modes, &mut level_masked, |_| false);
 
         assert_eq!(queued, 0);
         assert_eq!(w1c_mask(pending, queued), 0);
@@ -528,19 +545,39 @@ mod tests {
         map[1] = Some(201);
         let modes = [EDGE_RISING; 64];
         let mut level_masked = [false; 64];
-        let mut dispatch = IrqDispatch::new();
+        let mut seen = [usize::MAX; 2];
+        let mut seen_len = 0;
 
         let first = 1 << 0;
         let second = (1 << 0) | (1 << 1);
-        let (first_queued, _) =
-            queue_pending(0, first, &map, &modes, &mut level_masked, &mut dispatch);
-        let (second_queued, _) =
-            queue_pending(0, second & !first, &map, &modes, &mut level_masked, &mut dispatch);
+        let (first_queued, _) = queue_pending(
+            0,
+            first,
+            &map,
+            &modes,
+            &mut level_masked,
+            |virq| {
+                seen[seen_len] = virq;
+                seen_len += 1;
+                true
+            },
+        );
+        let (second_queued, _) = queue_pending(
+            0,
+            second & !first,
+            &map,
+            &modes,
+            &mut level_masked,
+            |virq| {
+                seen[seen_len] = virq;
+                seen_len += 1;
+                true
+            },
+        );
 
         assert_eq!(first_queued, first);
         assert_eq!(second_queued, 1 << 1);
-        assert_eq!(dispatch.next(), Some(200));
-        assert_eq!(dispatch.next(), Some(201));
+        assert_eq!(&seen[..seen_len], &[200, 201]);
     }
 
     #[test]
@@ -550,10 +587,15 @@ mod tests {
         let mut modes = [EDGE_RISING; 64];
         modes[3] = LEVEL_HIGH;
         let mut level_masked = [false; 64];
-        let mut dispatch = IrqDispatch::new();
 
-        let (queued, level) =
-            queue_pending(0, 1 << 3, &map, &modes, &mut level_masked, &mut dispatch);
+        let (queued, level) = queue_pending(
+            0,
+            1 << 3,
+            &map,
+            &modes,
+            &mut level_masked,
+            |_| true,
+        );
 
         assert_eq!(queued, 1 << 3);
         assert_eq!(level, 1 << 3);
