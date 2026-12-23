@@ -29,9 +29,6 @@ const LEVEL_HIGH: u8 = 2;
 const LEVEL_LOW: u8 = 3;
 const EDGE_BOTH: u8 = 4;
 
-const MAIN_BANK0_MASK: u32 = (1 << 22) - 1;
-const MAIN_BANK1_MASK: u32 = (1 << 14) - 1;
-
 fn read32(base: usize, offset: u32) -> u32 {
     unsafe { read_volatile((base + offset as usize) as *const u32) }
 }
@@ -327,10 +324,7 @@ impl InterruptController for SunxiPio {
             .iter()
             .position(|virq| *virq == Some(parent_virq as usize))
         else {
-            error!(
-                "H3 main PIO received unknown parent VIRQ {}",
-                parent_virq
-            );
+            error!("H3 PIO received unknown parent VIRQ {}", parent_virq);
             return;
         };
 
@@ -343,8 +337,8 @@ impl InterruptController for SunxiPio {
             self.parent_virqs[bank] = Some(parent_virq);
         } else {
             error!(
-                "H3 main PIO rejected unexpected parent interrupt specifier: {:?}",
-                parent_interrupt
+                "H3 {:?} PIO rejected unexpected parent interrupt specifier: {:?}",
+                self.variant, parent_interrupt
             );
         }
     }
@@ -361,8 +355,8 @@ impl InterruptController for SunxiPio {
         self.base = base;
         self.size = size;
 
-        // Mask both EINT banks and clear only the H3 pins that actually have
-        // EINT mappings. No status outside these masks is touched.
+        // Mask every EINT bank and clear only the pins mapped by this H3
+        // variant. No status outside these masks is touched.
         for bank in 0..self.variant.bank_count() {
             write32(self.base, control_offset(bank), 0);
             write32(self.base, status_offset(bank), valid_mask(self.variant, bank));
@@ -485,9 +479,10 @@ mod tests {
         pending_mask, queue_pending, trigger_mode, valid_mask, w1c_mask, PioVariant,
         EDGE_RISING, LEVEL_HIGH,
     };
+    use crate::dtb::irqchip::IrqCell;
 
     #[test]
-    fn maps_only_h3_main_pio_eint_pins() {
+    fn maps_only_valid_main_and_rtc_pio_eint_pins() {
         assert_eq!(PioVariant::Main.gpio_to_hwirq(0, 0), Some(0));
         assert_eq!(PioVariant::Main.gpio_to_hwirq(0, 21), Some(21));
         assert_eq!(PioVariant::Main.gpio_to_hwirq(6, 0), Some(32));
@@ -502,7 +497,7 @@ mod tests {
     }
 
     #[test]
-    fn valid_masks_cover_exactly_thirty_six_eints() {
+    fn valid_masks_cover_exact_h3_eint_counts() {
         assert_eq!(valid_mask(PioVariant::Main, 0).count_ones(), 22);
         assert_eq!(valid_mask(PioVariant::Main, 1).count_ones(), 14);
         assert_eq!(valid_mask(PioVariant::Main, 2), 0);
