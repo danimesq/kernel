@@ -192,7 +192,17 @@ The full-system fixture is under bootloader PR #5. The workflow checks out the e
 
 The baseline for frame assertions is captured after the replacement source page was allocated and dirtied, but before stack allocation. Therefore a preserved replacement should leave free/used counters equal to that baseline after rollback. The prior full-kernel guest run `51140387202` demonstrated that ordinary stack publication rollback without a replacement returns `free_before=85088/free_after=85088` and `used_before=668/used_after=668`; this is a baseline for interpreting the new one-frame delta.
 
-The new guest QEMU run is still pending. No production behavior has been changed and no regression result is claimed until the updated fixture reaches the new serial assertions.
+The first full-kernel QEMU race run reproduced the production defect on 2026-12-23. The serial trace showed:
+
+- `EXEC STACK ROLLBACK BEFORE`: `grant_present=true`, `grant_base=0x7ffe0000`, `phys_contiguous_grant=false`, `origin_frame_matches=false`, `overlapping_grants=1`.
+- `EXEC STACK ROLLBACK AFTER`: `grant_present=false`, `overlapping_grants=0`, `free_frames` increased by 2, and `used_frames` decreased by 2.
+- The guest then emitted `EXEC STACK REPLACEMENT ROLLBACK REGRESSION FAILED`.
+
+This is direct evidence that the range-based rollback removed the concurrent replacement grant and returned its data frame plus a page-table frame to the allocator. It is no longer a hypothetical race.
+
+Production fix: each multi-page mapping may now carry a `MappingOwner` identity in its `GrantInfo`. `Grant::extract` preserves the identity when a grant is split. Exec stack pages share one owner token, and deferred rollback calls `AddrSpaceWrapper::munmap_owned`, which preflights and unmaps only grants whose owner identity matches the exec attempt. Unrelated grants in the requested span are left intact. The fix is architecture-independent; only the rendezvous, failpoints, and stats remain ARMv7 test instrumentation.
+
+The bootloader workflow is being rerun against the fixed kernel commit `629cfffae5a808725280ebb40bf7741f37d6b466`. Acceptance remains pending until QEMU emits the replacement-preserved, frame/Arc-accounting, worker-reaped and retry markers.
 
 ## Compatibility invariants
 
