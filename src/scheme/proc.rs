@@ -2213,6 +2213,12 @@ impl KernelScheme for ProcScheme {
                     const GRANT_FD_PREFIX: &[u8] = b"grant-fd-";
 
                     let kind = match buf {
+                        // Test-only capability clone: retain the exact same address-space Arc
+                        // while a concurrent exec worker is paused between mapping and publish.
+                        #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
+                        b"test-retain" => ContextHandle::AddrSpace {
+                            addrspace: Arc::clone(addrspace),
+                        },
                         // TODO: Better way to obtain new empty address spaces, perhaps using SYS_OPEN. But
                         // in that case, what scheme?
                         b"empty" => ContextHandle::AddrSpace {
