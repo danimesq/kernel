@@ -40,13 +40,66 @@ fn write32(base: usize, offset: u32, value: u32) {
     unsafe { write_volatile((base + offset as usize) as *mut u32, value) }
 }
 
-fn gpio_to_hwirq(gpio_bank: u32, pin: u32) -> Option<u32> {
-    match gpio_bank {
-        // PA0..PA21 are EINT bank 0.
-        0 if pin < 22 => Some(pin),
-        // PG0..PG13 are EINT bank 1.
-        6 if pin < 14 => Some(IRQ_PER_BANK + pin),
-        _ => None,
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(super) enum PioVariant {
+    Main,
+    Rtc,
+}
+
+impl PioVariant {
+    fn compatible(self) -> &'static [u8] {
+        match self {
+            Self::Main => b"allwinner,sun8i-h3-pinctrl",
+            Self::Rtc => b"allwinner,sun8i-h3-r-pinctrl",
+        }
+    }
+
+    fn bank_count(self) -> usize {
+        match self {
+            Self::Main => 2,
+            Self::Rtc => 1,
+        }
+    }
+
+    fn eint_count(self) -> usize {
+        match self {
+            Self::Main => 36,
+            Self::Rtc => 12,
+        }
+    }
+
+    fn valid_mask(self, bank: usize) -> u32 {
+        match (self, bank) {
+            (Self::Main, 0) => (1 << 22) - 1,
+            (Self::Main, 1) => (1 << 14) - 1,
+            (Self::Rtc, 0) => (1 << 12) - 1,
+            _ => 0,
+        }
+    }
+
+    fn gpio_to_hwirq(self, gpio_bank: u32, pin: u32) -> Option<u32> {
+        match self {
+            // Main PIO: PA0..PA21 and PG0..PG13.
+            Self::Main => match gpio_bank {
+                0 if pin < 22 => Some(pin),
+                6 if pin < 14 => Some(IRQ_PER_BANK + pin),
+                _ => None,
+            },
+            // R_PIO has pin_base PL_BASE, so DT bank 0 maps PL0..PL11.
+            Self::Rtc => match gpio_bank {
+                0 if pin < 12 => Some(pin),
+                _ => None,
+            },
+        }
+    }
+
+    fn parent_bank(self, parent_interrupt: IrqCell) -> Option<usize> {
+        match (self, parent_interrupt) {
+            (Self::Main, IrqCell::L3(0, 11, _)) => Some(0),
+            (Self::Main, IrqCell::L3(0, 17, _)) => Some(1),
+            (Self::Rtc, IrqCell::L3(0, 45, _)) => Some(0),
+            _ => None,
+        }
     }
 }
 
@@ -61,12 +114,8 @@ fn trigger_mode(flags: u32) -> Option<u8> {
     }
 }
 
-fn valid_mask(bank: usize) -> u32 {
-    match bank {
-        0 => MAIN_BANK0_MASK,
-        1 => MAIN_BANK1_MASK,
-        _ => 0,
-    }
+fn valid_mask(variant: PioVariant, bank: usize) -> u32 {
+    variant.valid_mask(bank)
 }
 
 fn pending_mask(status: u32, enabled: u32, valid: u32) -> u32 {
@@ -130,7 +179,7 @@ fn status_offset(bank: usize) -> u32 {
     irq_bank_base(bank) + IRQ_STATUS_REG_OFFSET
 }
 
-fn parse(fdt: &Fdt<'_>) -> Result<(usize, usize)> {
+fn parse(fdt: &Fdt<'_>, variant: PioVariant) -> Result<(usize, usize)> {
     let node = fdt
         .all_nodes()
         .find_map(|(_, node)| {
@@ -138,7 +187,7 @@ fn parse(fdt: &Fdt<'_>) -> Result<(usize, usize)> {
             (compatible.last() == Some(&0)
                 && compatible
                     .split(|byte| *byte == 0)
-                    .any(|entry| entry == b"allwinner,sun8i-h3-pinctrl"))
+                    .any(|entry| entry == variant.compatible()))
             .then_some(node)
         })
         .ok_or_else(|| Error::new(EINVAL))?;
@@ -154,7 +203,7 @@ fn parse(fdt: &Fdt<'_>) -> Result<(usize, usize)> {
         .and_then(|entry| entry.ok())
         .ok_or_else(|| Error::new(EINVAL))?;
     let required = (IRQ_REGS_OFFSET
-        + IRQ_MEM_SIZE
+        + (variant.bank_count() as u32 - 1) * IRQ_MEM_SIZE
         + IRQ_STATUS_REG_OFFSET
         + 4) as usize;
     if region.len < required {
@@ -167,6 +216,7 @@ fn parse(fdt: &Fdt<'_>) -> Result<(usize, usize)> {
 }
 
 pub struct SunxiPio {
+    variant: PioVariant,
     base: usize,
     size: usize,
     virq_map: [Option<usize>; 64],
@@ -176,8 +226,9 @@ pub struct SunxiPio {
 }
 
 impl SunxiPio {
-    pub const fn new() -> Self {
+    pub(super) const fn new(variant: PioVariant) -> Self {
         Self {
+            variant,
             base: 0,
             size: 0,
             virq_map: [None; 64],
@@ -203,11 +254,11 @@ impl SunxiPio {
     }
 
     fn dispatch_bank(&mut self, bank: usize, dispatch: &mut IrqDispatch) {
-        if self.base == 0 || bank >= 2 {
+        if self.base == 0 || bank >= self.variant.bank_count() {
             return;
         }
 
-        let valid = valid_mask(bank);
+        let valid = valid_mask(self.variant, bank);
         let control = control_offset(bank);
         let status = status_offset(bank);
 
@@ -287,12 +338,7 @@ impl InterruptController for SunxiPio {
     }
 
     fn irq_parent_connected(&mut self, parent_interrupt: IrqCell, parent_virq: usize) {
-        let bank = match parent_interrupt {
-            // Main PIO's two upstream lines map to EINT register banks 0 and 1.
-            IrqCell::L3(0, 11, _) => Some(0),
-            IrqCell::L3(0, 17, _) => Some(1),
-            _ => None,
-        };
+        let bank = self.variant.parent_bank(parent_interrupt);
         if let Some(bank) = bank {
             self.parent_virqs[bank] = Some(parent_virq);
         } else {
@@ -311,20 +357,20 @@ impl InterruptController for SunxiPio {
         irq_idx: &mut usize,
     ) -> Result<()> {
         let fdt = fdt_opt.ok_or_else(|| Error::new(EINVAL))?;
-        let (base, size) = parse(fdt)?;
+        let (base, size) = parse(fdt, self.variant)?;
         self.base = base;
         self.size = size;
 
         // Mask both EINT banks and clear only the H3 pins that actually have
         // EINT mappings. No status outside these masks is touched.
-        for bank in 0..2 {
+        for bank in 0..self.variant.bank_count() {
             write32(self.base, control_offset(bank), 0);
-            write32(self.base, status_offset(bank), valid_mask(bank));
+            write32(self.base, status_offset(bank), valid_mask(self.variant, bank));
         }
 
         let mut allocated = 0usize;
-        for bank in 0..2 {
-            let mask = valid_mask(bank);
+        for bank in 0..self.variant.bank_count() {
+            let mask = valid_mask(self.variant, bank);
             for pin in 0..IRQ_PER_BANK {
                 if mask & (1 << pin) == 0 {
                     continue;
@@ -341,13 +387,17 @@ impl InterruptController for SunxiPio {
             }
         }
 
-        if allocated != 36 {
+        if allocated != self.variant.eint_count() {
             return Err(Error::new(EINVAL));
         }
 
         info!(
-            "Allwinner H3 main PIO initialized: base={:#010x}, size={:#x}, {} EINTs across two banks",
-            self.base, self.size, allocated
+            "Allwinner H3 {:?} PIO initialized: base={:#010x}, size={:#x}, {} EINTs across {} banks",
+            self.variant,
+            self.base,
+            self.size,
+            allocated,
+            self.variant.bank_count()
         );
         Ok(())
     }
@@ -404,7 +454,10 @@ impl InterruptController for SunxiPio {
             IrqCell::L3(gpio_bank, pin, flags) => (gpio_bank, pin, flags),
             _ => return Err(Error::new(EINVAL)),
         };
-        let hwirq = gpio_to_hwirq(gpio_bank, pin).ok_or_else(|| Error::new(EINVAL))?;
+        let hwirq = self
+            .variant
+            .gpio_to_hwirq(gpio_bank, pin)
+            .ok_or_else(|| Error::new(EINVAL))?;
         let mode = trigger_mode(flags).ok_or_else(|| Error::new(EINVAL))?;
         self.set_config(hwirq, mode)
     }
@@ -412,7 +465,9 @@ impl InterruptController for SunxiPio {
     fn irq_xlate(&self, irq_data: IrqCell) -> Result<usize> {
         let hwirq = match irq_data {
             IrqCell::L3(gpio_bank, pin, _) => {
-                gpio_to_hwirq(gpio_bank, pin).ok_or_else(|| Error::new(EINVAL))?
+                self.variant
+                    .gpio_to_hwirq(gpio_bank, pin)
+                    .ok_or_else(|| Error::new(EINVAL))?
             }
             _ => return Err(Error::new(EINVAL)),
         };
@@ -427,26 +482,42 @@ impl InterruptController for SunxiPio {
 #[cfg(test)]
 mod tests {
     use super::{
-        gpio_to_hwirq, pending_mask, queue_pending, trigger_mode, valid_mask, w1c_mask,
+        pending_mask, queue_pending, trigger_mode, valid_mask, w1c_mask, PioVariant,
         EDGE_RISING, LEVEL_HIGH,
     };
 
     #[test]
     fn maps_only_h3_main_pio_eint_pins() {
-        assert_eq!(gpio_to_hwirq(0, 0), Some(0));
-        assert_eq!(gpio_to_hwirq(0, 21), Some(21));
-        assert_eq!(gpio_to_hwirq(6, 0), Some(32));
-        assert_eq!(gpio_to_hwirq(6, 13), Some(45));
-        assert_eq!(gpio_to_hwirq(0, 22), None);
-        assert_eq!(gpio_to_hwirq(1, 0), None);
-        assert_eq!(gpio_to_hwirq(6, 14), None);
+        assert_eq!(PioVariant::Main.gpio_to_hwirq(0, 0), Some(0));
+        assert_eq!(PioVariant::Main.gpio_to_hwirq(0, 21), Some(21));
+        assert_eq!(PioVariant::Main.gpio_to_hwirq(6, 0), Some(32));
+        assert_eq!(PioVariant::Main.gpio_to_hwirq(6, 13), Some(45));
+        assert_eq!(PioVariant::Main.gpio_to_hwirq(0, 22), None);
+        assert_eq!(PioVariant::Main.gpio_to_hwirq(1, 0), None);
+        assert_eq!(PioVariant::Main.gpio_to_hwirq(6, 14), None);
+        assert_eq!(PioVariant::Rtc.gpio_to_hwirq(0, 0), Some(0));
+        assert_eq!(PioVariant::Rtc.gpio_to_hwirq(0, 11), Some(11));
+        assert_eq!(PioVariant::Rtc.gpio_to_hwirq(0, 12), None);
+        assert_eq!(PioVariant::Rtc.gpio_to_hwirq(6, 0), None);
     }
 
     #[test]
     fn valid_masks_cover_exactly_thirty_six_eints() {
-        assert_eq!(valid_mask(0).count_ones(), 22);
-        assert_eq!(valid_mask(1).count_ones(), 14);
-        assert_eq!(valid_mask(2), 0);
+        assert_eq!(valid_mask(PioVariant::Main, 0).count_ones(), 22);
+        assert_eq!(valid_mask(PioVariant::Main, 1).count_ones(), 14);
+        assert_eq!(valid_mask(PioVariant::Main, 2), 0);
+        assert_eq!(valid_mask(PioVariant::Rtc, 0).count_ones(), 12);
+        assert_eq!(valid_mask(PioVariant::Rtc, 1), 0);
+        assert_eq!(PioVariant::Main.eint_count(), 36);
+        assert_eq!(PioVariant::Rtc.eint_count(), 12);
+    }
+
+    #[test]
+    fn maps_each_controller_parent_line_to_its_eint_bank() {
+        assert_eq!(PioVariant::Main.parent_bank(IrqCell::L3(0, 11, 4)), Some(0));
+        assert_eq!(PioVariant::Main.parent_bank(IrqCell::L3(0, 17, 4)), Some(1));
+        assert_eq!(PioVariant::Rtc.parent_bank(IrqCell::L3(0, 45, 4)), Some(0));
+        assert_eq!(PioVariant::Rtc.parent_bank(IrqCell::L3(0, 17, 4)), None);
     }
 
     #[test]

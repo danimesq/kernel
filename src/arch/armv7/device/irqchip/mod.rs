@@ -23,7 +23,9 @@ pub(crate) fn new_irqchip(compatible: &str) -> Option<Box<dyn InterruptControlle
     {
         Some(Box::new(r_intc::RIntc::new()))
     } else if compatible.contains("allwinner,sun8i-h3-pinctrl") {
-        Some(Box::new(pio::SunxiPio::new()))
+        Some(Box::new(pio::SunxiPio::new(pio::PioVariant::Main)))
+    } else if compatible.contains("allwinner,sun8i-h3-r-pinctrl") {
+        Some(Box::new(pio::SunxiPio::new(pio::PioVariant::Rtc)))
     } else {
         warn!("no ARMv7 interrupt-controller driver for {:?}", compatible);
         None
