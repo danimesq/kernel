@@ -4166,7 +4166,7 @@ mod page_flags_width_tests {
 
     fn allocated_grant_info(flags: PageFlags<RmmA>) -> GrantInfo {
         GrantInfo {
-                mapping_owner: None,
+            mapping_owner: None,
             page_count: 1,
             flags,
             // This helper only compares metadata. It does not own a live
