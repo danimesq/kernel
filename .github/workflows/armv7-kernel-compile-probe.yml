@@ -72,7 +72,12 @@ jobs:
             src/scheme/proc.rs \
             src/scheme/user.rs \
             src/sync/wait_condition.rs \
-            src/syscall/fs.rs 2>&1 | tee -a rustfmt.log
+            src/syscall/fs.rs \
+            src/arch/armv7/device/irqchip/mod.rs \
+            src/arch/armv7/device/irqchip/pio.rs \
+            src/arch/armv7/device/irqchip/r_intc.rs \
+            src/dtb/mod.rs \
+            src/dtb/sunxi_pio.rs 2>&1 | tee -a rustfmt.log
 
       - name: Check the AArch32 syscall ABI crate
         id: syscall_check
