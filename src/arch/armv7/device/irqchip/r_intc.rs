@@ -16,6 +16,7 @@ use crate::{
 };
 use syscall::{error::{Error, EINVAL}, Result};
 
+const NMI_CTRL: u32 = 0x0C;
 const NMI_PENDING: u32 = 0x10;
 const IRQ_ENABLE0: u32 = 0x40;
 const IRQ_ENABLE1: u32 = 0x44;
@@ -64,6 +65,16 @@ fn write32(base: usize, offset: u32, value: u32) {
 /// Convert the R_INTC's GIC_SPI cell into the corresponding GIC hardware ID.
 fn gic_hwirq(spi: u32) -> Option<u32> {
     spi.checked_add(32)
+}
+
+fn nmi_ctrl_value(flags: u32) -> Option<u32> {
+    match flags & 0xF {
+        8 => Some(0), // level low
+        2 => Some(1), // falling edge
+        4 => Some(2), // level high
+        1 => Some(3), // rising edge
+        _ => None,
+    }
 }
 
 pub struct RIntc {
@@ -123,8 +134,14 @@ impl InterruptController for RIntc {
         1023
     }
 
-    fn irq_eoi(&mut self, _irq_num: u32) {
-        // The GIC owns the acknowledge/EOI cycle for hierarchical child IRQs.
+    fn irq_eoi(&mut self, irq_num: u32) {
+        // NMI is latched locally; clear it before the parent GIC EOI.
+        if irq_num == 0 && self.base != 0 {
+            write32(self.base, NMI_PENDING, NMI_BIT);
+            unsafe {
+                core::arch::asm!("dsb sy", options(nostack, preserves_flags));
+            }
+        }
     }
 
     fn irq_enable(&mut self, hwirq: u32) {
@@ -141,10 +158,19 @@ impl InterruptController for RIntc {
 
     fn irq_configure(&mut self, irq_data: IrqCell) -> Result<()> {
         match irq_data {
+            // R_INTC hwirq 0 is the external NMI pad. Its input type is
+            // programmed locally, while the latched output to the GIC is
+            // always level-high.
+            IrqCell::L3(0, 0, flags) | IrqCell::L2(0, flags) => {
+                let mode = nmi_ctrl_value(flags).ok_or_else(|| Error::new(EINVAL))?;
+                if self.base == 0 {
+                    return Err(Error::new(EINVAL));
+                }
+                write32(self.base, NMI_CTRL, mode);
+                super::gic::configure_spi(32, 4)
+            }
+            // All other R_INTC sources are hierarchical GIC SPI mappings.
             IrqCell::L3(0, spi, flags) => super::gic::configure_spi(spi, flags),
-            // The legacy two-cell NMI form always reaches the GIC as a
-            // level-high interrupt, independently of the external NMI pin.
-            IrqCell::L2(0, _) => super::gic::configure_spi(32, 4),
             _ => Err(Error::new(EINVAL)),
         }
     }
@@ -166,7 +192,7 @@ impl InterruptController for RIntc {
 
 #[cfg(test)]
 mod tests {
-    use super::gic_hwirq;
+    use super::{gic_hwirq, nmi_ctrl_value};
 
     #[test]
     fn translates_r_intc_spi_cells_to_gic_hardware_ids() {
@@ -174,5 +200,14 @@ mod tests {
         assert_eq!(gic_hwirq(17), Some(49));
         assert_eq!(gic_hwirq(45), Some(77));
         assert_eq!(gic_hwirq(u32::MAX), None);
+    }
+
+    #[test]
+    fn decodes_r_intc_nmi_pad_trigger_modes() {
+        assert_eq!(nmi_ctrl_value(8), Some(0));
+        assert_eq!(nmi_ctrl_value(2), Some(1));
+        assert_eq!(nmi_ctrl_value(4), Some(2));
+        assert_eq!(nmi_ctrl_value(1), Some(3));
+        assert_eq!(nmi_ctrl_value(3), None);
     }
 }
