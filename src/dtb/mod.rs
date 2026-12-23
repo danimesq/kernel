@@ -2,7 +2,7 @@
 pub mod irqchip;
 pub mod serial;
 
-#[cfg(dtb)]
+#[cfg(any(dtb, test))]
 use crate::dtb::irqchip::IrqCell;
 use crate::startup::memory::{register_memory_region, BootloaderMemoryKind};
 use alloc::vec::Vec;
@@ -770,7 +770,7 @@ pub(crate) fn interrupt_parent_phandle<'a>(
     node_phandle(&parent)
 }
 
-#[cfg(dtb)]
+#[cfg(any(dtb, test))]
 pub(crate) fn decode_legacy_interrupt(bytes: &[u8], cells: usize, idx: usize) -> Option<IrqCell> {
     if !(1..=3).contains(&cells) {
         return None;
