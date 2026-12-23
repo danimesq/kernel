@@ -127,12 +127,79 @@ pub(crate) fn queue_pending(
     (queued, level_mask)
 }
 
+pub(crate) fn drain_pending<ReadControl, ReadStatus, WriteControl, WriteStatus, Enqueue, Barrier>(
+    bank: usize,
+    valid: u32,
+    max_passes: usize,
+    virq_map: &[Option<usize>; 64],
+    trigger_modes: &[u8; 64],
+    level_masked: &mut [bool; 64],
+    mut read_control: ReadControl,
+    mut read_status: ReadStatus,
+    mut write_control: WriteControl,
+    mut write_status: WriteStatus,
+    mut enqueue: Enqueue,
+    mut barrier: Barrier,
+) -> u32
+where
+    ReadControl: FnMut() -> u32,
+    ReadStatus: FnMut() -> u32,
+    WriteControl: FnMut(u32),
+    WriteStatus: FnMut(u32),
+    Enqueue: FnMut(usize) -> bool,
+    Barrier: FnMut(),
+{
+    for _ in 0..max_passes {
+        let enabled = read_control() & valid;
+        let pending = pending_mask(read_status(), enabled, valid);
+        if pending == 0 {
+            return 0;
+        }
+
+        let (queued, level_mask) = queue_pending(
+            bank,
+            pending,
+            virq_map,
+            trigger_modes,
+            level_masked,
+            &mut enqueue,
+        );
+        if queued == 0 {
+            return pending;
+        }
+
+        // Mask level sources before clearing their latched pending bits.
+        if level_mask != 0 {
+            let current = read_control();
+            write_control(current & !level_mask);
+        }
+
+        // W1C only the snapshot bits successfully queued. A distinct pin
+        // becoming pending after this snapshot survives and is seen next pass.
+        // Repeated same-pin edges can coalesce in the hardware's single-bit
+        // pending latch until that latch is cleared.
+        write_status(w1c_mask(pending, queued));
+        barrier();
+
+        // Return to the root dispatcher if the queue could not accept every
+        // pending source. It will drain the queue before the asserted parent
+        // line retries the remaining bits.
+        if queued != pending {
+            return pending & !queued;
+        }
+    }
+
+    let enabled = read_control() & valid;
+    pending_mask(read_status(), enabled, valid)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        pending_mask, queue_pending, trigger_mode, w1c_mask, PioVariant, EDGE_RISING, LEVEL_HIGH,
+        drain_pending, pending_mask, trigger_mode, PioVariant, EDGE_RISING, LEVEL_HIGH,
     };
     use crate::dtb::irqchip::IrqCell;
+    use core::cell::Cell;
 
     #[test]
     fn maps_only_h3_main_pio_eint_pins() {
@@ -185,142 +252,152 @@ mod tests {
     }
 
     #[test]
-    fn queues_multiple_eints_in_pin_order_and_clears_only_queued_bits() {
+    fn drains_multiple_pending_pins_and_observes_new_bits_next_pass() {
         let mut map = [None; 64];
         map[0] = Some(200);
         map[5] = Some(205);
-        map[21] = Some(221);
+        map[7] = Some(207);
         let modes = [EDGE_RISING; 64];
         let mut level_masked = [false; 64];
+        let control = Cell::new(PioVariant::Main.valid_mask(0));
+        let status = Cell::new((1 << 0) | (1 << 5));
+        let writes = Cell::new(0usize);
         let mut seen = [usize::MAX; 3];
         let mut seen_len = 0;
-        let pending = (1 << 0) | (1 << 5) | (1 << 21);
 
-        let (queued, level) = queue_pending(
+        let remaining = drain_pending(
             0,
-            pending,
+            PioVariant::Main.valid_mask(0),
+            8,
             &map,
             &modes,
             &mut level_masked,
+            || control.get(),
+            || status.get(),
+            |value| control.set(value),
+            |mask| {
+                status.set(status.get() & !mask);
+                if writes.get() == 0 {
+                    // A new, distinct EINT arrives after the first snapshot.
+                    status.set(status.get() | (1 << 7));
+                }
+                writes.set(writes.get() + 1);
+            },
             |virq| {
                 seen[seen_len] = virq;
                 seen_len += 1;
                 true
             },
+            || {},
         );
 
-        assert_eq!(queued, pending);
-        assert_eq!(level, 0);
-        assert_eq!(w1c_mask(pending, queued), pending);
-        assert_eq!(&seen[..seen_len], &[200, 205, 221]);
+        assert_eq!(remaining, 0);
+        assert_eq!(&seen[..seen_len], &[200, 205, 207]);
+        assert_eq!(writes.get(), 2);
+        assert_eq!(status.get(), 0);
     }
 
     #[test]
-    fn dispatches_bank_one_eints_with_their_global_hwirq_ids() {
+    fn scans_bank_one_independently() {
         let mut map = [None; 64];
         map[32] = Some(232);
         map[45] = Some(245);
         let modes = [EDGE_RISING; 64];
         let mut level_masked = [false; 64];
+        let valid = PioVariant::Main.valid_mask(1);
+        let control = Cell::new(valid);
+        let status = Cell::new((1 << 0) | (1 << 13));
         let mut seen = [usize::MAX; 2];
         let mut seen_len = 0;
-        let pending = (1 << 0) | (1 << 13);
 
-        let (queued, _) = queue_pending(
+        let remaining = drain_pending(
             1,
-            pending,
+            valid,
+            8,
             &map,
             &modes,
             &mut level_masked,
+            || control.get(),
+            || status.get(),
+            |value| control.set(value),
+            |mask| status.set(status.get() & !mask),
             |virq| {
                 seen[seen_len] = virq;
                 seen_len += 1;
                 true
             },
+            || {},
         );
 
-        assert_eq!(queued, pending);
+        assert_eq!(remaining, 0);
         assert_eq!(&seen[..seen_len], &[232, 245]);
+        assert_eq!(status.get(), 0);
     }
 
     #[test]
-    fn w1c_does_not_clear_a_pending_source_that_failed_to_queue() {
+    fn w1c_clears_only_sources_that_were_successfully_queued() {
         let mut map = [None; 64];
         map[0] = Some(200);
         map[1] = Some(201);
         let modes = [EDGE_RISING; 64];
         let mut level_masked = [false; 64];
-        let pending = 0b11;
+        let valid = PioVariant::Main.valid_mask(0);
+        let control = Cell::new(valid);
+        let status = Cell::new(0b11);
+        let writes = Cell::new(0u32);
 
-        let (queued, _) = queue_pending(
+        let remaining = drain_pending(
             0,
-            pending,
+            valid,
+            8,
             &map,
             &modes,
             &mut level_masked,
+            || control.get(),
+            || status.get(),
+            |value| control.set(value),
+            |mask| {
+                writes.set(mask);
+                status.set(status.get() & !mask);
+            },
             |virq| virq == 200,
+            || {},
         );
 
-        assert_eq!(queued, 0b01);
-        assert_eq!(w1c_mask(pending, queued), 0b01);
-        assert_eq!(pending & !w1c_mask(pending, queued), 0b10);
+        assert_eq!(writes.get(), 0b01);
+        assert_eq!(status.get(), 0b10);
+        assert_eq!(remaining, 0b10);
     }
 
     #[test]
-    fn leaves_unqueued_sources_pending_for_retry() {
+    fn leaves_all_sources_pending_when_the_queue_is_full() {
         let mut map = [None; 64];
         map[0] = Some(200);
         let modes = [EDGE_RISING; 64];
         let mut level_masked = [false; 64];
-        let pending = 1;
+        let valid = PioVariant::Main.valid_mask(0);
+        let control = Cell::new(valid);
+        let status = Cell::new(1);
+        let writes = Cell::new(0u32);
 
-        let (queued, _) =
-            queue_pending(0, pending, &map, &modes, &mut level_masked, |_| false);
-
-        assert_eq!(queued, 0);
-        assert_eq!(w1c_mask(pending, queued), 0);
-    }
-
-    #[test]
-    fn observes_new_pending_bits_on_the_next_scan_pass() {
-        let mut map = [None; 64];
-        map[0] = Some(200);
-        map[1] = Some(201);
-        let modes = [EDGE_RISING; 64];
-        let mut level_masked = [false; 64];
-        let mut seen = [usize::MAX; 2];
-        let mut seen_len = 0;
-
-        let first = 1 << 0;
-        let second = (1 << 0) | (1 << 1);
-        let (first_queued, _) = queue_pending(
+        let remaining = drain_pending(
             0,
-            first,
+            valid,
+            8,
             &map,
             &modes,
             &mut level_masked,
-            |virq| {
-                seen[seen_len] = virq;
-                seen_len += 1;
-                true
-            },
-        );
-        let (second_queued, _) = queue_pending(
-            0,
-            second & !first,
-            &map,
-            &modes,
-            &mut level_masked,
-            |virq| {
-                seen[seen_len] = virq;
-                seen_len += 1;
-                true
-            },
+            || control.get(),
+            || status.get(),
+            |value| control.set(value),
+            |mask| writes.set(mask),
+            |_| false,
+            || {},
         );
 
-        assert_eq!(first_queued, first);
-        assert_eq!(second_queued, 1 << 1);
-        assert_eq!(&seen[..seen_len], &[200, 201]);
+        assert_eq!(remaining, 1);
+        assert_eq!(writes.get(), 0);
+        assert_eq!(status.get(), 1);
     }
 
     #[test]
@@ -330,18 +407,28 @@ mod tests {
         let mut modes = [EDGE_RISING; 64];
         modes[3] = LEVEL_HIGH;
         let mut level_masked = [false; 64];
+        let valid = PioVariant::Main.valid_mask(0);
+        let control = Cell::new(valid);
+        let status = Cell::new(1 << 3);
 
-        let (queued, level) = queue_pending(
+        let remaining = drain_pending(
             0,
-            1 << 3,
+            valid,
+            8,
             &map,
             &modes,
             &mut level_masked,
+            || control.get(),
+            || status.get(),
+            |value| control.set(value),
+            |mask| status.set(status.get() & !mask),
             |_| true,
+            || {},
         );
 
-        assert_eq!(queued, 1 << 3);
-        assert_eq!(level, 1 << 3);
+        assert_eq!(remaining, 0);
+        assert_eq!(control.get() & (1 << 3), 0);
+        assert_eq!(status.get(), 0);
         assert!(level_masked[3]);
     }
 }

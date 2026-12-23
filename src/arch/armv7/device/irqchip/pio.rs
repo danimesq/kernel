@@ -6,8 +6,7 @@ use crate::{
     dtb::{
         irqchip::{InterruptController, InterruptHandler, IrqCell, IrqDesc, IrqDispatch},
         sunxi_pio::{
-            pending_mask, queue_pending, trigger_mode, valid_mask, w1c_mask, PioVariant,
-            EDGE_RISING, IRQ_PER_BANK,
+            drain_pending, trigger_mode, valid_mask, PioVariant, EDGE_RISING, IRQ_PER_BANK,
         },
         translate_mmio_address, Fdt,
     },
@@ -74,7 +73,7 @@ fn parse(fdt: &Fdt<'_>, variant: PioVariant) -> Result<(usize, usize)> {
         .and_then(|entry| entry.ok())
         .ok_or_else(|| Error::new(EINVAL))?;
     let required = (IRQ_REGS_OFFSET
-        + IRQ_MEM_SIZE
+        + (variant.bank_count() as u32 - 1) * IRQ_MEM_SIZE
         + IRQ_STATUS_REG_OFFSET
         + 4) as usize;
     if region.len < required {
@@ -136,50 +135,32 @@ impl SunxiPio {
         let valid = valid_mask(self.variant, bank);
         let control = control_offset(bank);
         let status = status_offset(bank);
+        let base = self.base;
+        let (virq_map, trigger_modes, level_masked) =
+            (&self.virq_map, &self.trigger_modes, &mut self.level_masked);
 
-        for _ in 0..MAX_DRAIN_PASSES {
-            let enabled = read32(self.base, control) & valid;
-            let pending = pending_mask(read32(self.base, status), enabled, valid);
-            if pending == 0 {
-                break;
-            }
-
-            let (handled, level_mask) = queue_pending(
-                bank,
-                pending,
-                &self.virq_map,
-                &self.trigger_modes,
-                &mut self.level_masked,
-                |virq| dispatch.enqueue(virq as u32),
-            );
-            if handled == 0 {
-                // Nothing could be queued; leave every source pending so the
-                // asserted parent line retries after the current root EOI.
-                warn!("H3 PIO dispatch queue full or no descriptor in bank {}", bank);
-                break;
-            }
-
-            // Mask level-triggered sources until their consumer acknowledges
-            // the VIRQ. This prevents a still-asserted level from spinning the
-            // parent GIC while the event is being delivered.
-            if level_mask != 0 {
-                let current = read32(self.base, control);
-                write32(self.base, control, current & !level_mask);
-            }
-
-            // W1C only the sources successfully queued. Unrelated bits and
-            // queue-overflow sources remain pending for a later pass/entry.
-            write32(self.base, status, w1c_mask(pending, handled));
-            unsafe {
+        let remaining = drain_pending(
+            bank,
+            valid,
+            MAX_DRAIN_PASSES,
+            virq_map,
+            trigger_modes,
+            level_masked,
+            || read32(base, control),
+            || read32(base, status),
+            |value| write32(base, control, value),
+            |mask| write32(base, status, mask),
+            |virq| dispatch.enqueue(virq as u32),
+            || unsafe {
                 core::arch::asm!("dsb sy", options(nostack, preserves_flags));
-            }
+            },
+        );
 
-            // Queue-full or unmapped sources remain pending. Return to the
-            // root dispatcher instead of spinning on a queue that cannot drain
-            // until this controller handler returns.
-            if handled != pending {
-                break;
-            }
+        if remaining != 0 {
+            warn!(
+                "H3 {:?} PIO bank {} left pending EINT mask {:#010x}",
+                self.variant, bank, remaining
+            );
         }
     }
 }
