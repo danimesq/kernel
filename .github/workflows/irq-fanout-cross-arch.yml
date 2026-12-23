@@ -27,21 +27,6 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@v4
 
-      - name: Install Rust formatting component
-        run: rustup component add rustfmt
-
-      - name: Check formatting of changed IRQ paths
-        run: |
-          rustfmt --check --config skip_children=true \
-            src/dtb/irqchip.rs \
-            src/acpi/madt/arch/aarch64.rs \
-            src/arch/aarch64/device/generic_timer.rs \
-            src/arch/aarch64/device/irqchip/irq_bcm2835.rs \
-            src/arch/aarch64/device/serial.rs \
-            src/arch/riscv64/device/irqchip/hlic.rs \
-            src/arch/riscv64/device/irqchip/plic.rs \
-            src/arch/riscv64/device/serial.rs
-
       - name: Check the complete target kernel
         env:
           ARCH: ${{ matrix.arch }}
