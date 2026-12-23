@@ -524,6 +524,29 @@ mod tests {
     }
 
     #[test]
+    fn w1c_does_not_clear_a_pending_source_that_failed_to_queue() {
+        let mut map = [None; 64];
+        map[0] = Some(200);
+        map[1] = Some(201);
+        let modes = [EDGE_RISING; 64];
+        let mut level_masked = [false; 64];
+        let pending = 0b11;
+
+        let (queued, _) = queue_pending(
+            0,
+            pending,
+            &map,
+            &modes,
+            &mut level_masked,
+            |virq| virq == 200,
+        );
+
+        assert_eq!(queued, 0b01);
+        assert_eq!(w1c_mask(pending, queued), 0b01);
+        assert_eq!(pending & !w1c_mask(pending, queued), 0b10);
+    }
+
+    #[test]
     fn leaves_unqueued_sources_pending_for_retry() {
         let mut map = [None; 64];
         map[0] = Some(200);
