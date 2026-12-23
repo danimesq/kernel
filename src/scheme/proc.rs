@@ -3,7 +3,7 @@ use crate::{
         self,
         context::{HardBlockedReason, LockedFdTbl, SignalState},
         file::InternalFlags,
-        memory::{handle_notify_files, AddrSpace, AddrSpaceWrapper, Grant, PageSpan, UnmapVec},
+        memory::{handle_notify_files, AddrSpace, AddrSpaceWrapper, Grant, MappingOwner, PageSpan, UnmapVec},
         unblock_context, wakeup_context, Context, ContextLock, Status,
     },
     memory::{Page, RmmA, TheFrameAllocator, VirtualAddress, PAGE_SIZE},
@@ -285,6 +285,7 @@ struct MappedExecStack {
     sp: usize,
     base: usize,
     page_count: usize,
+    owner: MappingOwner,
     free_frames_before: usize,
     used_frames_before: usize,
     #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
@@ -1167,7 +1168,9 @@ fn unmap_exec_stack(
     #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
     exec_stack_rollback_probe(addrspace, mapping, "BEFORE", token);
 
-    let notify_files = addrspace.munmap(span, false, token)?;
+    // The mapping may have been unmapped and replaced while publication was
+    // pending. Roll back only the grants carrying this exec attempt's owner.
+    let notify_files = addrspace.munmap_owned(span, &mapping.owner, token)?;
     handle_notify_files(notify_files, token);
 
     #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
@@ -1205,6 +1208,7 @@ fn map_exec_stack(
     let fail_after = None;
 
     let mut frame_allocator = ExecStackFrameAllocator::new(fail_after);
+    let owner = MappingOwner::new();
     let free_before = crate::memory::free_frames();
     let used_before = crate::memory::used_frames();
     #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
@@ -1233,13 +1237,15 @@ fn map_exec_stack(
                 map_flags,
                 None,
                 |page, flags, mapper, flusher| {
-                    Ok(Grant::zeroed_phys_contiguous_with_allocator(
+                    let mut grant = Grant::zeroed_phys_contiguous_with_allocator(
                         PageSpan::new(page, 1),
                         flags,
                         mapper,
                         flusher,
                         &mut frame_allocator,
-                    )?)
+                    )?;
+                    grant.info.mapping_owner = Some(owner.clone());
+                    Ok(grant)
                 },
             )?;
             mapped_pages += 1;
@@ -1316,6 +1322,7 @@ fn map_exec_stack(
         sp,
         base: stack_base,
         page_count: header.stack_size / PAGE_SIZE,
+        owner,
         free_frames_before: free_before,
         used_frames_before: used_before,
         #[cfg(all(target_arch = "arm", feature = "armv7-forcekill-probe"))]
