@@ -275,6 +275,10 @@ impl InterruptController for GenericInterruptController {
     fn irq_configure(&mut self, irq_data: IrqCell) -> Result<()> {
         let (irq, flags) = match irq_data {
             IrqCell::L3(0, irq, flags) => (irq, flags), // SPI
+            // PPI trigger state is local to the redistributor. This driver
+            // does not yet program GICR_ICFGR, but accepts the architectural
+            // level-triggered PPI modes used by the timer.
+            IrqCell::L3(1, _, flags) if matches!(flags & 0xF, 4 | 8) => return Ok(()),
             _ => return Err(Error::new(EINVAL)),
         };
         let hwirq = irq.checked_add(32).ok_or_else(|| Error::new(EINVAL))?;
