@@ -750,10 +750,12 @@ impl IrqChipCore {
                         token,
                         &mut dispatch,
                     ),
-                    None => error!(
-                        "virtual IRQ {} references missing child controller {}",
-                        current_virq, child_ic_idx
-                    ),
+                    None => {
+                        error!(
+                            "virtual IRQ {} references missing child controller {}",
+                            current_virq, child_ic_idx
+                        );
+                    }
                 }
             }
         }

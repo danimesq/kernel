@@ -143,11 +143,15 @@ impl InterruptController for Bcm2835ArmInterruptController {
         let irq = self.irq_ack();
         match self.irq_to_virq(irq) {
             Some(virq) if virq < 1024 && dispatch.enqueue(virq as u32) => {}
-            Some(virq) => error!(
-                "BCM2835 virtual IRQ {} could not be queued for source {}",
-                virq, irq
-            ),
-            None => error!("unexpected BCM2835 interrupt source {}", irq),
+            Some(virq) => {
+                error!(
+                    "BCM2835 virtual IRQ {} could not be queued for source {}",
+                    virq, irq
+                );
+            }
+            None => {
+                error!("unexpected BCM2835 interrupt source {}", irq);
+            }
         }
 
         self.irq_eoi(irq);
