@@ -74,7 +74,7 @@ fn parse(fdt: &Fdt<'_>, variant: PioVariant) -> Result<(usize, usize)> {
         .and_then(|entry| entry.ok())
         .ok_or_else(|| Error::new(EINVAL))?;
     let required = (IRQ_REGS_OFFSET
-        + (variant.bank_count() as u32 - 1) * IRQ_MEM_SIZE
+        + IRQ_MEM_SIZE
         + IRQ_STATUS_REG_OFFSET
         + 4) as usize;
     if region.len < required {
@@ -232,6 +232,13 @@ impl InterruptController for SunxiPio {
         let (base, size) = parse(fdt, self.variant)?;
         self.base = base;
         self.size = size;
+
+        // Reinitialization must not retain descriptor or parent links from a
+        // previous device-tree graph.
+        self.virq_map = [None; 64];
+        self.parent_virqs = [None; 2];
+        self.trigger_modes = [EDGE_RISING; 64];
+        self.level_masked = [false; 64];
 
         // Mask every EINT bank and clear only this variant's mapped pins.
         for bank in 0..self.variant.bank_count() {
