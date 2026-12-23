@@ -940,21 +940,30 @@ mod tests {
         r_intc.cell("phandle", 0x66);
         r_intc.cell("#interrupt-cells", 3);
 
+        r_intc.cells("interrupts", &[0, 32, 4]);
+
         let mut pio = TestNode::new("pinctrl@1c20800");
         pio.string("compatible", "allwinner,sun8i-h3-pinctrl");
         pio.marker("interrupt-controller");
         pio.cell("phandle", 0x0A);
         pio.cell("#interrupt-cells", 3);
-        // This node-local provider must override the root-level GIC default.
-        pio.cell("interrupt-parent", 0x66);
-        pio.cells("interrupts", &[0, 2, 4]);
+        // The real H3 PIO controller inherits the root-level GIC provider.
+        pio.cells("interrupts", &[0, 11, 4]);
+
+        let mut local_irq_client = TestNode::new("irq-client@0");
+        // A node-local provider must override the root-level GIC default.
+        // This synthetic client exercises the R_INTC domain without claiming
+        // that the H3 main PIO controller is parented by R_INTC.
+        local_irq_client.cell("interrupt-parent", 0x66);
+        local_irq_client.cells("interrupts", &[0, 2, 4]);
 
         let mut timer = TestNode::new("timer");
         timer.string("compatible", "arm,armv7-timer");
         // No local property: the root-level provider must be inherited.
         timer.cells("interrupts", &[1, 14, 4]);
 
-        soc.children.extend([r_intc, pio, timer]);
+        soc.children
+            .extend([r_intc, pio, local_irq_client, timer]);
         root.children.extend([gic, soc]);
         root
     }
@@ -983,20 +992,43 @@ mod tests {
             "interrupt-controller@1c81000"
         );
 
-        let pio_index = node_index(&nodes, "pinctrl@1c20800");
-        let pio_parent =
-            inherited_interrupt_parent(&nodes, pio_index).expect("PIO local R_INTC override");
+        let r_intc_index = node_index(&nodes, "interrupt-controller@1f00c00");
+        let r_intc_parent =
+            inherited_interrupt_parent(&nodes, r_intc_index).expect("R_INTC root GIC default");
         assert_eq!(
-            pio_parent.name().unwrap().name,
-            "interrupt-controller@1f00c00"
+            r_intc_parent.name().unwrap().name,
+            "interrupt-controller@1c81000"
         );
 
-        let connections =
-            parse_controller_connections(&nodes, pio_index).expect("valid PIO parent edge");
-        assert_eq!(connections.len(), 1);
-        assert_eq!(connections[0].parent_phandle.as_u32(), 0x66);
+        let pio_index = node_index(&nodes, "pinctrl@1c20800");
+        let pio_parent =
+            inherited_interrupt_parent(&nodes, pio_index).expect("H3 PIO root GIC default");
         assert_eq!(
-            connections[0].parent_interrupt,
+            pio_parent.name().unwrap().name,
+            "interrupt-controller@1c81000"
+        );
+        let pio_connections =
+            parse_controller_connections(&nodes, pio_index).expect("valid PIO parent edge");
+        assert_eq!(pio_connections.len(), 1);
+        assert_eq!(pio_connections[0].parent_phandle.as_u32(), 1);
+        assert_eq!(
+            pio_connections[0].parent_interrupt,
+            Some(super::IrqCell::L3(0, 11, 4))
+        );
+
+        let client_index = node_index(&nodes, "irq-client@0");
+        let client_parent = inherited_interrupt_parent(&nodes, client_index)
+            .expect("node-local R_INTC override");
+        assert_eq!(
+            client_parent.name().unwrap().name,
+            "interrupt-controller@1f00c00"
+        );
+        let client_connections = parse_controller_connections(&nodes, client_index)
+            .expect("valid node-local R_INTC edge");
+        assert_eq!(client_connections.len(), 1);
+        assert_eq!(client_connections[0].parent_phandle.as_u32(), 0x66);
+        assert_eq!(
+            client_connections[0].parent_interrupt,
             Some(super::IrqCell::L3(0, 2, 4))
         );
     }
