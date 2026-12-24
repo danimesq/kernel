@@ -78,7 +78,7 @@ jobs:
             device-tree-compiler dosfstools flex gcc-arm-linux-gnueabihf \
             gettext libfdt-dev libfuse3-dev libglib2.0-dev libgnutls28-dev \
             libpixman-1-dev libssl-dev ninja-build pkg-config \
-            python3-dev python3-pyelftools python3-pip python3-venv \
+            python3-dev python3-pyelftools python3-pip python3-setuptools python3-venv \
             qemu-utils swig util-linux zlib1g-dev
 
       - name: Install pinned Rust toolchain and source component
