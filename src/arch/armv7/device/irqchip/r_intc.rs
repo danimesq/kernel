@@ -129,6 +129,9 @@ impl RIntc {
 impl InterruptHandler for RIntc {
     fn irq_handler(&mut self, _irq: u32, _token: &mut CleanLockToken) {}
 
+}
+
+impl InterruptController for RIntc {
     fn irq_handler_with_dispatch(
         &mut self,
         parent_virq: u32,
@@ -174,9 +177,7 @@ impl InterruptHandler for RIntc {
             self.ack_nmi();
         }
     }
-}
 
-impl InterruptController for RIntc {
     fn irq_init(
         &mut self,
         fdt_opt: Option<&Fdt>,
