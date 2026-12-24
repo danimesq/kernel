@@ -1,0 +1,44 @@
+name: IRQ fan-out cross-architecture checks
+
+on:
+  pull_request:
+    paths:
+      - "src/dtb/irqchip.rs"
+      - "src/arch/aarch64/device/irqchip/**"
+      - "src/arch/riscv64/device/irqchip/**"
+      - ".github/workflows/irq-fanout-cross-arch.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  kernel-check:
+    name: Kernel check (${{ matrix.arch }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        arch:
+          - aarch64
+          - riscv64
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Check the complete target kernel
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -o pipefail
+          make "ARCH=$ARCH" check 2>&1 | tee "$ARCH-kernel-check.log"
+
+      - name: Upload target check log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: irq-fanout-${{ matrix.arch }}-check
+          path: ${{ matrix.arch }}-kernel-check.log
+          if-no-files-found: warn
+          retention-days: 14

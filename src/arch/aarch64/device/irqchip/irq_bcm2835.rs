@@ -4,7 +4,7 @@ use super::InterruptController;
 use crate::{
     dtb::{
         get_interrupt, get_mmio_address,
-        irqchip::{InterruptHandler, IrqCell, IrqDesc, IRQ_CHIP},
+        irqchip::{InterruptHandler, IrqCell, IrqDesc, IrqDispatch, IRQ_CHIP},
         Fdt, FdtNode,
     },
     sync::CleanLockToken,
@@ -74,7 +74,7 @@ impl Bcm2835ArmInterruptController {
             return Err(Error::new(EINVAL));
         }
     }
-    unsafe fn parse_inner(fdt: &Fdt, node: &FdtNode) -> Result<(usize, usize, Option<usize>)> {
+    unsafe fn parse_inner<'a>(fdt: &Fdt<'a>, node: &FdtNode<'a>) -> Result<(usize, usize, Option<usize>)> {
         unsafe {
             //assert address_cells == 0x1, size_cells == 0x1
             let mem = node
@@ -90,7 +90,7 @@ impl Bcm2835ArmInterruptController {
 
             if let Some(interrupt_parent) = node.raw_property("interrupt-parent") {
                 let phandle = PHandle::new(interrupt_parent.as_value::<u32>().unwrap());
-                let irq = get_interrupt(node, 0).unwrap();
+                let irq = get_interrupt(fdt, node, 0).unwrap();
                 let ic_idx = IRQ_CHIP.phandle_to_ic_idx(phandle).unwrap();
                 //PHYS_NONSECURE_PPI only
                 let virq = IRQ_CHIP.irq_chip_list.chips[ic_idx]
@@ -134,6 +134,29 @@ impl Bcm2835ArmInterruptController {
 }
 
 impl InterruptController for Bcm2835ArmInterruptController {
+    fn irq_handler_with_dispatch(
+        &mut self,
+        _irq: u32,
+        _token: &mut CleanLockToken,
+        dispatch: &mut IrqDispatch,
+    ) {
+        let irq = self.irq_ack();
+        match self.irq_to_virq(irq) {
+            Some(virq) if virq < 1024 && dispatch.enqueue(virq as u32) => {}
+            Some(virq) => {
+                error!(
+                    "BCM2835 virtual IRQ {} could not be queued for source {}",
+                    virq, irq
+                );
+            }
+            None => {
+                error!("unexpected BCM2835 interrupt source {}", irq);
+            }
+        }
+
+        self.irq_eoi(irq);
+    }
+
     fn irq_init(
         &mut self,
         fdt_opt: Option<&Fdt>,

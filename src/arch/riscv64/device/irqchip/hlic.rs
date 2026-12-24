@@ -1,6 +1,6 @@
 use crate::{
     dtb::{
-        irqchip::{InterruptController, InterruptHandler, IrqCell, IrqDesc, IRQ_CHIP},
+        irqchip::{InterruptController, InterruptHandler, IrqCell, IrqDesc, IrqDispatch, IRQ_CHIP},
         Fdt,
     },
     sync::CleanLockToken,
@@ -46,24 +46,17 @@ pub unsafe fn interrupt(hart: usize, interrupt: usize, token: &mut CleanLockToke
         let virq = IRQ_CHIP
             .irq_to_virq(ic_idx, interrupt as u32)
             .unwrap_or_else(|| panic!("HLIC doesn't know of interrupt {}", interrupt));
-        match &mut IRQ_CHIP.irq_desc[virq].handler {
-            Some(handler) => {
-                handler.irq_handler(virq as u32, token);
-            }
-            _ => match IRQ_CHIP.irq_desc[virq].basic.child_ic_idx {
-                Some(ic_idx) => {
-                    IRQ_CHIP.irq_chip_list.chips[ic_idx]
-                        .ic
-                        .irq_handler(virq as u32, token);
-                }
-                _ => {
-                    panic!(
-                        "Unconnected interrupt {} occurred on hlic connected to hart {}",
-                        interrupt, hart
-                    );
-                }
-            },
+        let connected = {
+            let descriptor = &IRQ_CHIP.irq_desc[virq];
+            descriptor.handler.is_some() || !descriptor.basic.child_ic_indices.is_empty()
+        };
+        if !connected {
+            panic!(
+                "Unconnected interrupt {} occurred on hlic connected to hart {}",
+                interrupt, hart
+            );
         }
+        IRQ_CHIP.trigger_virq(virq as u32, token);
     }
 }
 
@@ -98,6 +91,19 @@ impl InterruptHandler for Hlic {
 }
 
 impl InterruptController for Hlic {
+    fn irq_handler_with_dispatch(
+        &mut self,
+        irq: u32,
+        _token: &mut CleanLockToken,
+        dispatch: &mut IrqDispatch,
+    ) {
+        assert!(irq < 16, "Unsupported HLIC interrupt raised!");
+        let virq = self.virq_base as u32 + irq;
+        if !dispatch.enqueue(virq) {
+            error!("HLIC dispatch queue full for virtual IRQ {}", virq);
+        }
+    }
+
     fn irq_init(
         &mut self,
         fdt_opt: Option<&Fdt>,

@@ -6,8 +6,80 @@ use alloc::{boxed::Box, vec::Vec};
 use fdt::properties::PHandle;
 use syscall::{Error, Result, EINVAL};
 
+/// Optional acknowledgement requested by a leaf handler.
+///
+/// The IRQ core performs the controller EOI only after the handler borrow has
+/// ended. This is required by cascaded controllers such as R_INTC, whose local
+/// latch ACK must not recursively borrow the global IRQ chip from IRQ context.
+pub struct IrqAck {
+    requested: bool,
+}
+
+impl IrqAck {
+    pub const fn new() -> Self {
+        Self { requested: false }
+    }
+
+    pub fn acknowledge(&mut self) {
+        self.requested = true;
+    }
+}
+
 pub trait InterruptHandler {
     fn irq_handler(&mut self, irq: u32, token: &mut CleanLockToken);
+
+    fn irq_handler_with_ack(
+        &mut self,
+        irq: u32,
+        token: &mut CleanLockToken,
+        _ack: &mut IrqAck,
+    ) {
+        self.irq_handler(irq, token);
+    }
+}
+
+/// Maximum number of virtual IRQs dispatched from one acknowledged root IRQ.
+///
+/// The queue is stack-local and allocation-free because interrupt dispatch must
+/// not depend on the kernel heap being available or re-entrant.
+pub const IRQ_DISPATCH_CAPACITY: usize = 128;
+
+/// FIFO of virtual IRQs generated while draining one interrupt cascade.
+pub struct IrqDispatch {
+    pending: [u32; IRQ_DISPATCH_CAPACITY],
+    next_read: usize,
+    next_write: usize,
+}
+
+impl IrqDispatch {
+    pub const fn new() -> Self {
+        Self {
+            pending: [0; IRQ_DISPATCH_CAPACITY],
+            next_read: 0,
+            next_write: 0,
+        }
+    }
+
+    /// Append a valid virtual IRQ. Returns false for invalid IDs or overflow.
+    pub fn enqueue(&mut self, virq: u32) -> bool {
+        if virq >= 1024 || self.next_write >= IRQ_DISPATCH_CAPACITY {
+            return false;
+        }
+
+        self.pending[self.next_write] = virq;
+        self.next_write += 1;
+        true
+    }
+
+    fn next(&mut self) -> Option<u32> {
+        if self.next_read >= self.next_write {
+            return None;
+        }
+
+        let virq = self.pending[self.next_read];
+        self.next_read += 1;
+        Some(virq)
+    }
 }
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
@@ -16,6 +88,15 @@ pub enum IrqCell {
     L1(u32),
     L2(u32, u32),
     L3(u32, u32, u32),
+}
+
+fn parse_irq_cell(irq_data: &[u32]) -> Result<IrqCell, Error> {
+    match irq_data.len() {
+        1 => Ok(IrqCell::L1(irq_data[0])),
+        2 => Ok(IrqCell::L2(irq_data[0], irq_data[1])),
+        3 => Ok(IrqCell::L3(irq_data[0], irq_data[1], irq_data[2])),
+        _ => Err(Error::new(EINVAL)),
+    }
 }
 
 pub trait InterruptController: InterruptHandler {
@@ -39,6 +120,25 @@ pub trait InterruptController: InterruptHandler {
     }
     fn irq_xlate(&self, irq_data: IrqCell) -> Result<usize>;
     fn irq_to_virq(&self, hwirq: u32) -> Option<usize>;
+
+    /// Handle a cascaded interrupt without recursively borrowing IRQ_CHIP.
+    ///
+    /// Simple/root controllers can keep the legacy handler. Cascaded
+    /// controllers should override this method and enqueue child virtual IRQs;
+    /// the core drains those targets after the controller borrow has ended.
+    fn irq_handler_with_dispatch(
+        &mut self,
+        irq: u32,
+        token: &mut CleanLockToken,
+        _dispatch: &mut IrqDispatch,
+    ) {
+        self.irq_handler(irq, token);
+    }
+
+    /// Notify a controller that one of its parent specifiers was attached
+    /// to a concrete parent VIRQ. Multi-line cascades use this to associate
+    /// each physical parent input with the correct local bank.
+    fn irq_parent_connected(&mut self, _parent_interrupt: IrqCell, _parent_virq: usize) {}
 }
 
 /// The host test build exercises FDT graph parsing without an architecture
@@ -68,10 +168,18 @@ pub struct IrqChipList {
 
 pub struct IrqDescItem {
     pub idx: usize,
-    pub ic_idx: usize,               //ic idx in irq chip list
-    pub child_ic_idx: Option<usize>, //ic idx in irq chip list
-    pub ic_irq: u32,                 //hwirq in ic
+    pub ic_idx: usize,                 // ic idx in irq chip list
+    pub child_ic_indices: Vec<usize>,  // all child controllers attached to this VIRQ
+    pub ic_irq: u32,                   // hwirq in ic
     pub used: bool,
+}
+
+impl IrqDescItem {
+    fn add_child_controller(&mut self, child_ic_idx: usize) {
+        if !self.child_ic_indices.contains(&child_ic_idx) {
+            self.child_ic_indices.push(child_ic_idx);
+        }
+    }
 }
 
 pub struct IrqDesc {
@@ -457,11 +565,9 @@ impl IrqChipList {
                 return Err(irq_graph_error("duplicate interrupt-controller phandle"));
             }
 
-            // Build only the interrupt domains that have a real implementation.
-            // The H3 R_INTC and PIO nexus nodes are valid FDT controllers, but
-            // their cascaded GPIO/RTC interrupt paths are not implemented yet.
-            // Skipping them keeps the real GIC root and architected timer usable
-            // without pretending that Null is a functioning cascade.
+            // Build only interrupt domains with concrete implementations.
+            // H3 R_INTC, Main PIO and R_PIO have real cascaded drivers; unknown
+            // FDT domains are skipped rather than represented by Null.
             let Some(ic) = new_irqchip(compatible) else {
                 warn!(
                     "ignoring unsupported interrupt controller: node={}, compatible={}, phandle={:#010x}",
@@ -574,17 +680,29 @@ impl IrqChipList {
             };
 
             for (parent_index, parent_interrupt) in parent_connections {
-                let virq = self
-                    .chips
-                    .get(parent_index)
-                    .ok_or_else(|| irq_graph_error("resolved parent index is out of range"))?
+                let virq = {
+                    let parent = self
+                        .chips
+                        .get_mut(parent_index)
+                        .ok_or_else(|| irq_graph_error("resolved parent index is out of range"))?;
+                    parent
+                        .ic
+                        .irq_configure(parent_interrupt)
+                        .map_err(|_| irq_graph_error("parent controller rejected interrupt trigger configuration"))?;
+                    parent
+                        .ic
+                        .irq_xlate(parent_interrupt)
+                        .map_err(|_| irq_graph_error("parent controller rejected child interrupt specifier"))?
+                };
+                self.chips
+                    .get_mut(current_index)
+                    .ok_or_else(|| irq_graph_error("current child controller index is out of range"))?
                     .ic
-                    .irq_xlate(parent_interrupt)
-                    .map_err(|_| irq_graph_error("parent controller rejected child interrupt specifier"))?;
+                    .irq_parent_connected(parent_interrupt, virq);
                 let descriptor = irq_desc
                     .get_mut(virq)
                     .ok_or_else(|| irq_graph_error("translated virtual IRQ exceeds descriptor table"))?;
-                descriptor.basic.child_ic_idx = Some(current_index);
+                descriptor.basic.add_child_controller(current_index);
             }
         }
 
@@ -593,7 +711,6 @@ impl IrqChipList {
 }
 
 pub struct IrqChipCore {
-    //TODO: support multi level interrupt constrollers
     pub irq_chip_list: IrqChipList,
     pub irq_desc: [IrqDesc; 1024],
 }
@@ -630,12 +747,7 @@ impl IrqChipCore {
     }
 
     pub fn irq_xlate(&self, ic_idx: usize, irq_data: &[u32]) -> Result<usize, Error> {
-        let irq_data = match irq_data.len() {
-            1 => IrqCell::L1(irq_data[0]),
-            2 => IrqCell::L2(irq_data[0], irq_data[1]),
-            3 => IrqCell::L3(irq_data[0], irq_data[1], irq_data[2]),
-            _ => return Err(Error::new(EINVAL)),
-        };
+        let irq_data = parse_irq_cell(irq_data)?;
         self.irq_chip_list
             .chips
             .get(ic_idx)
@@ -644,27 +756,99 @@ impl IrqChipCore {
             .irq_xlate(irq_data)
     }
 
-    pub fn trigger_virq(&mut self, virq: u32, token: &mut CleanLockToken) {
-        if virq < 1024 {
-            let desc = &mut self.irq_desc[virq as usize];
-            match &mut desc.handler {
-                Some(handler) => {
-                    handler.irq_handler(virq, token);
+    /// Program the trigger type for a translated device IRQ before reserving it.
+    pub fn irq_configure(&mut self, ic_idx: usize, irq_data: &[u32]) -> Result<(), Error> {
+        let irq_data = parse_irq_cell(irq_data)?;
+        self.irq_chip_list
+            .chips
+            .get_mut(ic_idx)
+            .ok_or_else(|| Error::new(EINVAL))?
+            .ic
+            .irq_configure(irq_data)
+            .map_err(|_| Error::new(EINVAL))
+    }
+
+    /// Dispatch one root VIRQ and iteratively drain every cascaded target.
+    ///
+    /// Controller handlers enqueue child VIRQs into a bounded FIFO. This avoids
+    /// recursively borrowing the global IRQ_CHIP while a controller is already
+    /// mutably borrowed, and permits multiple child controllers on one parent.
+    pub fn trigger_virq(&mut self, virq: u32, token: &mut CleanLockToken) -> bool {
+        let cascaded_root = self
+            .irq_desc
+            .get(virq as usize)
+            .is_some_and(|desc| desc.handler.is_none() && !desc.basic.child_ic_indices.is_empty());
+        let mut dispatch = IrqDispatch::new();
+        if !dispatch.enqueue(virq) {
+            error!("invalid root virtual IRQ {} rejected", virq);
+            return false;
+        }
+
+        while let Some(current_virq) = dispatch.next() {
+            let IrqChipCore {
+                irq_chip_list,
+                irq_desc,
+            } = self;
+            let Some(desc) = irq_desc.get_mut(current_virq as usize) else {
+                error!("virtual IRQ {} is outside the descriptor table", current_virq);
+                continue;
+            };
+
+            if desc.handler.is_some() {
+                // A registered leaf handler retains precedence over cascades.
+                // It may request a local controller ACK; perform that only
+                // after the handler's mutable borrow has ended.
+                let ic_idx = desc.basic.ic_idx;
+                let hwirq = desc.basic.ic_irq;
+                let mut ack = IrqAck::new();
+                if let Some(handler) = desc.handler.as_mut() {
+                    handler.irq_handler_with_ack(current_virq, token, &mut ack);
                 }
-                _ => {
-                    if let Some(ic_idx) = desc.basic.child_ic_idx {
-                        self.irq_chip_list.chips[ic_idx].ic.irq_handler(virq, token);
-                    } else {
-                        irq_trigger(virq as u8, token);
+                if ack.requested {
+                    match irq_chip_list.chips.get_mut(ic_idx) {
+                        Some(chip) => chip.ic.irq_eoi(hwirq),
+                        None => {
+                            error!(
+                                "VIRQ {} requested ACK from missing controller {}",
+                                current_virq, ic_idx
+                            );
+                        }
+                    }
+                }
+                continue;
+            }
+
+            if desc.basic.child_ic_indices.is_empty() {
+                irq_trigger(current_virq as u8, token);
+                continue;
+            }
+
+            for child_ic_idx in desc.basic.child_ic_indices.iter().copied() {
+                match irq_chip_list.chips.get_mut(child_ic_idx) {
+                    Some(child) => child.ic.irq_handler_with_dispatch(
+                        current_virq,
+                        token,
+                        &mut dispatch,
+                    ),
+                    None => {
+                        error!(
+                            "virtual IRQ {} references missing child controller {}",
+                            current_virq, child_ic_idx
+                        );
                     }
                 }
             }
         }
+
+        cascaded_root
     }
 
     pub fn init(&mut self, fdt_opt: Option<&Fdt>) -> Result<()> {
         for (i, desc) in self.irq_desc.iter_mut().enumerate() {
             desc.basic.idx = i;
+            // The device tree can be reinitialized; do not retain stale
+            // cascade links from a previous controller graph.
+            desc.basic.child_ic_indices.clear();
         }
         if let Some(fdt) = fdt_opt {
             let fallible_fdt = crate::dtb::fallible_global_dtb()
@@ -711,7 +895,7 @@ const INIT_IRQ_DESC: IrqDesc = IrqDesc {
         idx: 0,
         ic_idx: 0,
         ic_irq: 0,
-        child_ic_idx: None,
+        child_ic_indices: Vec::new(),
         used: false,
     },
     handler: INIT_HANDLER,
@@ -728,19 +912,50 @@ pub fn init(fdt: &Fdt) {
     }
 }
 
-pub fn register_irq(virq: u32, handler: Box<dyn InterruptHandler>) {
+/// Register a handler only when its descriptor is both unused and unreserved.
+///
+/// Unlike the legacy logging-only wrapper, this reports failure so test probes
+/// and transactional setup paths can roll back without publishing partial state.
+pub fn try_register_irq(virq: u32, handler: Box<dyn InterruptHandler>) -> bool {
     if virq >= 1024 {
-        error!("irq {} exceed 1024!!!", virq);
-        return;
+        error!("irq {} exceeds descriptor table", virq);
+        return false;
     }
 
     unsafe {
-        if IRQ_CHIP.irq_desc[virq as usize].handler.is_some() {
-            error!("irq {} has already been registered!", virq);
-            return;
+        let descriptor = &mut IRQ_CHIP.irq_desc[virq as usize];
+        if descriptor.handler.is_some() || descriptor.basic.used {
+            return false;
         }
 
-        IRQ_CHIP.irq_desc[virq as usize].handler = Some(handler);
+        descriptor.handler = Some(handler);
+        true
+    }
+}
+
+/// Remove a handler after its descriptor has been disabled.
+///
+/// This is intentionally restricted to unreserved descriptors. Callers must
+/// disable the source first so no interrupt can race with handler removal.
+pub fn unregister_irq(virq: u32) -> bool {
+    if virq >= 1024 {
+        return false;
+    }
+
+    unsafe {
+        let descriptor = &mut IRQ_CHIP.irq_desc[virq as usize];
+        if descriptor.basic.used {
+            return false;
+        }
+
+        descriptor.handler.take().is_some()
+    }
+}
+
+/// Compatibility wrapper for existing callers that do not need rollback.
+pub fn register_irq(virq: u32, handler: Box<dyn InterruptHandler>) {
+    if !try_register_irq(virq, handler) {
+        error!("irq {} has already been registered or reserved!", virq);
     }
 }
 
@@ -1128,5 +1343,41 @@ mod tests {
         let parents = alloc::vec![alloc::vec![1], alloc::vec![0]];
         assert_eq!(topological_order(&parents), None);
     }
+    #[test]
+    fn one_parent_virq_retains_multiple_distinct_child_controllers() {
+        let mut descriptor = super::IrqDescItem {
+            idx: 0,
+            ic_idx: 0,
+            child_ic_indices: Vec::new(),
+            ic_irq: 0,
+            used: false,
+        };
+
+        descriptor.add_child_controller(3);
+        descriptor.add_child_controller(7);
+        descriptor.add_child_controller(3);
+
+        assert_eq!(descriptor.child_ic_indices, alloc::vec![3, 7]);
+    }
+
+    #[test]
+    fn dispatch_queue_is_fifo_bounded_and_rejects_invalid_virqs() {
+        let mut dispatch = super::IrqDispatch::new();
+
+        for virq in 0..super::IRQ_DISPATCH_CAPACITY as u32 {
+            assert!(dispatch.enqueue(virq));
+        }
+
+        // Capacity is fixed for this root interrupt; no heap growth is allowed.
+        assert!(!dispatch.enqueue(200));
+        for virq in 0..super::IRQ_DISPATCH_CAPACITY as u32 {
+            assert_eq!(dispatch.next(), Some(virq));
+        }
+        assert_eq!(dispatch.next(), None);
+
+        let mut invalid = super::IrqDispatch::new();
+        assert!(!invalid.enqueue(1024));
+    }
+
 }
 

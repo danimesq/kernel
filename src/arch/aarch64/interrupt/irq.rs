@@ -23,7 +23,13 @@ unsafe fn dispatch() {
     if let Some(virq) = virq
         && virq < 1024
     {
-        unsafe { IRQ_CHIP.trigger_virq(virq as u32, &mut token) };
+        let cascaded = unsafe { IRQ_CHIP.trigger_virq(virq as u32, &mut token) };
+        // Complete a parent GIC interrupt after its cascaded controller has
+        // drained pending children. Direct leaf IRQs keep their existing
+        // userspace/kernel-handler acknowledgement contract.
+        if cascaded && hwirq < 1020 {
+            irqchip::end_root(raw_iar);
+        }
     } else {
         println!("unexpected irq num {}", hwirq);
         // IDs 1020..1023 are special/spurious GIC values and must not be

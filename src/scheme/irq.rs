@@ -221,6 +221,10 @@ impl IrqScheme {
                     if is_reserved(cpu_id, irq_number) {
                         return Err(Error::new(EEXIST));
                     }
+                    IRQ_CHIP
+                        .irq_configure(ic_idx, addr.as_slice())
+                        .or(Err(Error::new(EINVAL)))?;
+                    // set_reserved also calls the controller's irq_enable.
                     set_reserved(cpu_id, irq_number, true);
                     Some(IrqReservation {
                         cpu_id,
@@ -470,6 +474,8 @@ impl crate::scheme::KernelScheme for IrqScheme {
             ..
         } = handle
         {
+            // set_reserved also calls the controller's irq_disable before
+            // making this VIRQ reservable again.
             set_reserved(reservation.cpu_id, reservation.index, false);
         }
         Ok(())

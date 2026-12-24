@@ -96,5 +96,7 @@ pub(super) fn init(madt: Madt) {
             warn!("unsupported GIC version {}", gicd.gic_version);
         }
     }
-    unsafe { IRQ_CHIP.init(None) };
+    if let Err(error) = unsafe { IRQ_CHIP.init(None) } {
+        error!("failed to initialize ACPI interrupt controllers: {:?}", error);
+    }
 }
