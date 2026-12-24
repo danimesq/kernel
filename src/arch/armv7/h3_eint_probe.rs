@@ -20,6 +20,24 @@ use crate::{
 
 const PROBE_MAGIC: u32 = 0x4833_4549; // "H3EI"
 
+// Exactly one feature is selected by the trigger-matrix workflow. The default
+// remains level-high for the existing single-mode acceptance configuration.
+#[cfg(feature = "h3-nmi-trigger-level-low")]
+const NMI_TRIGGER_FLAGS: u32 = 8;
+#[cfg(feature = "h3-nmi-trigger-edge-falling")]
+const NMI_TRIGGER_FLAGS: u32 = 2;
+#[cfg(feature = "h3-nmi-trigger-level-high")]
+const NMI_TRIGGER_FLAGS: u32 = 4;
+#[cfg(feature = "h3-nmi-trigger-edge-rising")]
+const NMI_TRIGGER_FLAGS: u32 = 1;
+#[cfg(not(any(
+    feature = "h3-nmi-trigger-level-low",
+    feature = "h3-nmi-trigger-edge-falling",
+    feature = "h3-nmi-trigger-level-high",
+    feature = "h3-nmi-trigger-edge-rising"
+)))]
+const NMI_TRIGGER_FLAGS: u32 = 4;
+
 /// Layout consumed by scripts/test-h3-eint-runtime-qemu.py.
 /// Keep the fields as contiguous u32 atomics and preserve their order.
 #[repr(C, align(64))]
@@ -54,6 +72,7 @@ pub struct H3EintProbeState {
     pub nmi_ack: AtomicU32,
     pub nmi_parent_mask: AtomicU32,
     pub nmi_parent_unmask: AtomicU32,
+    pub nmi_trigger_flags: AtomicU32,
 }
 
 #[unsafe(no_mangle)]
@@ -88,6 +107,7 @@ pub static H3_EINT_PROBE_STATE: H3EintProbeState = H3EintProbeState {
     nmi_ack: AtomicU32::new(0),
     nmi_parent_mask: AtomicU32::new(0),
     nmi_parent_unmask: AtomicU32::new(0),
+    nmi_trigger_flags: AtomicU32::new(0),
 };
 
 struct EintCounter {
@@ -277,7 +297,7 @@ pub(crate) fn init(fdt: &Fdt<'_>) {
         error!("H3 EINT probe: R_INTC controller was not found");
         return;
     };
-    let nmi_specifier = [0, 4];
+    let nmi_specifier = [0, NMI_TRIGGER_FLAGS];
     let nmi_virq = match unsafe { IRQ_CHIP.irq_xlate(r_intc_ic, &nmi_specifier) }
         .and_then(|virq| u8::try_from(virq).map_err(|_| syscall::Error::new(syscall::error::EINVAL)))
     {
@@ -301,6 +321,9 @@ pub(crate) fn init(fdt: &Fdt<'_>) {
         return;
     }
     set_reserved(LogicalCpuId::BSP, nmi_virq, true);
+    H3_EINT_PROBE_STATE
+        .nmi_trigger_flags
+        .store(NMI_TRIGGER_FLAGS, Ordering::Release);
 
     H3_EINT_PROBE_STATE.magic.store(PROBE_MAGIC, Ordering::Release);
     H3_EINT_PROBE_STATE.ready.store(1, Ordering::Release);
