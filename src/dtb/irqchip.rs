@@ -537,11 +537,9 @@ impl IrqChipList {
                 return Err(irq_graph_error("duplicate interrupt-controller phandle"));
             }
 
-            // Build only the interrupt domains that have a real implementation.
-            // The H3 R_INTC and PIO nexus nodes are valid FDT controllers, but
-            // their cascaded GPIO/RTC interrupt paths are not implemented yet.
-            // Skipping them keeps the real GIC root and architected timer usable
-            // without pretending that Null is a functioning cascade.
+            // Build only interrupt domains with concrete implementations.
+            // H3 R_INTC, Main PIO and R_PIO have real cascaded drivers; unknown
+            // FDT domains are skipped rather than represented by Null.
             let Some(ic) = new_irqchip(compatible) else {
                 warn!(
                     "ignoring unsupported interrupt controller: node={}, compatible={}, phandle={:#010x}",

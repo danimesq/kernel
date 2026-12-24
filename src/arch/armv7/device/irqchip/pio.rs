@@ -342,6 +342,10 @@ impl InterruptController for SunxiPio {
         let bank = (hwirq / IRQ_PER_BANK) as usize;
         let pin = hwirq % IRQ_PER_BANK;
         self.enabled[hwirq as usize] = false;
+        // A handle may close while a level event is outstanding. Cancel the
+        // old owner's mask state but keep the hardware source masked; a later
+        // reservation can enable it and receive any still-pending level.
+        self.level_masked[hwirq as usize] = false;
         let control = control_offset(bank);
         let current = read32(self.base, control);
         write32(self.base, control, current & !(1 << pin));
