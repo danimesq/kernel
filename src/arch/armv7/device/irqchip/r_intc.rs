@@ -114,17 +114,24 @@ impl RIntc {
         let hwirq = self
             .nmi_parent_hwirq
             .ok_or_else(|| Error::new(EINVAL))?;
-        if enabled {
+        let result = if enabled {
             super::gic::enable_local_irq(hwirq)
         } else {
             super::gic::disable_local_irq(hwirq)
+        };
+        if result.is_ok() {
+            dsb();
         }
+        result
     }
 }
 
 impl InterruptHandler for RIntc {
     fn irq_handler(&mut self, _irq: u32, _token: &mut CleanLockToken) {}
 
+}
+
+impl InterruptController for RIntc {
     fn irq_handler_with_dispatch(
         &mut self,
         parent_virq: u32,
@@ -170,9 +177,7 @@ impl InterruptHandler for RIntc {
             self.ack_nmi();
         }
     }
-}
 
-impl InterruptController for RIntc {
     fn irq_init(
         &mut self,
         fdt_opt: Option<&Fdt>,
