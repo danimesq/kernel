@@ -95,7 +95,11 @@ pub(crate) fn w1c_mask(pending: u32, queued: u32) -> u32 {
 /// A leaf ACK must not clear edge-triggered status a second time: a new edge
 /// may have arrived after dispatch already cleared the original edge.
 pub(crate) fn leaf_ack_w1c_mask(bit: u32, level_was_masked: bool) -> u32 {
-    if level_was_masked { bit } else { 0 }
+    if level_was_masked {
+        bit
+    } else {
+        0
+    }
 }
 
 pub(crate) fn queue_pending(

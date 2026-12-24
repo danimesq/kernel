@@ -76,7 +76,6 @@ jobs:
             src/arch/armv7/device/irqchip/mod.rs \
             src/arch/armv7/device/irqchip/pio.rs \
             src/arch/armv7/device/irqchip/r_intc.rs \
-            src/dtb/mod.rs \
             src/dtb/sunxi_pio.rs \
             src/dtb/sunxi_r_intc.rs 2>&1 | tee -a rustfmt.log
 
