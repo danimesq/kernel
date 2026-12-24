@@ -471,7 +471,7 @@ def main() -> None:
             # Assert the local NMI only after PIO deliveries have completed.
             # The kernel configured level-high and ACKs through the R_INTC VIRQ.
             qtest.set_input("/machine/soc/r_intc", "NMI", 0, 1)
-            wait_for_state(
+            nmi_state = wait_for_state(
                 qtest,
                 state_address,
                 lambda state: (
@@ -485,6 +485,8 @@ def main() -> None:
                 "local R_INTC NMI delivery and deferred level ACK",
                 interval=0.005,
             )
+            eoi_before_deassert = nmi_state["gic_eoi_spi32"]
+            ack_before_deassert = nmi_state["nmi_ack"]
             qtest.set_input("/machine/soc/r_intc", "NMI", 0, 0)
 
             # A level source remains latched until the kernel services the
@@ -494,7 +496,11 @@ def main() -> None:
             while time.monotonic() < deassert_deadline:
                 pending = qtest.read32(0x01F00C10) & 1
                 final_state = qtest.read_state(state_address)
-                if pending == 0 and final_state["gic_eoi_spi32"] >= 1:
+                if (
+                    pending == 0
+                    and final_state["gic_eoi_spi32"] > eoi_before_deassert
+                    and final_state["nmi_ack"] > ack_before_deassert
+                ):
                     break
                 time.sleep(0.005)
             else:
