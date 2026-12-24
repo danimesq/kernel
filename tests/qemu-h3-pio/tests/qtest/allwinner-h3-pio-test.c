@@ -82,9 +82,12 @@ static void test_main_pio_multiple_pending_pins(void)
     qtest_set_irq_in(s, "/machine/soc/pio", "PA", 5, 0);
     qtest_writel(s, irq_ctrl_addr(H3_MAIN_PIO_BASE, 0), mask);
 
+    /* Capture one edge, then inject a second pin before the first W1C ACK. */
     qtest_set_irq_in(s, "/machine/soc/pio", "PA", 0, 1);
-    qtest_set_irq_in(s, "/machine/soc/pio", "PA", 5, 1);
+    g_assert_cmphex(qtest_readl(s, irq_status_addr(H3_MAIN_PIO_BASE, 0)),
+                    ==, 1u << 0);
 
+    qtest_set_irq_in(s, "/machine/soc/pio", "PA", 5, 1);
     g_assert_cmphex(qtest_readl(s, irq_status_addr(H3_MAIN_PIO_BASE, 0)),
                     ==, mask);
     g_assert_true(qtest_get_irq(s, 11));
@@ -168,6 +171,30 @@ static void test_main_pio_level_reasserts_after_w1c(void)
     qtest_quit(s);
 }
 
+static void test_main_pio_low_level_reasserts_after_w1c(void)
+{
+    QTestState *s = h3_pio_test_init();
+
+    set_pin_mux(s, H3_MAIN_PIO_BASE, 0, 4);
+    set_irq_mode(s, H3_MAIN_PIO_BASE, 0, 4, IRQ_LEVEL_LOW);
+    qtest_set_irq_in(s, "/machine/soc/pio", "PA", 4, 0);
+    qtest_writel(s, irq_ctrl_addr(H3_MAIN_PIO_BASE, 0), 1u << 4);
+
+    g_assert_true(qtest_get_irq(s, 11));
+    qtest_writel(s, irq_status_addr(H3_MAIN_PIO_BASE, 0), 1u << 4);
+    g_assert_cmphex(qtest_readl(s, irq_status_addr(H3_MAIN_PIO_BASE, 0)),
+                    ==, 1u << 4);
+    g_assert_true(qtest_get_irq(s, 11));
+
+    qtest_set_irq_in(s, "/machine/soc/pio", "PA", 4, 1);
+    qtest_writel(s, irq_status_addr(H3_MAIN_PIO_BASE, 0), 1u << 4);
+    g_assert_cmphex(qtest_readl(s, irq_status_addr(H3_MAIN_PIO_BASE, 0)),
+                    ==, 0);
+    g_assert_false(qtest_get_irq(s, 11));
+
+    qtest_quit(s);
+}
+
 static void test_r_pio_pl11_to_gic_spi45(void)
 {
     QTestState *s = h3_pio_test_init();
@@ -197,8 +224,10 @@ int main(int argc, char **argv)
                    test_main_pio_multiple_pending_pins);
     qtest_add_func("/allwinner-h3/pio/main/two-parent-banks",
                    test_main_pio_two_parent_banks);
-    qtest_add_func("/allwinner-h3/pio/main/level-w1c",
+    qtest_add_func("/allwinner-h3/pio/main/level-high-w1c",
                    test_main_pio_level_reasserts_after_w1c);
+    qtest_add_func("/allwinner-h3/pio/main/level-low-w1c",
+                   test_main_pio_low_level_reasserts_after_w1c);
     qtest_add_func("/allwinner-h3/pio/rtc/pl11-parent",
                    test_r_pio_pl11_to_gic_spi45);
 
