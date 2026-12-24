@@ -121,6 +121,11 @@ sys_fdstat = []
 armv7-forcekill-probe = []
 # Boots real H3 PIO EINT VIRQs and exports counters for the QEMU TCG acceptance harness.
 h3-eint-runtime-probe = []
+# Select one local H3 R_INTC NMI pad trigger mode for runtime acceptance.
+h3-nmi-trigger-level-low = []
+h3-nmi-trigger-edge-falling = []
+h3-nmi-trigger-level-high = []
+h3-nmi-trigger-edge-rising = []
 
 [profile.dev]
 # Avoids having to define the eh_personality lang item and reduces kernel size
