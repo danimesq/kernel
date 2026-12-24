@@ -35,7 +35,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: qemu/qemu
-          ref: master
+          ref: 096b0687e608d8b29fb16768af27c46bb4a44da1
           path: qemu
           fetch-depth: 1
 
@@ -50,11 +50,17 @@ jobs:
             libfdt-dev \
             libglib2.0-dev \
             libpixman-1-dev \
-            meson \
             ninja-build \
             pkg-config \
+            python3-pip \
             python3-venv \
             zlib1g-dev
+
+      - name: Install a current Meson build tool
+        run: |
+          python3 -m venv "$RUNNER_TEMP/meson-env"
+          "$RUNNER_TEMP/meson-env/bin/pip" install --upgrade pip meson
+          echo "$RUNNER_TEMP/meson-env/bin" >> "$GITHUB_PATH"
 
       - name: Build QEMU and run H3 PIO QTests
         run: bash kernel/scripts/test-qemu-h3-pio.sh "$GITHUB_WORKSPACE/qemu"
