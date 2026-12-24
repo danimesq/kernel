@@ -93,7 +93,19 @@ class QTestClient:
         self.reader = connection.makefile("r", encoding="ascii", newline="\n")
 
     def command(self, command: str) -> str:
-        self.connection.sendall((command + "\n").encode("ascii"))
+        self.connection.sendall((command + "\\n").encode("ascii"))
+        return self._read_response(command)
+
+    def commands(self, commands: list[str]) -> None:
+        # Send independent pin transitions as one QTest input batch. QEMU's
+        # server drains every complete line from the same input buffer before
+        # returning to the main loop, while TCG continues to execute the CPU.
+        payload = "".join(command + "\\n" for command in commands)
+        self.connection.sendall(payload.encode("ascii"))
+        for command in commands:
+            self._read_response(command)
+
+    def _read_response(self, command: str) -> str:
         while True:
             line = self.reader.readline()
             if not line:
@@ -326,12 +338,15 @@ def main() -> None:
                 "PA0 and the injected-during-W1C PA5 VIRQ deliveries",
             )
 
-            # Queue two independent parent domains while the CPU is stopped,
-            # then let the guest drain both banks and the RTC PIO domain.
-            qmp.command("stop")
-            qtest.set_input("/machine/soc/pio", "PG", 13, 1)
-            qtest.set_input("/machine/soc/r_pio", "PL", 11, 0)
-            qmp.command("cont")
+            # Inject two independent parent domains as one live QTest
+            # batch. The guest is never paused here: GIC SPI 17 and SPI 45
+            # can become pending while the PA cascade is completing its EOI.
+            qtest.commands(
+                [
+                    "set_irq_in /machine/soc/pio PG 13 1",
+                    "set_irq_in /machine/soc/r_pio PL 11 0",
+                ]
+            )
 
             final_state = wait_for_state(
                 qtest,
