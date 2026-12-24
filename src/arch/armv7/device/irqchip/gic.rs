@@ -125,6 +125,19 @@ pub(crate) fn enable_local_irq(hwirq: u32) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn disable_local_irq(hwirq: u32) -> Result<()> {
+    let distributor = GICD_BASE.load(Ordering::Acquire);
+    if distributor == 0 || hwirq >= 1020 {
+        return Err(Error::new(EINVAL));
+    }
+    write32(
+        distributor,
+        GICD_ICENABLER + 4 * (hwirq / 32),
+        1 << (hwirq % 32),
+    );
+    Ok(())
+}
+
 pub(crate) fn acknowledge_local() -> Option<u32> {
     let interface = GICC_BASE.load(Ordering::Acquire);
     (interface != 0).then(|| read32(interface, GICC_IAR))
@@ -143,11 +156,49 @@ pub(crate) fn end_local(raw_iar: u32) -> bool {
 
 pub(crate) fn virq_for(raw_iar: u32) -> Option<usize> {
     let hwirq = raw_iar & 0x3FF;
+    virq_for_hwirq(hwirq)
+}
+
+/// Translate a GIC SPI specifier to the kernel's descriptor index.
+pub(crate) fn virq_for_spi(spi: u32) -> Option<usize> {
+    virq_for_hwirq(spi.checked_add(32)?)
+}
+
+/// Translate a GIC hardware interrupt number to a descriptor index.
+pub(crate) fn virq_for_hwirq(hwirq: u32) -> Option<usize> {
     if hwirq >= IRQ_COUNT.load(Ordering::Acquire) as u32 {
         None
     } else {
         Some(IRQ_BASE.load(Ordering::Acquire) + hwirq as usize)
     }
+}
+
+/// Configure a GIC SPI on behalf of a hierarchical interrupt domain.
+pub(crate) fn configure_spi(spi: u32, flags: u32) -> Result<()> {
+    let hwirq = spi.checked_add(32).ok_or_else(|| Error::new(EINVAL))?;
+    if hwirq >= IRQ_COUNT.load(Ordering::Acquire) as u32 {
+        return Err(Error::new(EINVAL));
+    }
+
+    let edge = match flags & 0xF {
+        1 => true,
+        4 => false,
+        _ => return Err(Error::new(EINVAL)),
+    };
+    let distributor = GICD_BASE.load(Ordering::Acquire);
+    if distributor == 0 {
+        return Err(Error::new(EINVAL));
+    }
+
+    let offset = GICD_ICFGR + (hwirq / 16) * 4;
+    let shift = (hwirq % 16) * 2;
+    let mut value = read32(distributor, offset);
+    value &= !(0b11 << shift);
+    if edge {
+        value |= 0b10 << shift;
+    }
+    write32(distributor, offset, value);
+    Ok(())
 }
 
 pub(crate) fn send_sgi(sgi: u8, target_mask: Option<u8>) -> Result<()> {
@@ -318,6 +369,9 @@ impl InterruptController for GicV2 {
     fn irq_configure(&mut self, irq_data: IrqCell) -> Result<()> {
         let (hwirq, flags) = match irq_data {
             IrqCell::L3(0, irq, flags) => (irq.checked_add(32), flags),
+            // PPIs are level-sensitive in the H3 timer/CPU interrupt paths;
+            // their local configuration remains at the GIC reset default.
+            IrqCell::L3(1, _, flags) if matches!(flags & 0xF, 4 | 8) => return Ok(()),
             _ => return Err(Error::new(EINVAL)),
         };
         let hwirq = hwirq.ok_or_else(|| Error::new(EINVAL))?;

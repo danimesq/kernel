@@ -9,6 +9,8 @@ use crate::dtb::{
 };
 
 pub(crate) mod gic;
+mod pio;
+mod r_intc;
 
 pub(crate) fn new_irqchip(compatible: &str) -> Option<Box<dyn InterruptController>> {
     if compatible.contains("arm,cortex-a15-gic")
@@ -16,6 +18,18 @@ pub(crate) fn new_irqchip(compatible: &str) -> Option<Box<dyn InterruptControlle
         || compatible.contains("arm,arm11mp-gic")
     {
         Some(Box::new(gic::GicV2::new()))
+    } else if compatible.contains("allwinner,sun8i-h3-r-intc")
+        || compatible.contains("allwinner,sun6i-a31-r-intc")
+    {
+        Some(Box::new(r_intc::RIntc::new()))
+    } else if compatible.contains("allwinner,sun8i-h3-pinctrl") {
+        Some(Box::new(pio::SunxiPio::new_variant(
+            crate::dtb::sunxi_pio::PioVariant::Main,
+        )))
+    } else if compatible.contains("allwinner,sun8i-h3-r-pinctrl") {
+        Some(Box::new(pio::SunxiPio::new_variant(
+            crate::dtb::sunxi_pio::PioVariant::Rtc,
+        )))
     } else {
         warn!("no ARMv7 interrupt-controller driver for {:?}", compatible);
         None
@@ -63,6 +77,8 @@ pub(crate) fn acknowledge_root() -> (u32, u32, Option<usize>) {
 
 pub(crate) fn end_root(raw_iar: u32) {
     if gic::end_local(raw_iar) {
+        #[cfg(feature = "h3-eint-runtime-probe")]
+        crate::arch::armv7::h3_eint_probe::record_gic_eoi(raw_iar & 0x3ff);
         return;
     }
     unsafe {
