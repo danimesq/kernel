@@ -379,17 +379,72 @@ def main() -> None:
             qtest.set_input("/machine/soc/pio", "PA", 5, 0)
             qtest.set_input("/machine/soc/pio", "PG", 13, 0)
             qtest.set_input("/machine/soc/r_pio", "PL", 11, 1)
+
+            # Prove the model can generate PA5 independently of the race hook.
+            # Clear this test edge while the guest is paused, then restore PA5
+            # low so the one-shot hook can inject a fresh rising edge in PA0 W1C.
+            qtest.set_input("/machine/soc/pio", "PA", 5, 1)
+            manual_pa5_status = qtest.read32(0x01C20A14)
+            if not (manual_pa5_status & (1 << 5)):
+                die(
+                    "manual PA5 rising edge did not latch in Main PIO: "
+                    f"status=0x{manual_pa5_status:08x}"
+                )
+            qtest.write32(0x01C20A14, 1 << 5)
+            qtest.set_input("/machine/soc/pio", "PA", 5, 0)
+            cleared_pa5_status = qtest.read32(0x01C20A14)
+            if cleared_pa5_status & (1 << 5):
+                die(
+                    "manual PA5 cleanup left a pending status bit: "
+                    f"status=0x{cleared_pa5_status:08x}"
+                )
+            hook_before_resume = qmp.command(
+                "qom-get",
+                {"path": pio_path, "property": "inject-pa5-on-w1c"},
+            )
+            if hook_before_resume is not True:
+                die(
+                    "manual PA5 validation unexpectedly consumed race hook: "
+                    f"QOM readback={hook_before_resume!r}"
+                )
+            print(
+                "H3 PIO manual PA5 edge PASS: "
+                f"latched=0x{manual_pa5_status:08x} "
+                f"cleared=0x{cleared_pa5_status:08x}"
+            )
+
             qmp.command("cont")
 
             # A single PA0 edge causes the QEMU model to raise PA5 from inside
             # PA0's W1C transaction. The guest must discover PA5 in its next
             # bounded drain pass without losing it to a second W1C.
             qtest.set_input("/machine/soc/pio", "PA", 0, 1)
+            after_pa0 = wait_for_state(
+                qtest,
+                state_address,
+                lambda state: state["pa0"] == 1,
+                "PA0 VIRQ delivery",
+            )
+            hook_after_pa0 = qmp.command(
+                "qom-get",
+                {"path": pio_path, "property": "inject-pa5-on-w1c"},
+            )
+            injected_pa5_status = qtest.read32(0x01C20A14)
+            if hook_after_pa0 is not False:
+                die(
+                    "PA0 W1C did not consume the one-shot PA5 race hook: "
+                    f"QOM readback={hook_after_pa0!r}; "
+                    f"status=0x{injected_pa5_status:08x}; state={after_pa0}"
+                )
+            print(
+                "H3 PIO PA0 W1C consumed PA5 race hook: "
+                f"status=0x{injected_pa5_status:08x}"
+            )
             after_pa = wait_for_state(
                 qtest,
                 state_address,
-                lambda state: state["pa0"] == 1 and state["pa5"] == 1,
-                "PA0 and the injected-during-W1C PA5 VIRQ deliveries",
+                lambda state: state["pa5"] == 1,
+                "PA5 VIRQ delivery after its in-W1C injection",
             )
 
             # Inject two independent parent domains as one live QTest
