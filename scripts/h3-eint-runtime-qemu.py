@@ -360,6 +360,11 @@ def main() -> None:
                 "PG13 and PL11 deliveries through the GIC and VIRQ dispatcher",
             )
 
+            # Freeze the guest only after every expected GIC EOI has completed,
+            # then take one stable mailbox snapshot for exact count assertions.
+            qmp.command("stop")
+            final_state = qtest.read_state(state_address)
+
             if final_state["magic"] != STATE_MAGIC or final_state["ready"] != 1:
                 die(f"probe mailbox magic/ready mismatch: {final_state}")
             if final_state["setup_errors"] != 0:
