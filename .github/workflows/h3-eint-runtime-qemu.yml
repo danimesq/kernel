@@ -89,7 +89,7 @@ jobs:
       - name: Install a current Meson build tool
         run: |
           python3 -m venv "$RUNNER_TEMP/meson-env"
-          "$RUNNER_TEMP/meson-env/bin/pip" install --upgrade pip meson setuptools
+          "$RUNNER_TEMP/meson-env/bin/pip" install --upgrade pip meson setuptools pyelftools
           echo "$RUNNER_TEMP/meson-env/bin" >> "$GITHUB_PATH"
 
       - name: Build the official initfs archive tool
