@@ -1,0 +1,60 @@
+name: QEMU H3 PIO EINT QTests
+
+on:
+  pull_request:
+    paths:
+      - "tests/qemu-h3-pio/**"
+      - "scripts/apply-qemu-h3-pio-model.sh"
+      - "scripts/test-qemu-h3-pio.sh"
+      - ".github/workflows/qemu-h3-pio-qtest.yml"
+  push:
+    branches:
+      - main
+    paths:
+      - "tests/qemu-h3-pio/**"
+      - "scripts/apply-qemu-h3-pio-model.sh"
+      - "scripts/test-qemu-h3-pio.sh"
+      - ".github/workflows/qemu-h3-pio-qtest.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  qemu-h3-pio:
+    name: Build QEMU and exercise H3 EINT input pins
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - name: Check out kernel test fixture
+        uses: actions/checkout@v4
+        with:
+          path: kernel
+
+      - name: Check out upstream QEMU
+        uses: actions/checkout@v4
+        with:
+          repository: qemu/qemu
+          ref: master
+          path: qemu
+          fetch-depth: 1
+
+      - name: Install QEMU build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential \
+            bison \
+            flex \
+            gettext \
+            libfdt-dev \
+            libglib2.0-dev \
+            libpixman-1-dev \
+            meson \
+            ninja-build \
+            pkg-config \
+            python3-venv \
+            zlib1g-dev
+
+      - name: Build QEMU and run H3 PIO QTests
+        run: bash kernel/scripts/test-qemu-h3-pio.sh "$GITHUB_WORKSPACE/qemu"
