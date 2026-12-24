@@ -1,0 +1,255 @@
+//! Feature-gated in-kernel acceptance probe for the Allwinner H3 EINT path.
+//!
+//! The probe reserves real DTB-described PIO VIRQs and records each stage in
+//! a fixed, exported structure. The QEMU TCG harness reads that structure
+//! through the guest physical address space, avoiding logging from IRQ context.
+
+use alloc::boxed::Box;
+use core::sync::atomic::{AtomicU32, Ordering};
+
+use fdt::properties::PHandle;
+
+use crate::{
+    arch::armv7::device::irqchip,
+    cpu_set::LogicalCpuId,
+    dtb::{
+        irqchip::{self, InterruptHandler, IrqCell, IRQ_CHIP},
+        Fdt,
+    },
+    scheme::irq::{register_irq, set_reserved},
+    sync::CleanLockToken,
+};
+
+const PROBE_MAGIC: u32 = 0x4833_4549; // "H3EI"
+
+/// Layout consumed by scripts/test-h3-eint-runtime-qemu.py.
+/// Keep the fields as contiguous u32 atomics and preserve their order.
+#[repr(C, align(64))]
+pub struct H3EintProbeState {
+    pub magic: AtomicU32,
+    pub ready: AtomicU32,
+    pub setup_errors: AtomicU32,
+    pub root_spi11: AtomicU32,
+    pub root_spi17: AtomicU32,
+    pub root_spi45: AtomicU32,
+    pub main_bank0: AtomicU32,
+    pub main_bank1: AtomicU32,
+    pub rtc_bank0: AtomicU32,
+    pub w1c_writes: AtomicU32,
+    pub w1c_main_bank0: AtomicU32,
+    pub w1c_main_bank1: AtomicU32,
+    pub w1c_rtc_bank0: AtomicU32,
+    pub gic_eoi_total: AtomicU32,
+    pub gic_eoi_spi11: AtomicU32,
+    pub gic_eoi_spi17: AtomicU32,
+    pub gic_eoi_spi45: AtomicU32,
+    pub pa0: AtomicU32,
+    pub pa5: AtomicU32,
+    pub pg13: AtomicU32,
+    pub pl11: AtomicU32,
+    pub sequence: AtomicU32,
+    pub last_w1c_sequence: AtomicU32,
+    pub last_eoi_sequence: AtomicU32,
+}
+
+#[unsafe(no_mangle)]
+pub static H3_EINT_PROBE_STATE: H3EintProbeState = H3EintProbeState {
+    magic: AtomicU32::new(0),
+    ready: AtomicU32::new(0),
+    setup_errors: AtomicU32::new(0),
+    root_spi11: AtomicU32::new(0),
+    root_spi17: AtomicU32::new(0),
+    root_spi45: AtomicU32::new(0),
+    main_bank0: AtomicU32::new(0),
+    main_bank1: AtomicU32::new(0),
+    rtc_bank0: AtomicU32::new(0),
+    w1c_writes: AtomicU32::new(0),
+    w1c_main_bank0: AtomicU32::new(0),
+    w1c_main_bank1: AtomicU32::new(0),
+    w1c_rtc_bank0: AtomicU32::new(0),
+    gic_eoi_total: AtomicU32::new(0),
+    gic_eoi_spi11: AtomicU32::new(0),
+    gic_eoi_spi17: AtomicU32::new(0),
+    gic_eoi_spi45: AtomicU32::new(0),
+    pa0: AtomicU32::new(0),
+    pa5: AtomicU32::new(0),
+    pg13: AtomicU32::new(0),
+    pl11: AtomicU32::new(0),
+    sequence: AtomicU32::new(0),
+    last_w1c_sequence: AtomicU32::new(0),
+    last_eoi_sequence: AtomicU32::new(0),
+};
+
+struct EintCounter {
+    counter: &'static AtomicU32,
+}
+
+impl InterruptHandler for EintCounter {
+    fn irq_handler(&mut self, _irq: u32, _token: &mut CleanLockToken) {
+        self.counter.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+fn compatible_phandle(fdt: &Fdt<'_>, compatible: &str) -> Option<u32> {
+    let node = fdt
+        .all_compatible(&[compatible])
+        .next()?;
+    crate::dtb::raw_u32_property(&node, "phandle")
+}
+
+fn controller_index(fdt: &Fdt<'_>, compatible: &str) -> Option<usize> {
+    let phandle = compatible_phandle(fdt, compatible)?;
+    unsafe { IRQ_CHIP.phandle_to_ic_idx(PHandle::new(phandle)) }
+}
+
+fn reserve_eint(
+    ic_index: usize,
+    gpio_bank: u32,
+    pin: u32,
+    trigger: u32,
+    counter: &'static AtomicU32,
+) -> bool {
+    let specifier = [gpio_bank, pin, trigger];
+    let virq = match unsafe { IRQ_CHIP.irq_xlate(ic_index, &specifier) } {
+        Ok(virq) => virq,
+        Err(_) => return false,
+    };
+    let Ok(virq_u8) = u8::try_from(virq) else {
+        return false;
+    };
+
+    if unsafe { IRQ_CHIP.irq_configure(ic_index, &specifier) }.is_err() {
+        return false;
+    }
+
+    // The descriptor handler must exist before the reservation enables the
+    // hardware source. set_reserved() is the single enable/disable path.
+    register_irq(
+        virq as u32,
+        Box::new(EintCounter { counter }),
+    );
+    set_reserved(LogicalCpuId::BSP, virq_u8, true);
+    true
+}
+
+/// Initialize after the DTB interrupt graph and all PIO controllers are ready.
+pub(crate) fn init(fdt: &Fdt<'_>) {
+    let Some(main_ic) = controller_index(fdt, "allwinner,sun8i-h3-pinctrl") else {
+        H3_EINT_PROBE_STATE.setup_errors.fetch_add(1, Ordering::Relaxed);
+        error!("H3 EINT probe: main PIO controller was not found");
+        return;
+    };
+    let Some(rtc_ic) = controller_index(fdt, "allwinner,sun8i-h3-r-pinctrl") else {
+        H3_EINT_PROBE_STATE.setup_errors.fetch_add(1, Ordering::Relaxed);
+        error!("H3 EINT probe: RTC PIO controller was not found");
+        return;
+    };
+
+    let tests = [
+        (
+            main_ic,
+            0,
+            0,
+            1,
+            &H3_EINT_PROBE_STATE.pa0,
+            "PA0",
+        ),
+        (
+            main_ic,
+            0,
+            5,
+            1,
+            &H3_EINT_PROBE_STATE.pa5,
+            "PA5",
+        ),
+        (
+            main_ic,
+            6,
+            13,
+            1,
+            &H3_EINT_PROBE_STATE.pg13,
+            "PG13",
+        ),
+        (
+            rtc_ic,
+            0,
+            11,
+            2,
+            &H3_EINT_PROBE_STATE.pl11,
+            "PL11",
+        ),
+    ];
+
+    let mut failed = false;
+    for (ic_index, gpio_bank, pin, trigger, counter, name) in tests {
+        if !reserve_eint(ic_index, gpio_bank, pin, trigger, counter) {
+            error!("H3 EINT probe: failed to reserve {}", name);
+            failed = true;
+        }
+    }
+
+    if failed {
+        H3_EINT_PROBE_STATE.setup_errors.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+
+    H3_EINT_PROBE_STATE.magic.store(PROBE_MAGIC, Ordering::Release);
+    H3_EINT_PROBE_STATE.ready.store(1, Ordering::Release);
+    info!(
+        "ARMV7: H3 EINT PROBE READY pa0=reserved pa5=reserved pg13=reserved pl11=reserved"
+    );
+}
+
+/// Record an acknowledged root GIC interrupt before hierarchical dispatch.
+pub(crate) fn record_root_irq(hwirq: u32) {
+    let counter = match hwirq {
+        43 => &H3_EINT_PROBE_STATE.root_spi11,
+        49 => &H3_EINT_PROBE_STATE.root_spi17,
+        77 => &H3_EINT_PROBE_STATE.root_spi45,
+        _ => return,
+    };
+    counter.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Record which local PIO cascade handler was entered.
+pub(crate) fn record_pio_parent(rtc: bool, bank: usize) {
+    let counter = match (rtc, bank) {
+        (false, 0) => &H3_EINT_PROBE_STATE.main_bank0,
+        (false, 1) => &H3_EINT_PROBE_STATE.main_bank1,
+        (true, 0) => &H3_EINT_PROBE_STATE.rtc_bank0,
+        _ => return,
+    };
+    counter.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Record local W1C writes after the MMIO transaction has completed.
+pub(crate) fn record_pio_w1c(rtc: bool, bank: usize, mask: u32) {
+    let counter = match (rtc, bank) {
+        (false, 0) => &H3_EINT_PROBE_STATE.w1c_main_bank0,
+        (false, 1) => &H3_EINT_PROBE_STATE.w1c_main_bank1,
+        (true, 0) => &H3_EINT_PROBE_STATE.w1c_rtc_bank0,
+        _ => return,
+    };
+    counter.fetch_or(mask, Ordering::Relaxed);
+    H3_EINT_PROBE_STATE.w1c_writes.fetch_add(1, Ordering::Relaxed);
+    let sequence = H3_EINT_PROBE_STATE.sequence.fetch_add(1, Ordering::SeqCst) + 1;
+    H3_EINT_PROBE_STATE
+        .last_w1c_sequence
+        .store(sequence, Ordering::SeqCst);
+}
+
+/// Record the GIC EOI only after the real GICv2 EOIR write has completed.
+pub(crate) fn record_gic_eoi(hwirq: u32) {
+    let counter = match hwirq {
+        43 => &H3_EINT_PROBE_STATE.gic_eoi_spi11,
+        49 => &H3_EINT_PROBE_STATE.gic_eoi_spi17,
+        77 => &H3_EINT_PROBE_STATE.gic_eoi_spi45,
+        _ => return,
+    };
+    counter.fetch_add(1, Ordering::Relaxed);
+    H3_EINT_PROBE_STATE.gic_eoi_total.fetch_add(1, Ordering::Relaxed);
+    let sequence = H3_EINT_PROBE_STATE.sequence.fetch_add(1, Ordering::SeqCst) + 1;
+    H3_EINT_PROBE_STATE
+        .last_eoi_sequence
+        .store(sequence, Ordering::SeqCst);
+}
