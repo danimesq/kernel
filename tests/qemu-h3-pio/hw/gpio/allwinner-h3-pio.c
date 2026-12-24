@@ -20,7 +20,6 @@
 #define AW_H3_PIO_IOSIZE             0x400
 #define AW_H3_PIO_REGS_NUM           (AW_H3_PIO_IOSIZE / sizeof(uint32_t))
 #define AW_H3_PIO_PORT_STRIDE        0x24
-#define AW_H3_PIO_CFG_REGS           4
 #define AW_H3_PIO_DAT_OFFSET         0x10
 #define AW_H3_PIO_IRQ_CFG_BASE       0x200
 #define AW_H3_PIO_IRQ_BANK_STRIDE    0x20
@@ -234,6 +233,8 @@ static uint64_t aw_h3_pio_read(void *opaque, hwaddr offset,
 {
     AwH3PioState *s = opaque;
 
+    (void)size;
+
     if (offset >= AW_H3_PIO_IOSIZE) {
         qemu_log_mask(LOG_GUEST_ERROR,
                       "allwinner-h3-pio: read outside register window: 0x%"
@@ -250,6 +251,8 @@ static void aw_h3_pio_write(void *opaque, hwaddr offset, uint64_t value,
     AwH3PioState *s = opaque;
     unsigned int bank;
     unsigned int bank_offset;
+
+    (void)size;
 
     if (offset >= AW_H3_PIO_IOSIZE) {
         qemu_log_mask(LOG_GUEST_ERROR,
@@ -320,6 +323,8 @@ static void aw_h3_pio_reset(DeviceState *dev)
 static void aw_h3_pio_realize(DeviceState *dev, Error **errp)
 {
     AwH3PioState *s = (AwH3PioState *)dev;
+
+    (void)errp;
 
     memory_region_init_io(&s->iomem, OBJECT(s), &aw_h3_pio_ops, s,
                           TYPE_AW_H3_PIO, AW_H3_PIO_IOSIZE);
