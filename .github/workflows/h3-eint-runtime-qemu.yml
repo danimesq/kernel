@@ -212,8 +212,8 @@ jobs:
       - name: Boot Redox on H3 and inject PA, PG and PL events at runtime
         working-directory: kernel
         env:
-          H3_EINT_SERIAL_LOG: ${{ github.workspace }}/build/h3-eint-runtime-serial.log
-          H3_EINT_QEMU_STDERR_LOG: ${{ github.workspace }}/build/h3-eint-runtime-qemu.stderr
+          H3_EINT_SERIAL_LOG: ${{ github.workspace }}/kernel/build/h3-eint-runtime-serial.log
+          H3_EINT_QEMU_STDERR_LOG: ${{ github.workspace }}/kernel/build/h3-eint-runtime-qemu.stderr
         run: |
           mkdir -p build
           bash scripts/test-h3-eint-runtime-qemu.sh \
