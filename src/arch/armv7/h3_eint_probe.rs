@@ -12,10 +12,9 @@ use fdt::properties::PHandle;
 use crate::{
     cpu_set::LogicalCpuId,
     dtb::{
-        irqchip::{InterruptHandler, IRQ_CHIP},
+        irqchip::{register_irq, set_reserved, InterruptHandler, IRQ_CHIP},
         Fdt,
     },
-    scheme::irq::{register_irq, set_reserved},
     sync::CleanLockToken,
 };
 
