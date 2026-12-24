@@ -6,13 +6,16 @@ use crate::{
     dtb::{
         irqchip::{InterruptController, InterruptHandler, IrqCell, IrqDesc, IrqDispatch},
         sunxi_pio::{
-            drain_pending, trigger_mode, valid_mask, PioVariant, EDGE_RISING, IRQ_PER_BANK,
+            drain_pending, trigger_mode, PioVariant, EDGE_RISING, IRQ_PER_BANK,
         },
         translate_mmio_address, Fdt,
     },
     sync::CleanLockToken,
 };
-use syscall::{error::{Error, EINVAL}, Result};
+use syscall::{
+    error::{Error, EINVAL},
+    Result,
+};
 
 const IRQ_REGS_OFFSET: u32 = 0x200;
 const IRQ_CFG_REG_OFFSET: u32 = 0x00;
@@ -72,10 +75,7 @@ fn parse(fdt: &Fdt<'_>, variant: PioVariant) -> Result<(usize, usize)> {
         .next()
         .and_then(|entry| entry.ok())
         .ok_or_else(|| Error::new(EINVAL))?;
-    let required = (IRQ_REGS_OFFSET
-        + IRQ_MEM_SIZE
-        + IRQ_STATUS_REG_OFFSET
-        + 4) as usize;
+    let required = (IRQ_REGS_OFFSET + IRQ_MEM_SIZE + IRQ_STATUS_REG_OFFSET + 4) as usize;
     if region.len < required {
         return Err(Error::new(EINVAL));
     }
@@ -134,7 +134,7 @@ impl SunxiPio {
             return;
         }
 
-        let valid = valid_mask(self.variant, bank);
+        let valid = self.variant.valid_mask(bank);
         let control = control_offset(bank);
         let status = status_offset(bank);
         let base = self.base;
@@ -245,12 +245,16 @@ impl InterruptController for SunxiPio {
         // Mask every EINT bank and clear only this variant's mapped pins.
         for bank in 0..self.variant.bank_count() {
             write32(self.base, control_offset(bank), 0);
-            write32(self.base, status_offset(bank), valid_mask(self.variant, bank));
+            write32(
+                self.base,
+                status_offset(bank),
+                self.variant.valid_mask(bank),
+            );
         }
 
         let mut allocated = 0usize;
         for bank in 0..self.variant.bank_count() {
-            let mask = valid_mask(self.variant, bank);
+            let mask = self.variant.valid_mask(bank);
             for pin in 0..IRQ_PER_BANK {
                 if mask & (1 << pin) == 0 {
                     continue;
@@ -366,11 +370,10 @@ impl InterruptController for SunxiPio {
 
     fn irq_xlate(&self, irq_data: IrqCell) -> Result<usize> {
         let hwirq = match irq_data {
-            IrqCell::L3(gpio_bank, pin, _) => {
-                self.variant
-                    .gpio_to_hwirq(gpio_bank, pin)
-                    .ok_or_else(|| Error::new(EINVAL))?
-            }
+            IrqCell::L3(gpio_bank, pin, _) => self
+                .variant
+                .gpio_to_hwirq(gpio_bank, pin)
+                .ok_or_else(|| Error::new(EINVAL))?,
             _ => return Err(Error::new(EINVAL)),
         };
         self.virq_map[hwirq as usize].ok_or_else(|| Error::new(EINVAL))
@@ -380,4 +383,3 @@ impl InterruptController for SunxiPio {
         self.virq_map.get(hwirq as usize).copied().flatten()
     }
 }
-
