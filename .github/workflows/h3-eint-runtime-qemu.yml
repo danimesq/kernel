@@ -1,0 +1,235 @@
+name: ARMv7 Allwinner H3 live PIO EINT runtime
+
+on:
+  push:
+    branches:
+      - tests/h3-eint-runtime-20261224
+    paths:
+      - ".github/workflows/h3-eint-runtime-qemu.yml"
+      - "src/arch/armv7/**"
+      - "src/dtb/**"
+      - "Cargo.toml"
+      - "scripts/h3-eint-runtime-qemu.py"
+      - "scripts/test-h3-eint-runtime-qemu.sh"
+      - "scripts/apply-qemu-h3-pio-model.sh"
+      - "tests/qemu-h3-pio/**"
+  pull_request:
+    branches:
+      - tests/qemu-h3-pio-eint-20261224
+    paths:
+      - ".github/workflows/h3-eint-runtime-qemu.yml"
+      - "src/arch/armv7/**"
+      - "src/dtb/**"
+      - "Cargo.toml"
+      - "scripts/h3-eint-runtime-qemu.py"
+      - "scripts/test-h3-eint-runtime-qemu.sh"
+      - "scripts/apply-qemu-h3-pio-model.sh"
+      - "tests/qemu-h3-pio/**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  h3-eint-runtime:
+    name: Real Redox kernel receives PA, PG and PL interrupts
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    steps:
+      - name: Check out the kernel branch under test
+        uses: actions/checkout@v4
+        with:
+          path: kernel
+
+      - name: Check out the paired H3 production bootloader
+        uses: actions/checkout@v4
+        with:
+          repository: danimesq/bootloader
+          ref: armv7-kernel-handoff-abi
+          path: bootloader
+
+      - name: Check out the pinned initfs builder
+        uses: actions/checkout@v4
+        with:
+          repository: danimesq/base
+          ref: 2fc0fb4fa9c729d24d9c4e7217b2c2aebb3b30e4
+          path: base
+
+      - name: Check out pinned QEMU source
+        uses: actions/checkout@v4
+        with:
+          repository: qemu/qemu
+          ref: 096b0687e608d8b29fb16768af27c46bb4a44da1
+          path: qemu
+          fetch-depth: 1
+
+      - name: Check out pinned U-Boot v2026.10
+        uses: actions/checkout@v4
+        with:
+          repository: u-boot/u-boot
+          ref: 5508406582f6f7120dce0c4b3059819a41788db2
+          path: u-boot
+
+      - name: Install ARM, U-Boot, QEMU and filesystem dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends \
+            bc bison build-essential binutils-arm-none-eabi \
+            device-tree-compiler dosfstools flex gcc-arm-linux-gnueabihf \
+            gettext libfdt-dev libfuse3-dev libglib2.0-dev libgnutls28-dev \
+            libpixman-1-dev libssl-dev ninja-build pkg-config \
+            python3-dev python3-pyelftools python3-pip python3-venv \
+            qemu-utils swig util-linux zlib1g-dev
+
+      - name: Install pinned Rust toolchain and source component
+        run: |
+          rustup toolchain install nightly-2026-05-24 --profile minimal --component rust-src
+          echo "RUSTUP_TOOLCHAIN=nightly-2026-05-24" >> "$GITHUB_ENV"
+
+      - name: Install a current Meson build tool
+        run: |
+          python3 -m venv "$RUNNER_TEMP/meson-env"
+          "$RUNNER_TEMP/meson-env/bin/pip" install --upgrade pip meson
+          echo "$RUNNER_TEMP/meson-env/bin" >> "$GITHUB_PATH"
+
+      - name: Build the official initfs archive tool
+        run: cargo build --locked --manifest-path base/initfs/tools/Cargo.toml --release --bin redox-initfs-ar
+
+      - name: Build Redox initfs smoke payload
+        working-directory: bootloader
+        run: |
+          set -euo pipefail
+          mkdir -p build/orangepi-pc/initfs-source
+          arm-none-eabi-as -march=armv7-a \
+            -o build/orangepi-pc/userspace-smoke.o \
+            tests/armv7-userspace-smoke.S
+          arm-none-eabi-ld -T tests/armv7-userspace-smoke.ld \
+            -o build/orangepi-pc/userspace-smoke.elf \
+            build/orangepi-pc/userspace-smoke.o
+          ../base/target/release/redox-initfs-ar \
+            build/orangepi-pc/initfs-source \
+            build/orangepi-pc/userspace-smoke.elf \
+            --output build/orangepi-pc/initfs.img
+          test -s build/orangepi-pc/initfs.img
+          head -c 8 build/orangepi-pc/initfs.img | cmp - <(printf 'RedoxFtw')
+
+      - name: Build the real ARMv7 kernel with the EINT runtime probe
+        working-directory: kernel
+        run: |
+          set -euo pipefail
+          mkdir -p build/armv7
+          cargo rustc --bin kernel --manifest-path Cargo.toml \
+            --target armv7a-none-eabi --release \
+            -Z build-std=core,alloc \
+            -Zbuild-std-features=compiler-builtins-mem \
+            --features=h3-eint-runtime-probe -- \
+            -C link-arg=-T -C link-arg=linkers/armv7.ld \
+            -C link-arg=-z -C link-arg=max-page-size=0x1000 \
+            --emit link=build/armv7/kernel.elf
+          test -s build/armv7/kernel.elf
+          arm-none-eabi-nm -n build/armv7/kernel.elf | grep -F H3_EINT_PROBE_STATE
+
+      - name: Build the H3-specific production loader
+        working-directory: bootloader
+        run: |
+          set -euo pipefail
+          make TARGET=armv7a-none-eabi production-loader-h3
+          test -s build/armv7-h3-production-loader.elf
+
+      - name: Install RedoxFS 0.8 tooling
+        run: cargo install redoxfs --version 0.8.0 --locked --no-default-features --features std,log --bin redoxfs-ar
+
+      - name: Build U-Boot SPL and the deterministic H3 staging command
+        working-directory: u-boot
+        env:
+          CROSS_COMPILE: arm-linux-gnueabihf-
+        run: |
+          set -euo pipefail
+          make orangepi_pc_defconfig
+
+          ./scripts/config --enable USE_BOOTCOMMAND
+          ./scripts/config --enable CMD_MMC
+          ./scripts/config --enable CMD_FAT
+          ./scripts/config --enable CMD_ELF
+          ./scripts/config --enable CMD_ELF_FDT_SETUP
+          ./scripts/config --enable CMD_FDT
+          ./scripts/config --enable CMD_CACHE
+          ./scripts/config --enable SYS_ARM_MMU
+          ./scripts/config --disable SYS_DCACHE_OFF
+          ./scripts/config --set-val BOOTDELAY 0
+          ./scripts/config --set-str BOOTCOMMAND \
+            'mmc dev 0; if fatload mmc 0:1 0x42000000 redox/loader.elf; then if mmc read 0x44000000 0x22000 0x40000; then setenv redox_fdt_addr 0x41000000; if fdt move ${fdtcontroladdr} ${redox_fdt_addr} 0x000F0000; then setenv autostart yes; echo ORANGEPI_PC_REDOXFS_RAM_LOAD_OK; echo ORANGEPI_PC_RUNTIME_FDT_COPY_OK; fdt addr ${redox_fdt_addr}; if fdt print / interrupt-parent; then echo ORANGEPI_PC_RUNTIME_FDT_ROOT_IRQ_PARENT_OK; else echo ORANGEPI_PC_RUNTIME_FDT_ROOT_IRQ_PARENT_MISSING; fi; fdt print /soc/interrupt-controller@1c81000; dcache; icache; icache off; dcache off; dcache; icache; echo ORANGEPI_PC_BOOTELF_CALL; bootelf -p -d ${redox_fdt_addr} 0x42000000 0x44000000 0x08000000 ${redox_fdt_addr}; echo ORANGEPI_PC_BOOTELF_RETURNED; else echo ORANGEPI_PC_RUNTIME_FDT_COPY_FAILED; fi; else echo ORANGEPI_PC_REDOXFS_RAM_LOAD_FAILED; fi; else echo ORANGEPI_PC_H3_LOADER_LOAD_FAILED; fi'
+          make olddefconfig
+
+          grep -q '^CONFIG_USE_BOOTCOMMAND=y$' .config
+          grep -q '^CONFIG_CMD_MMC=y$' .config
+          grep -q '^CONFIG_CMD_FAT=y$' .config
+          grep -q '^CONFIG_CMD_ELF=y$' .config
+          grep -q '^CONFIG_CMD_ELF_FDT_SETUP=y$' .config
+          grep -q '^CONFIG_CMD_FDT=y$' .config
+          grep -q '^CONFIG_OF_LIBFDT=y$' .config
+          grep -q '^CONFIG_CMD_CACHE=y$' .config
+          grep -q '^CONFIG_SYS_ARM_MMU=y$' .config
+          grep -q '^# CONFIG_SYS_DCACHE_OFF is not set$' .config
+          grep -q '^CONFIG_BOOTDELAY=0$' .config
+
+          make -j"$(nproc)"
+          test -s u-boot-sunxi-with-spl.bin
+          mkdir -p ../build/orangepi-pc-dtb
+          test -s u-boot.dtb
+          cp u-boot.dtb ../build/orangepi-pc-dtb/orangepi-pc-u-boot-control.dtb
+
+      - name: Validate the U-Boot H3 control DTB
+        working-directory: bootloader
+        run: bash scripts/validate-orangepi-pc-fdt.sh ../u-boot/u-boot.dtb
+
+      - name: Create the Orange Pi PC Redox SD image
+        working-directory: bootloader
+        run: |
+          set -euo pipefail
+          bash scripts/build-orangepi-pc-sd-image.sh \
+            ../kernel/build/armv7/kernel.elf \
+            build/orangepi-pc/initfs.img \
+            "$(command -v redoxfs-ar)" \
+            ../u-boot/u-boot-sunxi-with-spl.bin \
+            build/armv7-h3-production-loader.elf \
+            build/orangepi-pc-redox-sd.img
+
+      - name: Apply the H3 PIO model and build QEMU TCG
+        working-directory: kernel
+        run: |
+          set -euo pipefail
+          bash scripts/apply-qemu-h3-pio-model.sh ../qemu
+          cd ../qemu
+          ./configure \
+            --target-list=arm-softmmu \
+            --disable-docs \
+            --disable-tools \
+            --disable-guest-agent \
+            --disable-werror
+          ninja -C build qemu-system-arm
+
+      - name: Boot Redox on H3 and inject PA, PG and PL events at runtime
+        working-directory: kernel
+        env:
+          H3_EINT_SERIAL_LOG: ${{ github.workspace }}/build/h3-eint-runtime-serial.log
+          H3_EINT_QEMU_STDERR_LOG: ${{ github.workspace }}/build/h3-eint-runtime-qemu.stderr
+        run: |
+          mkdir -p build
+          bash scripts/test-h3-eint-runtime-qemu.sh \
+            ../qemu/build/qemu-system-arm \
+            ../bootloader/build/orangepi-pc-redox-sd.img \
+            build/armv7/kernel.elf
+
+      - name: Preserve H3 EINT runtime evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: h3-eint-live-kernel-qemu
+          path: |
+            kernel/build/h3-eint-runtime-serial.log
+            kernel/build/h3-eint-runtime-qemu.stderr
+            kernel/build/armv7/kernel.elf
+            bootloader/build/orangepi-pc-redox-sd.img
+            qemu/build/qemu-system-arm
+          if-no-files-found: warn
