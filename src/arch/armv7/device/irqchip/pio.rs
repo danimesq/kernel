@@ -136,6 +136,7 @@ impl SunxiPio {
         let control = control_offset(bank);
         let status = status_offset(bank);
         let base = self.base;
+        #[cfg(feature = "h3-eint-runtime-probe")]
         let rtc = matches!(self.variant, PioVariant::Rtc);
         let (virq_map, trigger_modes, level_masked) =
             (&self.virq_map, &self.trigger_modes, &mut self.level_masked);
