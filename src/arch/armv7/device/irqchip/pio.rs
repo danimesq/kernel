@@ -5,9 +5,7 @@ use core::ptr::{read_volatile, write_volatile};
 use crate::{
     dtb::{
         irqchip::{InterruptController, InterruptHandler, IrqCell, IrqDesc, IrqDispatch},
-        sunxi_pio::{
-            drain_pending, trigger_mode, PioVariant, EDGE_RISING, IRQ_PER_BANK,
-        },
+        sunxi_pio::{drain_pending, trigger_mode, PioVariant, EDGE_RISING, IRQ_PER_BANK},
         translate_mmio_address, Fdt,
     },
     sync::CleanLockToken,
@@ -75,10 +73,7 @@ fn parse(fdt: &Fdt<'_>, variant: PioVariant) -> Result<(usize, usize)> {
         .next()
         .and_then(|entry| entry.ok())
         .ok_or_else(|| Error::new(EINVAL))?;
-    let required = (IRQ_REGS_OFFSET
-        + IRQ_MEM_SIZE
-        + IRQ_STATUS_REG_OFFSET
-        + 4) as usize;
+    let required = (IRQ_REGS_OFFSET + IRQ_MEM_SIZE + IRQ_STATUS_REG_OFFSET + 4) as usize;
     if region.len < required {
         return Err(Error::new(EINVAL));
     }
