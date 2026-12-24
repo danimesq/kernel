@@ -6,8 +6,36 @@ use alloc::{boxed::Box, vec::Vec};
 use fdt::properties::PHandle;
 use syscall::{Error, Result, EINVAL};
 
+/// Optional acknowledgement requested by a leaf handler.
+///
+/// The IRQ core performs the controller EOI only after the handler borrow has
+/// ended. This is required by cascaded controllers such as R_INTC, whose local
+/// latch ACK must not recursively borrow the global IRQ chip from IRQ context.
+pub struct IrqAck {
+    requested: bool,
+}
+
+impl IrqAck {
+    pub const fn new() -> Self {
+        Self { requested: false }
+    }
+
+    pub fn acknowledge(&mut self) {
+        self.requested = true;
+    }
+}
+
 pub trait InterruptHandler {
     fn irq_handler(&mut self, irq: u32, token: &mut CleanLockToken);
+
+    fn irq_handler_with_ack(
+        &mut self,
+        irq: u32,
+        token: &mut CleanLockToken,
+        _ack: &mut IrqAck,
+    ) {
+        self.irq_handler(irq, token);
+    }
 }
 
 /// Maximum number of virtual IRQs dispatched from one acknowledged root IRQ.
@@ -766,10 +794,27 @@ impl IrqChipCore {
                 continue;
             };
 
-            if let Some(handler) = desc.handler.as_mut() {
-                // A registered leaf handler retains precedence over cascades,
-                // matching the pre-fan-out behavior.
-                handler.irq_handler(current_virq, token);
+            if desc.handler.is_some() {
+                // A registered leaf handler retains precedence over cascades.
+                // It may request a local controller ACK; perform that only
+                // after the handler's mutable borrow has ended.
+                let ic_idx = desc.basic.ic_idx;
+                let hwirq = desc.basic.ic_irq;
+                let mut ack = IrqAck::new();
+                if let Some(handler) = desc.handler.as_mut() {
+                    handler.irq_handler_with_ack(current_virq, token, &mut ack);
+                }
+                if ack.requested {
+                    match irq_chip_list.chips.get_mut(ic_idx) {
+                        Some(chip) => chip.ic.irq_eoi(hwirq),
+                        None => {
+                            error!(
+                                "VIRQ {} requested ACK from missing controller {}",
+                                current_virq, ic_idx
+                            );
+                        }
+                    }
+                }
                 continue;
             }
 
@@ -867,19 +912,50 @@ pub fn init(fdt: &Fdt) {
     }
 }
 
-pub fn register_irq(virq: u32, handler: Box<dyn InterruptHandler>) {
+/// Register a handler only when its descriptor is both unused and unreserved.
+///
+/// Unlike the legacy logging-only wrapper, this reports failure so test probes
+/// and transactional setup paths can roll back without publishing partial state.
+pub fn try_register_irq(virq: u32, handler: Box<dyn InterruptHandler>) -> bool {
     if virq >= 1024 {
-        error!("irq {} exceed 1024!!!", virq);
-        return;
+        error!("irq {} exceeds descriptor table", virq);
+        return false;
     }
 
     unsafe {
-        if IRQ_CHIP.irq_desc[virq as usize].handler.is_some() {
-            error!("irq {} has already been registered!", virq);
-            return;
+        let descriptor = &mut IRQ_CHIP.irq_desc[virq as usize];
+        if descriptor.handler.is_some() || descriptor.basic.used {
+            return false;
         }
 
-        IRQ_CHIP.irq_desc[virq as usize].handler = Some(handler);
+        descriptor.handler = Some(handler);
+        true
+    }
+}
+
+/// Remove a handler after its descriptor has been disabled.
+///
+/// This is intentionally restricted to unreserved descriptors. Callers must
+/// disable the source first so no interrupt can race with handler removal.
+pub fn unregister_irq(virq: u32) -> bool {
+    if virq >= 1024 {
+        return false;
+    }
+
+    unsafe {
+        let descriptor = &mut IRQ_CHIP.irq_desc[virq as usize];
+        if descriptor.basic.used {
+            return false;
+        }
+
+        descriptor.handler.take().is_some()
+    }
+}
+
+/// Compatibility wrapper for existing callers that do not need rollback.
+pub fn register_irq(virq: u32, handler: Box<dyn InterruptHandler>) {
+    if !try_register_irq(virq, handler) {
+        error!("irq {} has already been registered or reserved!", virq);
     }
 }
 

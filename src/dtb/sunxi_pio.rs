@@ -12,24 +12,28 @@ pub(crate) const EDGE_BOTH: u8 = 4;
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) enum PioVariant {
     Main,
+    Rtc,
 }
 
 impl PioVariant {
     pub(crate) fn compatible(self) -> &'static [u8] {
         match self {
             Self::Main => b"allwinner,sun8i-h3-pinctrl",
+            Self::Rtc => b"allwinner,sun8i-h3-r-pinctrl",
         }
     }
 
     pub(crate) fn bank_count(self) -> usize {
         match self {
             Self::Main => 2,
+            Self::Rtc => 1,
         }
     }
 
     pub(crate) fn eint_count(self) -> usize {
         match self {
             Self::Main => 36,
+            Self::Rtc => 12,
         }
     }
 
@@ -37,6 +41,7 @@ impl PioVariant {
         match (self, bank) {
             (Self::Main, 0) => (1 << 22) - 1,
             (Self::Main, 1) => (1 << 14) - 1,
+            (Self::Rtc, 0) => (1 << 12) - 1,
             _ => 0,
         }
     }
@@ -50,6 +55,11 @@ impl PioVariant {
                 6 if pin < 14 => Some(IRQ_PER_BANK + pin),
                 _ => None,
             },
+            // R_PIO's PL_BASE makes PL0..PL11 local GPIO bank 0.
+            Self::Rtc => match gpio_bank {
+                0 if pin < 12 => Some(pin),
+                _ => None,
+            },
         }
     }
 
@@ -57,6 +67,7 @@ impl PioVariant {
         match (self, parent_interrupt) {
             (Self::Main, IrqCell::L3(0, 11, _)) => Some(0),
             (Self::Main, IrqCell::L3(0, 17, _)) => Some(1),
+            (Self::Rtc, IrqCell::L3(0, 45, _)) => Some(0),
             _ => None,
         }
     }
@@ -210,6 +221,10 @@ mod tests {
         assert_eq!(PioVariant::Main.gpio_to_hwirq(0, 22), None);
         assert_eq!(PioVariant::Main.gpio_to_hwirq(1, 0), None);
         assert_eq!(PioVariant::Main.gpio_to_hwirq(6, 14), None);
+        assert_eq!(PioVariant::Rtc.gpio_to_hwirq(0, 0), Some(0));
+        assert_eq!(PioVariant::Rtc.gpio_to_hwirq(0, 11), Some(11));
+        assert_eq!(PioVariant::Rtc.gpio_to_hwirq(0, 12), None);
+        assert_eq!(PioVariant::Rtc.gpio_to_hwirq(6, 0), None);
     }
 
     #[test]
@@ -218,6 +233,9 @@ mod tests {
         assert_eq!(PioVariant::Main.valid_mask(1).count_ones(), 14);
         assert_eq!(PioVariant::Main.valid_mask(2), 0);
         assert_eq!(PioVariant::Main.eint_count(), 36);
+        assert_eq!(PioVariant::Rtc.valid_mask(0).count_ones(), 12);
+        assert_eq!(PioVariant::Rtc.valid_mask(1), 0);
+        assert_eq!(PioVariant::Rtc.eint_count(), 12);
     }
 
     #[test]
@@ -225,6 +243,8 @@ mod tests {
         assert_eq!(PioVariant::Main.parent_bank(IrqCell::L3(0, 11, 4)), Some(0));
         assert_eq!(PioVariant::Main.parent_bank(IrqCell::L3(0, 17, 4)), Some(1));
         assert_eq!(PioVariant::Main.parent_bank(IrqCell::L3(0, 45, 4)), None);
+        assert_eq!(PioVariant::Rtc.parent_bank(IrqCell::L3(0, 45, 4)), Some(0));
+        assert_eq!(PioVariant::Rtc.parent_bank(IrqCell::L3(0, 17, 4)), None);
     }
 
     #[test]
@@ -396,9 +416,8 @@ mod tests {
         let bit = 1 << 5;
         let status_after_new_edge = bit;
 
-        // Edge status was already W1C-cleared during dispatch. A new edge
-        // arrives while the consumer still owns the previous event. The leaf
-        // ACK must not clear that newly latched edge.
+        // The first edge was already W1C-cleared at dispatch. A later edge
+        // must survive the consumer's delayed ACK of the first event.
         let ack_mask = leaf_ack_w1c_mask(bit, false);
         let status_after_ack = status_after_new_edge & !ack_mask;
 

@@ -10,6 +10,8 @@ use crate::{
 /// intact because GICv2 EOI must receive the original IAR value.
 pub(crate) fn dispatch() {
     let (raw_iar, hwirq, virq) = irqchip::acknowledge_root();
+    #[cfg(feature = "h3-eint-runtime-probe")]
+    crate::arch::armv7::h3_eint_probe::record_root_irq(hwirq);
 
     if ipi::handle(hwirq, raw_iar) {
         return;
