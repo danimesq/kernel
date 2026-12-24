@@ -1,0 +1,423 @@
+#!/usr/bin/env python3
+"""Run the real H3 Redox kernel under QEMU TCG and inject live PIO EINTs."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+from elftools.elf.elffile import ELFFile
+from elftools.elf.sections import SymbolTableSection
+
+
+STATE_FIELDS = (
+    "magic",
+    "ready",
+    "setup_errors",
+    "root_spi11",
+    "root_spi17",
+    "root_spi45",
+    "main_bank0",
+    "main_bank1",
+    "rtc_bank0",
+    "w1c_writes",
+    "w1c_main_bank0",
+    "w1c_main_bank1",
+    "w1c_rtc_bank0",
+    "gic_eoi_total",
+    "gic_eoi_spi11",
+    "gic_eoi_spi17",
+    "gic_eoi_spi45",
+    "pa0",
+    "pa5",
+    "pg13",
+    "pl11",
+    "sequence",
+    "last_w1c_sequence",
+    "last_eoi_sequence",
+)
+STATE_MAGIC = 0x48334549
+PAGE_MASK = 0xFFF
+TIMEOUT_SECONDS = 180
+
+
+def die(message: str) -> None:
+    raise SystemExit(f"ERROR: {message}")
+
+
+def kernel_probe_symbol(kernel_elf: Path) -> tuple[int, int]:
+    """Return (probe symbol VA, page-rounded lowest PT_LOAD VA)."""
+    with kernel_elf.open("rb") as stream:
+        elf = ELFFile(stream)
+        load_segments = [
+            segment
+            for segment in elf.iter_segments()
+            if segment["p_type"] == "PT_LOAD"
+        ]
+        if not load_segments:
+            die("kernel ELF has no PT_LOAD segments")
+
+        virtual_base = min(
+            int(segment["p_vaddr"]) & ~PAGE_MASK for segment in load_segments
+        )
+
+        symbol_value = None
+        for section in elf.iter_sections():
+            if isinstance(section, SymbolTableSection):
+                symbol = section.get_symbol_by_name("H3_EINT_PROBE_STATE")
+                if symbol:
+                    symbol_value = int(symbol[0]["st_value"])
+                    break
+
+        if symbol_value is None:
+            die("H3_EINT_PROBE_STATE is missing from the kernel ELF symbol table")
+        if symbol_value < virtual_base:
+            die("probe symbol precedes the kernel PT_LOAD image")
+
+        return symbol_value, virtual_base
+
+
+class QTestClient:
+    """Minimal client for the QTest protocol while the guest uses TCG."""
+
+    def __init__(self, connection: socket.socket):
+        self.connection = connection
+        self.reader = connection.makefile("r", encoding="ascii", newline="\n")
+
+    def command(self, command: str) -> str:
+        self.connection.sendall((command + "\n").encode("ascii"))
+        while True:
+            line = self.reader.readline()
+            if not line:
+                die(f"QEMU closed the QTest socket while running: {command}")
+            line = line.strip()
+            if line.startswith(("OK", "ERR", "FAIL")):
+                if not line.startswith("OK"):
+                    die(f"QTest command failed ({command}): {line}")
+                return line
+
+    def write32(self, address: int, value: int) -> None:
+        self.command(f"writel 0x{address:x} 0x{value:x}")
+
+    def set_input(self, device: str, name: str, pin: int, level: int) -> None:
+        self.command(f"set_irq_in {device} {name} {pin} {level}")
+
+    def read32(self, address: int) -> int:
+        response = self.command(f"readl 0x{address:x}")
+        match = re.search(r"0x([0-9a-fA-F]+)", response)
+        if not match:
+            die(f"unparseable QTest read response at 0x{address:x}: {response}")
+        return int(match.group(1), 16)
+
+    def read_state(self, base: int) -> dict[str, int]:
+        return {
+            name: self.read32(base + index * 4)
+            for index, name in enumerate(STATE_FIELDS)
+        }
+
+
+class QMPClient:
+    """Small QMP client used to pause the guest while arming banked inputs."""
+
+    def __init__(self, connection: socket.socket):
+        self.connection = connection
+        self.reader = connection.makefile("r", encoding="utf-8", newline="\n")
+        greeting = json.loads(self.reader.readline())
+        if "QMP" not in greeting:
+            die("QMP greeting was not received")
+        self.command("qmp_capabilities")
+
+    def command(self, name: str) -> None:
+        self.connection.sendall(
+            (json.dumps({"execute": name}) + "\r\n").encode("utf-8")
+        )
+        while True:
+            line = self.reader.readline()
+            if not line:
+                die(f"QEMU closed the QMP socket while running {name}")
+            response = json.loads(line)
+            if "return" in response:
+                return
+            if "error" in response:
+                die(f"QMP {name} failed: {response['error']}")
+
+
+def wait_for_socket(path: Path, timeout: float = 30) -> socket.socket:
+    deadline = time.monotonic() + timeout
+    last_error = None
+    while time.monotonic() < deadline:
+        try:
+            connection = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            connection.connect(str(path))
+            connection.settimeout(5)
+            return connection
+        except OSError as error:
+            last_error = error
+            time.sleep(0.1)
+    die(f"could not connect to QEMU QMP socket {path}: {last_error}")
+
+
+def wait_for_qtest(listener: socket.socket, process: subprocess.Popen, timeout: float = 45) -> socket.socket:
+    listener.settimeout(0.5)
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if process.poll() is not None:
+            die(f"QEMU exited before opening QTest (status {process.returncode})")
+        try:
+            connection, _ = listener.accept()
+            connection.settimeout(5)
+            return connection
+        except socket.timeout:
+            continue
+    die("QEMU did not connect to the QTest control socket")
+
+
+def wait_for_serial(path: Path, needles: tuple[str, ...], timeout: float = TIMEOUT_SECONDS) -> str:
+    deadline = time.monotonic() + timeout
+    latest = ""
+    while time.monotonic() < deadline:
+        try:
+            latest = path.read_text(errors="replace")
+        except FileNotFoundError:
+            pass
+        if all(needle in latest for needle in needles):
+            return latest
+        time.sleep(0.2)
+    missing = [needle for needle in needles if needle not in latest]
+    die(
+        "H3 guest did not reach required serial markers "
+        f"{missing}; QEMU serial log follows:\n{latest[-12000:]}"
+    )
+
+
+def wait_for_state(
+    qtest: QTestClient,
+    state_address: int,
+    predicate,
+    description: str,
+    timeout: float = 15,
+) -> dict[str, int]:
+    deadline = time.monotonic() + timeout
+    latest: dict[str, int] = {}
+    while time.monotonic() < deadline:
+        latest = qtest.read_state(state_address)
+        if predicate(latest):
+            return latest
+        time.sleep(0.1)
+    die(f"timeout waiting for {description}; last probe state: {latest}")
+
+
+def main() -> None:
+    if len(sys.argv) != 4:
+        die(
+            "usage: test-h3-eint-runtime-qemu.py "
+            "QEMU_SYSTEM_ARM SD_IMAGE KERNEL_ELF"
+        )
+
+    qemu = Path(sys.argv[1]).resolve()
+    sd_image = Path(sys.argv[2]).resolve()
+    kernel_elf = Path(sys.argv[3]).resolve()
+    for path in (qemu, sd_image, kernel_elf):
+        if not path.is_file():
+            die(f"input file does not exist: {path}")
+
+    symbol_va, kernel_virtual_base = kernel_probe_symbol(kernel_elf)
+
+    with tempfile.TemporaryDirectory(prefix="redox-h3-eint-") as temp:
+        root = Path(temp)
+        qtest_path = root / "qtest.sock"
+        qmp_path = root / "qmp.sock"
+        serial_path = root / "serial.log"
+        qemu_stderr_path = root / "qemu.stderr"
+
+        # QEMU connects to the host's QTest listener. QTest remains available
+        # while TCG runs the real guest, unlike the qtest accelerator.
+        qtest_listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        qtest_listener.bind(str(qtest_path))
+        qtest_listener.listen(1)
+
+        command = [
+            str(qemu),
+            "-machine", "orangepi-pc",
+            "-m", "1G",
+            "-accel", "tcg,thread=multi",
+            "-display", "none",
+            "-serial", f"file:{serial_path}",
+            "-monitor", "none",
+            "-qmp", f"unix:{qmp_path},server=on,wait=off",
+            "-qtest", f"unix:{qtest_path}",
+            "-qtest-log", "none",
+            "-no-reboot",
+            "-no-shutdown",
+            # One-shot hardware race: PA5 rises inside the PA0 W1C MMIO write.
+            "-global", "allwinner-h3-pio.inject-pa5-on-w1c=true",
+            "-sd", str(sd_image),
+        ]
+
+        process = None
+        qtest = None
+        qmp = None
+        try:
+            with qemu_stderr_path.open("wb") as stderr:
+                process = subprocess.Popen(
+                    command,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=stderr,
+                )
+
+            qtest_connection = wait_for_qtest(qtest_listener, process)
+            qtest = QTestClient(qtest_connection)
+            qmp = QMPClient(wait_for_socket(qmp_path))
+
+            serial = wait_for_serial(
+                serial_path,
+                (
+                    "ARMV7: KERNEL PHYSICAL=",
+                    "ARMV7: H3 EINT PROBE READY",
+                    "ARMV7: KMAIN ENTERING SCHEDULER",
+                ),
+            )
+
+            physical_match = re.search(
+                r"ARMV7: KERNEL PHYSICAL=0x([0-9A-Fa-f]+)", serial
+            )
+            if not physical_match:
+                die("the H3 loader did not report the physical kernel allocation")
+            kernel_physical_base = int(physical_match.group(1), 16)
+            state_address = kernel_physical_base + (symbol_va - kernel_virtual_base)
+
+            print(
+                "H3 EINT probe RAM address: "
+                f"PA=0x{state_address:08x} "
+                f"(kernel PA=0x{kernel_physical_base:08x}, "
+                f"symbol VA=0x{symbol_va:08x})"
+            )
+
+            # Configure the physical pin muxes as EINT inputs. The kernel
+            # configures IRQ trigger modes and owns all interrupt enables.
+            qmp.command("stop")
+            qtest.write32(0x01C20800, 0x00600006)  # PA0 + PA5 = function 6
+            qtest.write32(0x01C208DC, 0x00600000)  # PG13 = function 6
+            qtest.write32(0x01F02C04, 0x00006000)  # PL11 = function 6
+
+            qtest.set_input("/machine/soc/pio", "PA", 0, 0)
+            qtest.set_input("/machine/soc/pio", "PA", 5, 0)
+            qtest.set_input("/machine/soc/pio", "PG", 13, 0)
+            qtest.set_input("/machine/soc/r_pio", "PL", 11, 1)
+            qmp.command("cont")
+
+            # A single PA0 edge causes the QEMU model to raise PA5 from inside
+            # PA0's W1C transaction. The guest must discover PA5 in its next
+            # bounded drain pass without losing it to a second W1C.
+            qtest.set_input("/machine/soc/pio", "PA", 0, 1)
+            after_pa = wait_for_state(
+                qtest,
+                state_address,
+                lambda state: state["pa0"] == 1 and state["pa5"] == 1,
+                "PA0 and the injected-during-W1C PA5 VIRQ deliveries",
+            )
+
+            # Queue two independent parent domains while the CPU is stopped,
+            # then let the guest drain both banks and the RTC PIO domain.
+            qmp.command("stop")
+            qtest.set_input("/machine/soc/pio", "PG", 13, 1)
+            qtest.set_input("/machine/soc/r_pio", "PL", 11, 0)
+            qmp.command("cont")
+
+            final_state = wait_for_state(
+                qtest,
+                state_address,
+                lambda state: (
+                    state["pg13"] == 1
+                    and state["pl11"] == 1
+                    and state["gic_eoi_spi17"] >= 1
+                    and state["gic_eoi_spi45"] >= 1
+                ),
+                "PG13 and PL11 deliveries through the GIC and VIRQ dispatcher",
+            )
+
+            if final_state["magic"] != STATE_MAGIC or final_state["ready"] != 1:
+                die(f"probe mailbox magic/ready mismatch: {final_state}")
+            if final_state["setup_errors"] != 0:
+                die(f"kernel probe setup reported errors: {final_state}")
+
+            expected = {
+                "pa0": 1,
+                "pa5": 1,
+                "pg13": 1,
+                "pl11": 1,
+                "root_spi11": 1,
+                "root_spi17": 1,
+                "root_spi45": 1,
+                "main_bank0": 1,
+                "main_bank1": 1,
+                "rtc_bank0": 1,
+                "gic_eoi_spi11": 1,
+                "gic_eoi_spi17": 1,
+                "gic_eoi_spi45": 1,
+            }
+            for field, value in expected.items():
+                if final_state[field] != value:
+                    die(
+                        f"unexpected {field}: expected {value}, "
+                        f"observed {final_state[field]}; state={final_state}"
+                    )
+
+            if final_state["w1c_main_bank0"] != 0x21:
+                die(
+                    "PA0/PA5 W1C mask did not preserve the event injected "
+                    f"during acknowledgement: {final_state}"
+                )
+            if final_state["w1c_main_bank1"] != (1 << 13):
+                die(f"PG13 W1C mask mismatch: {final_state}")
+            if final_state["w1c_rtc_bank0"] != (1 << 11):
+                die(f"PL11 W1C mask mismatch: {final_state}")
+            if final_state["last_eoi_sequence"] <= final_state["last_w1c_sequence"]:
+                die(
+                    "GIC EOI was not recorded after the final local PIO W1C: "
+                    f"{final_state}"
+                )
+
+            print("PASS: live Allwinner H3 PIO → GICv2 → ARMv7 IRQ dispatcher → VIRQ")
+            print("PASS: PA0 and PA5 both delivered; PA5 was injected inside PA0 W1C")
+            print("PASS: independent PG13 and PL11 parent lines delivered")
+            print("PASS: all three cascade parents received GIC EOIs after local W1C")
+            print("H3 EINT runtime counters:")
+            for field in STATE_FIELDS:
+                print(f"  {field:22s} = 0x{final_state[field]:08x}")
+
+        finally:
+            if qmp is not None:
+                try:
+                    qmp.command("quit")
+                except Exception:
+                    pass
+            if process is not None and process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait(timeout=5)
+            if qtest is not None:
+                try:
+                    qtest.connection.close()
+                except OSError:
+                    pass
+            qtest_listener.close()
+            if qemu_stderr_path.exists():
+                stderr = qemu_stderr_path.read_text(errors="replace")
+                if process is not None and process.returncode not in (0, None):
+                    print(stderr[-8000:], file=sys.stderr)
+
+
+if __name__ == "__main__":
+    main()
