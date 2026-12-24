@@ -249,8 +249,8 @@ static void aw_h3_pio_write(void *opaque, hwaddr offset, uint64_t value,
                             unsigned int size)
 {
     AwH3PioState *s = opaque;
-    unsigned int bank;
-    unsigned int bank_offset;
+    unsigned int bank = 0;
+    unsigned int bank_offset = 0;
 
     (void)size;
 
