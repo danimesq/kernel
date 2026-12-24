@@ -9,6 +9,7 @@
 
 #define H3_MAIN_PIO_BASE  0x01c20800
 #define H3_R_PIO_BASE     0x01f02c00
+#define H3_R_INTC_BASE    0x01f00c00
 
 #define PIO_PORT_STRIDE   0x24
 #define PIO_IRQ_BASE      0x200
@@ -218,6 +219,57 @@ static void test_r_pio_pl11_to_gic_spi45(void)
 
 int main(int argc, char **argv)
 {
+static void test_r_intc_nmi_rising_edge_w1c(void)
+{
+    QTestState *s = h3_pio_test_init();
+    qtest_writel(s, H3_R_INTC_BASE + 0x0c, 3);
+    qtest_writel(s, H3_R_INTC_BASE + 0x40, 1);
+    qtest_set_irq_in(s, "/machine/soc/r_intc", "NMI", 0, 0);
+    qtest_set_irq_in(s, "/machine/soc/r_intc", "NMI", 0, 1);
+    g_assert_cmphex(qtest_readl(s, H3_R_INTC_BASE + 0x10), ==, 1);
+    g_assert_true(qtest_get_irq(s, 32));
+    qtest_writel(s, H3_R_INTC_BASE + 0x10, 1);
+    g_assert_cmphex(qtest_readl(s, H3_R_INTC_BASE + 0x10), ==, 0);
+    g_assert_false(qtest_get_irq(s, 32));
+    qtest_quit(s);
+}
+
+static void test_r_intc_nmi_level_high_w1c(void)
+{
+    QTestState *s = h3_pio_test_init();
+    qtest_writel(s, H3_R_INTC_BASE + 0x0c, 2);
+    qtest_writel(s, H3_R_INTC_BASE + 0x40, 1);
+    qtest_set_irq_in(s, "/machine/soc/r_intc", "NMI", 0, 0);
+    qtest_set_irq_in(s, "/machine/soc/r_intc", "NMI", 0, 1);
+    g_assert_true(qtest_get_irq(s, 32));
+    qtest_writel(s, H3_R_INTC_BASE + 0x10, 1);
+    g_assert_cmphex(qtest_readl(s, H3_R_INTC_BASE + 0x10), ==, 1);
+    g_assert_true(qtest_get_irq(s, 32));
+    qtest_set_irq_in(s, "/machine/soc/r_intc", "NMI", 0, 0);
+    qtest_writel(s, H3_R_INTC_BASE + 0x10, 1);
+    g_assert_cmphex(qtest_readl(s, H3_R_INTC_BASE + 0x10), ==, 0);
+    g_assert_false(qtest_get_irq(s, 32));
+    qtest_quit(s);
+}
+
+static void test_r_intc_nmi_level_low_w1c(void)
+{
+    QTestState *s = h3_pio_test_init();
+    qtest_writel(s, H3_R_INTC_BASE + 0x0c, 0);
+    qtest_writel(s, H3_R_INTC_BASE + 0x40, 1);
+    qtest_set_irq_in(s, "/machine/soc/r_intc", "NMI", 0, 1);
+    g_assert_cmphex(qtest_readl(s, H3_R_INTC_BASE + 0x10), ==, 0);
+    qtest_set_irq_in(s, "/machine/soc/r_intc", "NMI", 0, 0);
+    g_assert_true(qtest_get_irq(s, 32));
+    qtest_writel(s, H3_R_INTC_BASE + 0x10, 1);
+    g_assert_cmphex(qtest_readl(s, H3_R_INTC_BASE + 0x10), ==, 1);
+    qtest_set_irq_in(s, "/machine/soc/r_intc", "NMI", 0, 1);
+    qtest_writel(s, H3_R_INTC_BASE + 0x10, 1);
+    g_assert_cmphex(qtest_readl(s, H3_R_INTC_BASE + 0x10), ==, 0);
+    g_assert_false(qtest_get_irq(s, 32));
+    qtest_quit(s);
+}
+
     g_test_init(&argc, &argv, NULL);
 
     qtest_add_func("/allwinner-h3/pio/main/multiple-pending",
@@ -230,6 +282,12 @@ int main(int argc, char **argv)
                    test_main_pio_low_level_reasserts_after_w1c);
     qtest_add_func("/allwinner-h3/pio/rtc/pl11-parent",
                    test_r_pio_pl11_to_gic_spi45);
+    qtest_add_func("/allwinner-h3/r-intc/nmi/rising-edge-w1c",
+                   test_r_intc_nmi_rising_edge_w1c);
+    qtest_add_func("/allwinner-h3/r-intc/nmi/level-high-w1c",
+                   test_r_intc_nmi_level_high_w1c);
+    qtest_add_func("/allwinner-h3/r-intc/nmi/level-low-w1c",
+                   test_r_intc_nmi_level_low_w1c);
 
     return g_test_run();
 }

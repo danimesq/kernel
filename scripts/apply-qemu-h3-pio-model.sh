@@ -18,6 +18,10 @@ install -D "$ROOT_DIR/tests/qemu-h3-pio/hw/gpio/allwinner-h3-pio.c" \
     "$QEMU_SRC/hw/gpio/allwinner-h3-pio.c"
 install -D "$ROOT_DIR/tests/qemu-h3-pio/include/hw/gpio/allwinner-h3-pio.h" \
     "$QEMU_SRC/include/hw/gpio/allwinner-h3-pio.h"
+install -D "$ROOT_DIR/tests/qemu-h3-pio/hw/gpio/allwinner-h3-r-intc.c" \
+    "$QEMU_SRC/hw/gpio/allwinner-h3-r-intc.c"
+install -D "$ROOT_DIR/tests/qemu-h3-pio/include/hw/gpio/allwinner-h3-r-intc.h" \
+    "$QEMU_SRC/include/hw/gpio/allwinner-h3-r-intc.h"
 install -D "$ROOT_DIR/tests/qemu-h3-pio/tests/qtest/allwinner-h3-pio-test.c" \
     "$QEMU_SRC/tests/qtest/allwinner-h3-pio-test.c"
 
@@ -43,7 +47,8 @@ replace_once(
     "hw/gpio/Kconfig",
     "config ALLWINNER_GPIO\n    bool\n",
     "config ALLWINNER_GPIO\n    bool\n\n"
-    "config ALLWINNER_H3_PIO\n    bool\n",
+    "config ALLWINNER_H3_PIO\n    bool\n\n"
+    "config ALLWINNER_H3_R_INTC\n    bool\n",
 )
 
 replace_once(
@@ -53,7 +58,9 @@ replace_once(
     "system_ss.add(when: 'CONFIG_ALLWINNER_GPIO', "
     "if_true: files('allwinner-gpio.c'))\n"
     "system_ss.add(when: 'CONFIG_ALLWINNER_H3_PIO', "
-    "if_true: files('allwinner-h3-pio.c'))\n",
+    "if_true: files('allwinner-h3-pio.c'))\n"
+    "system_ss.add(when: 'CONFIG_ALLWINNER_H3_R_INTC', "
+    "if_true: files('allwinner-h3-r-intc.c'))\n",
 )
 
 arm_kconfig = root / "hw/arm/Kconfig"
@@ -66,7 +73,12 @@ block = source[start:end]
 anchor = "    select ALLWINNER_A10_PIT\n"
 if block.count(anchor) != 1:
     raise SystemExit("hw/arm/Kconfig: expected one ALLWINNER_A10_PIT selector")
-block = block.replace(anchor, anchor + "    select ALLWINNER_H3_PIO\n", 1)
+block = block.replace(
+    anchor,
+    anchor + "    select ALLWINNER_H3_PIO\n"
+    "    select ALLWINNER_H3_R_INTC\n",
+    1,
+)
 arm_kconfig.write_text(source[:start] + block + source[end:])
 
 replace_once(
@@ -74,14 +86,16 @@ replace_once(
     "    GICState gic;\n",
     "    GICState gic;\n"
     "    DeviceState *pio;\n"
-    "    DeviceState *r_pio;\n",
+    "    DeviceState *r_pio;\n"
+    "    DeviceState *r_intc;\n",
 )
 
 replace_once(
     "hw/arm/allwinner-h3.c",
     '#include "hw/arm/allwinner-h3.h"\n',
     '#include "hw/arm/allwinner-h3.h"\n'
-    '#include "hw/gpio/allwinner-h3-pio.h"\n',
+    '#include "hw/gpio/allwinner-h3-pio.h"\n'
+    '#include "hw/gpio/allwinner-h3-r-intc.h"\n',
 )
 
 replace_once(
@@ -98,11 +112,18 @@ replace_once(
 
 replace_once(
     "hw/arm/allwinner-h3.c",
+    "    { \"r_intc\",    0x01f00c00, 1 * KiB },\n",
+    "",
+)
+
+replace_once(
+    "hw/arm/allwinner-h3.c",
     "    AW_H3_GIC_SPI_TWI2      =  8,\n",
     "    AW_H3_GIC_SPI_TWI2      =  8,\n"
     "    AW_H3_GIC_SPI_PIO_PA    = 11,\n"
     "    AW_H3_GIC_SPI_PIO_PG    = 17,\n"
-    "    AW_H3_GIC_SPI_R_PIO     = 45,\n",
+    "    AW_H3_GIC_SPI_R_PIO     = 45,\n"
+    "    AW_H3_GIC_SPI_R_INTC_NMI = 32,\n",
 )
 
 replace_once(
@@ -118,7 +139,11 @@ replace_once(
     "    object_property_set_bool(OBJECT(s->r_pio), \"rtc\", true,\n"
     "                             &error_fatal);\n"
     "    object_property_add_child(obj, \"r_pio\", OBJECT(s->r_pio));\n"
-    "    object_unref(OBJECT(s->r_pio));\n",
+    "    object_unref(OBJECT(s->r_pio));\n"
+    "\n"
+    "    s->r_intc = qdev_new(TYPE_AW_H3_R_INTC);\n"
+    "    object_property_add_child(obj, \"r_intc\", OBJECT(s->r_intc));\n"
+    "    object_unref(OBJECT(s->r_intc));\n",
 )
 
 replace_once(
@@ -141,6 +166,13 @@ replace_once(
     "    sysbus_connect_irq(SYS_BUS_DEVICE(s->r_pio), 0,\n"
     "                       qdev_get_gpio_in(DEVICE(&s->gic),\n"
     "                                        AW_H3_GIC_SPI_R_PIO));\n"
+    "\n"
+    "    /* R_INTC external NMI is latched and delivered on GIC SPI 32. */\n"
+    "    sysbus_realize(SYS_BUS_DEVICE(s->r_intc), &error_fatal);\n"
+    "    sysbus_mmio_map(SYS_BUS_DEVICE(s->r_intc), 0, 0x01f00c00);\n"
+    "    sysbus_connect_irq(SYS_BUS_DEVICE(s->r_intc), 0,\n"
+    "                       qdev_get_gpio_in(DEVICE(&s->gic),\n"
+    "                                        AW_H3_GIC_SPI_R_INTC_NMI));\n"
     "\n"
     "    /* Timer */\n"
     "    sysbus_realize(SYS_BUS_DEVICE(&s->timer), &error_fatal);\n",
