@@ -263,6 +263,9 @@ impl InterruptController for SunxiPio {
                 let hwirq = bank as u32 * IRQ_PER_BANK + pin;
                 let virq = *irq_idx;
                 let descriptor = irq_desc.get_mut(virq).ok_or_else(|| Error::new(EINVAL))?;
+                // A freshly allocated EINT VIRQ starts unreserved even when
+                // the global descriptor table is reused during DTB init.
+                descriptor.basic.used = false;
                 descriptor.basic.ic_idx = ic_idx;
                 descriptor.basic.ic_irq = hwirq;
                 self.virq_map[hwirq as usize] = Some(virq);
