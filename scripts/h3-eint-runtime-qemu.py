@@ -43,6 +43,12 @@ STATE_FIELDS = (
     "sequence",
     "last_w1c_sequence",
     "last_eoi_sequence",
+    "root_spi32",
+    "gic_eoi_spi32",
+    "nmi",
+    "nmi_ack",
+    "nmi_parent_mask",
+    "nmi_parent_unmask",
 )
 STATE_MAGIC = 0x48334549
 PAGE_MASK = 0xFFF
@@ -219,6 +225,7 @@ def wait_for_state(
     predicate,
     description: str,
     timeout: float = 15,
+    interval: float = 0.1,
 ) -> dict[str, int]:
     deadline = time.monotonic() + timeout
     latest: dict[str, int] = {}
@@ -226,7 +233,7 @@ def wait_for_state(
         latest = qtest.read_state(state_address)
         if predicate(latest):
             return latest
-        time.sleep(0.1)
+        time.sleep(interval)
     die(f"timeout waiting for {description}; last probe state: {latest}")
 
 
@@ -370,6 +377,7 @@ def main() -> None:
             qtest.set_input("/machine/soc/pio", "PA", 5, 0)
             qtest.set_input("/machine/soc/pio", "PG", 13, 0)
             qtest.set_input("/machine/soc/r_pio", "PL", 11, 1)
+            qtest.set_input("/machine/soc/r_intc", "NMI", 0, 0)
 
             # Prove the model can generate PA5 independently of the race hook.
             # Clear this test edge while the guest is paused, then restore PA5
@@ -460,6 +468,47 @@ def main() -> None:
                 "PG13 and PL11 deliveries through the GIC and VIRQ dispatcher",
             )
 
+            # Assert the local NMI only after PIO deliveries have completed.
+            # The kernel configured level-high and ACKs through the R_INTC VIRQ.
+            qtest.set_input("/machine/soc/r_intc", "NMI", 0, 1)
+            nmi_state = wait_for_state(
+                qtest,
+                state_address,
+                lambda state: (
+                    state["nmi"] >= 1
+                    and state["root_spi32"] >= 1
+                    and state["nmi_ack"] >= 1
+                    and state["nmi_parent_mask"] >= 1
+                    and state["nmi_parent_unmask"] >= 1
+                    and state["gic_eoi_spi32"] >= 1
+                ),
+                "local R_INTC NMI delivery and deferred level ACK",
+                interval=0.005,
+            )
+            eoi_before_deassert = nmi_state["gic_eoi_spi32"]
+            ack_before_deassert = nmi_state["nmi_ack"]
+            qtest.set_input("/machine/soc/r_intc", "NMI", 0, 0)
+
+            # A level source remains latched until the kernel services the
+            # post-deassertion delivery. Wait for that final W1C before freezing
+            # the guest so the mailbox and MMIO latch describe one stable state.
+            deassert_deadline = time.monotonic() + 5
+            while time.monotonic() < deassert_deadline:
+                pending = qtest.read32(0x01F00C10) & 1
+                final_state = qtest.read_state(state_address)
+                if (
+                    pending == 0
+                    and final_state["gic_eoi_spi32"] > eoi_before_deassert
+                    and final_state["nmi_ack"] > ack_before_deassert
+                ):
+                    break
+                time.sleep(0.005)
+            else:
+                die(
+                    "R_INTC NMI latch did not clear after input deassertion: "
+                    f"pending=0x{pending:x}; state={final_state}"
+                )
+
             # Freeze the guest only after every expected GIC EOI has completed,
             # then take one stable mailbox snapshot for exact count assertions.
             qmp.command("stop")
@@ -501,6 +550,14 @@ def main() -> None:
                 die(f"PG13 W1C mask mismatch: {final_state}")
             if final_state["w1c_rtc_bank0"] != (1 << 11):
                 die(f"PL11 W1C mask mismatch: {final_state}")
+            if final_state["root_spi32"] < 1 or final_state["gic_eoi_spi32"] < 1:
+                die(f"local R_INTC NMI did not reach/complete its GIC parent: {final_state}")
+            if final_state["nmi"] < 1 or final_state["nmi_ack"] < 1:
+                die(f"local R_INTC NMI VIRQ/ACK was not observed: {final_state}")
+            if final_state["nmi_parent_mask"] < 1 or final_state["nmi_parent_unmask"] < 1:
+                die(f"local R_INTC level parent was not masked and re-enabled: {final_state}")
+            if qtest.read32(0x01F00C10) & 1:
+                die("R_INTC NMI latch remained pending after input deassertion")
             if final_state["last_eoi_sequence"] <= final_state["last_w1c_sequence"]:
                 die(
                     "GIC EOI was not recorded after the final local PIO W1C: "
@@ -510,8 +567,9 @@ def main() -> None:
             print("PASS: live Allwinner H3 PIO → GICv2 → ARMv7 IRQ dispatcher → VIRQ")
             print("PASS: PA0 and PA5 both delivered; PA5 was injected inside PA0 W1C")
             print("PASS: independent PG13 and PL11 parent lines delivered")
-            print("PASS: all three cascade parents received GIC EOIs after local W1C")
-            print("H3 EINT runtime counters:")
+            print("PASS: all three PIO cascade parents received GIC EOIs after local W1C")
+            print("PASS: local R_INTC NMI reached its two-cell VIRQ; level parent masked, ACKed and re-enabled")
+            print("H3 EINT/NMI runtime counters:")
             for field in STATE_FIELDS:
                 print(f"  {field:22s} = 0x{final_state[field]:08x}")
 

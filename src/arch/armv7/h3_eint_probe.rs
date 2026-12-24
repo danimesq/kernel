@@ -12,7 +12,7 @@ use fdt::properties::PHandle;
 use crate::{
     cpu_set::LogicalCpuId,
     dtb::{
-        irqchip::{set_reserved, try_register_irq, unregister_irq, InterruptHandler, IRQ_CHIP},
+        irqchip::{set_reserved, try_register_irq, unregister_irq, InterruptHandler, IrqAck, IRQ_CHIP},
         Fdt,
     },
     sync::CleanLockToken,
@@ -48,6 +48,12 @@ pub struct H3EintProbeState {
     pub sequence: AtomicU32,
     pub last_w1c_sequence: AtomicU32,
     pub last_eoi_sequence: AtomicU32,
+    pub root_spi32: AtomicU32,
+    pub gic_eoi_spi32: AtomicU32,
+    pub nmi: AtomicU32,
+    pub nmi_ack: AtomicU32,
+    pub nmi_parent_mask: AtomicU32,
+    pub nmi_parent_unmask: AtomicU32,
 }
 
 #[unsafe(no_mangle)]
@@ -76,6 +82,12 @@ pub static H3_EINT_PROBE_STATE: H3EintProbeState = H3EintProbeState {
     sequence: AtomicU32::new(0),
     last_w1c_sequence: AtomicU32::new(0),
     last_eoi_sequence: AtomicU32::new(0),
+    root_spi32: AtomicU32::new(0),
+    gic_eoi_spi32: AtomicU32::new(0),
+    nmi: AtomicU32::new(0),
+    nmi_ack: AtomicU32::new(0),
+    nmi_parent_mask: AtomicU32::new(0),
+    nmi_parent_unmask: AtomicU32::new(0),
 };
 
 struct EintCounter {
@@ -85,6 +97,27 @@ struct EintCounter {
 impl InterruptHandler for EintCounter {
     fn irq_handler(&mut self, _irq: u32, _token: &mut CleanLockToken) {
         self.counter.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+struct NmiCounter {
+    counter: &'static AtomicU32,
+}
+
+impl InterruptHandler for NmiCounter {
+    fn irq_handler(&mut self, _irq: u32, _token: &mut CleanLockToken) {
+        self.counter.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn irq_handler_with_ack(
+        &mut self,
+        _irq: u32,
+        _token: &mut CleanLockToken,
+        ack: &mut IrqAck,
+    ) {
+        self.counter.fetch_add(1, Ordering::SeqCst);
+        // The IRQ core performs R_INTC::irq_eoi after this handler returns.
+        ack.acknowledge();
     }
 }
 
@@ -236,10 +269,43 @@ pub(crate) fn init(fdt: &Fdt<'_>) {
         set_reserved(LogicalCpuId::BSP, virq, true);
     }
 
+    // The legacy two-cell R_INTC binding is the local NMI latch, not a GIC SPI.
+    // Level-high exercises the deferred ACK and parent mask/unmask lifecycle.
+    let Some(r_intc_ic) = controller_index(fdt, "allwinner,sun6i-a31-r-intc") else {
+        rollback_handlers(&registered, registered_count);
+        H3_EINT_PROBE_STATE.setup_errors.fetch_add(1, Ordering::Relaxed);
+        error!("H3 EINT probe: R_INTC controller was not found");
+        return;
+    };
+    let nmi_specifier = [0, 4];
+    let nmi_virq = match unsafe { IRQ_CHIP.irq_xlate(r_intc_ic, &nmi_specifier) }
+        .and_then(|virq| u8::try_from(virq).map_err(|_| syscall::Error::new(syscall::error::EINVAL)))
+    {
+        Ok(virq) => virq,
+        Err(_) => {
+            rollback_handlers(&registered, registered_count);
+            H3_EINT_PROBE_STATE.setup_errors.fetch_add(1, Ordering::Relaxed);
+            error!("H3 EINT probe: failed to translate local R_INTC NMI");
+            return;
+        }
+    };
+    if unsafe { IRQ_CHIP.irq_configure(r_intc_ic, &nmi_specifier) }.is_err()
+        || !try_register_irq(
+            u32::from(nmi_virq),
+            Box::new(NmiCounter { counter: &H3_EINT_PROBE_STATE.nmi }),
+        )
+    {
+        rollback_handlers(&registered, registered_count);
+        H3_EINT_PROBE_STATE.setup_errors.fetch_add(1, Ordering::Relaxed);
+        error!("H3 EINT probe: failed to configure/register local R_INTC NMI");
+        return;
+    }
+    set_reserved(LogicalCpuId::BSP, nmi_virq, true);
+
     H3_EINT_PROBE_STATE.magic.store(PROBE_MAGIC, Ordering::Release);
     H3_EINT_PROBE_STATE.ready.store(1, Ordering::Release);
     info!(
-        "ARMV7: H3 EINT PROBE READY pa0=reserved pa5=reserved pg13=reserved pl11=reserved"
+        "ARMV7: H3 EINT PROBE READY pa0=reserved pa5=reserved pg13=reserved pl11=reserved nmi=level-high"
     );
 }
 
@@ -249,6 +315,7 @@ pub(crate) fn record_root_irq(hwirq: u32) {
         43 => &H3_EINT_PROBE_STATE.root_spi11,
         49 => &H3_EINT_PROBE_STATE.root_spi17,
         77 => &H3_EINT_PROBE_STATE.root_spi45,
+        64 => &H3_EINT_PROBE_STATE.root_spi32,
         _ => return,
     };
     counter.fetch_add(1, Ordering::Relaxed);
@@ -287,6 +354,7 @@ pub(crate) fn record_gic_eoi(hwirq: u32) {
         43 => &H3_EINT_PROBE_STATE.gic_eoi_spi11,
         49 => &H3_EINT_PROBE_STATE.gic_eoi_spi17,
         77 => &H3_EINT_PROBE_STATE.gic_eoi_spi45,
+        64 => &H3_EINT_PROBE_STATE.gic_eoi_spi32,
         _ => return,
     };
     counter.fetch_add(1, Ordering::Relaxed);
@@ -295,4 +363,19 @@ pub(crate) fn record_gic_eoi(hwirq: u32) {
     H3_EINT_PROBE_STATE
         .last_eoi_sequence
         .store(sequence, Ordering::SeqCst);
+}
+
+/// Record a local R_INTC NMI latch ACK after its W1C transaction.
+pub(crate) fn record_r_intc_nmi_ack() {
+    H3_EINT_PROBE_STATE.nmi_ack.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Record that a level NMI delivery masked its GIC parent.
+pub(crate) fn record_r_intc_nmi_parent_mask() {
+    H3_EINT_PROBE_STATE.nmi_parent_mask.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Record that the leaf ACK re-enabled the GIC NMI parent.
+pub(crate) fn record_r_intc_nmi_parent_unmask() {
+    H3_EINT_PROBE_STATE.nmi_parent_unmask.fetch_add(1, Ordering::Relaxed);
 }
