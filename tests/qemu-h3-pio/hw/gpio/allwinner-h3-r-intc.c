@@ -69,7 +69,7 @@ static uint64_t read_reg(void *opaque, hwaddr offset, unsigned int size)
     case ENABLE1: return s->enable1;
     default:
         if (offset >= AW_H3_R_INTC_IOSIZE)
-            qemu_log_mask(LOG_GUEST_ERROR, "allwinner-h3-r-intc: invalid read 0x%" HWADDR_PRIx "\\n", offset);
+            qemu_log_mask(LOG_GUEST_ERROR, "allwinner-h3-r-intc: invalid read 0x%" HWADDR_PRIx "\n", offset);
         return 0;
     }
 }
@@ -96,7 +96,7 @@ static void write_reg(void *opaque, hwaddr offset, uint64_t value, unsigned int 
         break;
     default:
         if (offset >= AW_H3_R_INTC_IOSIZE)
-            qemu_log_mask(LOG_GUEST_ERROR, "allwinner-h3-r-intc: invalid write 0x%" HWADDR_PRIx "\\n", offset);
+            qemu_log_mask(LOG_GUEST_ERROR, "allwinner-h3-r-intc: invalid write 0x%" HWADDR_PRIx "\n", offset);
         break;
     }
 }

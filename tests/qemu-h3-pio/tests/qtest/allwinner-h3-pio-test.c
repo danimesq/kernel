@@ -217,8 +217,6 @@ static void test_r_pio_pl11_to_gic_spi45(void)
     qtest_quit(s);
 }
 
-int main(int argc, char **argv)
-{
 static void test_r_intc_nmi_rising_edge_w1c(void)
 {
     QTestState *s = h3_pio_test_init();
@@ -255,9 +253,10 @@ static void test_r_intc_nmi_level_high_w1c(void)
 static void test_r_intc_nmi_level_low_w1c(void)
 {
     QTestState *s = h3_pio_test_init();
+    qtest_set_irq_in(s, "/machine/soc/r_intc", "NMI", 0, 1);
+    qtest_writel(s, H3_R_INTC_BASE + 0x10, 1); /* discard reset rising edge */
     qtest_writel(s, H3_R_INTC_BASE + 0x0c, 0);
     qtest_writel(s, H3_R_INTC_BASE + 0x40, 1);
-    qtest_set_irq_in(s, "/machine/soc/r_intc", "NMI", 0, 1);
     g_assert_cmphex(qtest_readl(s, H3_R_INTC_BASE + 0x10), ==, 0);
     qtest_set_irq_in(s, "/machine/soc/r_intc", "NMI", 0, 0);
     g_assert_true(qtest_get_irq(s, 32));
@@ -270,6 +269,24 @@ static void test_r_intc_nmi_level_low_w1c(void)
     qtest_quit(s);
 }
 
+static void test_r_intc_nmi_falling_edge_w1c(void)
+{
+    QTestState *s = h3_pio_test_init();
+    qtest_set_irq_in(s, "/machine/soc/r_intc", "NMI", 0, 1);
+    qtest_writel(s, H3_R_INTC_BASE + 0x10, 1); /* discard reset rising edge */
+    qtest_writel(s, H3_R_INTC_BASE + 0x0c, 1);
+    qtest_writel(s, H3_R_INTC_BASE + 0x40, 1);
+    qtest_set_irq_in(s, "/machine/soc/r_intc", "NMI", 0, 0);
+    g_assert_cmphex(qtest_readl(s, H3_R_INTC_BASE + 0x10), ==, 1);
+    g_assert_true(qtest_get_irq(s, 32));
+    qtest_writel(s, H3_R_INTC_BASE + 0x10, 1);
+    g_assert_cmphex(qtest_readl(s, H3_R_INTC_BASE + 0x10), ==, 0);
+    g_assert_false(qtest_get_irq(s, 32));
+    qtest_quit(s);
+}
+
+int main(int argc, char **argv)
+{
     g_test_init(&argc, &argv, NULL);
 
     qtest_add_func("/allwinner-h3/pio/main/multiple-pending",
@@ -284,6 +301,8 @@ static void test_r_intc_nmi_level_low_w1c(void)
                    test_r_pio_pl11_to_gic_spi45);
     qtest_add_func("/allwinner-h3/r-intc/nmi/rising-edge-w1c",
                    test_r_intc_nmi_rising_edge_w1c);
+    qtest_add_func("/allwinner-h3/r-intc/nmi/falling-edge-w1c",
+                   test_r_intc_nmi_falling_edge_w1c);
     qtest_add_func("/allwinner-h3/r-intc/nmi/level-high-w1c",
                    test_r_intc_nmi_level_high_w1c);
     qtest_add_func("/allwinner-h3/r-intc/nmi/level-low-w1c",

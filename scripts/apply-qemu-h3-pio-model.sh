@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# Apply the tracked H3 PIO model and QTest fixture to an upstream QEMU checkout.
+# Apply the tracked H3 PIO/R_INTC models and QTest fixture to upstream QEMU.
 #
 set -Eeuo pipefail
 
@@ -190,5 +190,5 @@ replace_once(
 PY
 
 git -C "$QEMU_SRC" diff --check
-printf 'Applied H3 PIO/R_PIO model and QTest fixture to %s\n' "$QEMU_SRC"
+printf 'Applied H3 PIO/R_PIO/R_INTC models and QTests to %s\n' "$QEMU_SRC"
 git -C "$QEMU_SRC" diff --stat

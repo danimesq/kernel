@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - tests/h3-eint-runtime-20261224
+      - tests/h3-r-intc-nmi-runtime-20261224
     paths:
       - ".github/workflows/h3-eint-runtime-qemu.yml"
       - "src/arch/armv7/**"
@@ -16,6 +17,7 @@ on:
   pull_request:
     branches:
       - tests/qemu-h3-pio-eint-20261224
+      - tests/h3-eint-runtime-20261224
     paths:
       - ".github/workflows/h3-eint-runtime-qemu.yml"
       - "src/arch/armv7/**"
@@ -32,7 +34,7 @@ permissions:
 
 jobs:
   h3-eint-runtime:
-    name: Real Redox kernel receives PA, PG and PL interrupts
+    name: Real Redox kernel receives PA, PG, PL and R_INTC NMI
     runs-on: ubuntu-24.04
     timeout-minutes: 75
     steps:
