@@ -64,7 +64,7 @@ static void set_irq_mode(QTestState *s, uint64_t base,
 
 static QTestState *h3_pio_test_init(void)
 {
-    QTestState *s = qtest_init("-machine orangepi-pc");
+    QTestState *s = qtest_init("-machine orangepi-pc -m 1G");
     qtest_irq_intercept_in(s, "/machine/soc/gic");
     return s;
 }
