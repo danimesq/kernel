@@ -5,9 +5,7 @@ use core::ptr::{read_volatile, write_volatile};
 use crate::{
     dtb::{
         irqchip::{InterruptController, InterruptHandler, IrqCell, IrqDesc, IrqDispatch},
-        sunxi_pio::{
-            drain_pending, trigger_mode, PioVariant, EDGE_RISING, IRQ_PER_BANK,
-        },
+        sunxi_pio::{drain_pending, trigger_mode, PioVariant, EDGE_RISING, IRQ_PER_BANK},
         translate_mmio_address, Fdt,
     },
     sync::CleanLockToken,
