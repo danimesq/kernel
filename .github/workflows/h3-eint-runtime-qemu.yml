@@ -5,6 +5,7 @@ on:
     branches:
       - tests/h3-eint-runtime-20261224
       - tests/h3-r-intc-nmi-runtime-20261224
+      - tests/h3-r-intc-trigger-matrix-20261224
     paths:
       - ".github/workflows/h3-eint-runtime-qemu.yml"
       - "src/arch/armv7/**"
@@ -34,8 +35,20 @@ permissions:
 
 jobs:
   h3-eint-runtime:
-    name: Real Redox kernel receives PA, PG, PL and R_INTC NMI
+    name: Real Redox kernel receives PA, PG, PL and R_INTC NMI (${{ matrix.nmi_trigger.name }})
     runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        nmi_trigger:
+          - name: level-low
+            feature: h3-nmi-trigger-level-low
+          - name: falling-edge
+            feature: h3-nmi-trigger-edge-falling
+          - name: level-high
+            feature: h3-nmi-trigger-level-high
+          - name: rising-edge
+            feature: h3-nmi-trigger-edge-rising
     timeout-minutes: 75
     steps:
       - name: Check out the kernel branch under test
@@ -124,7 +137,7 @@ jobs:
             --target armv7a-none-eabi --release \
             -Z build-std=core,alloc \
             -Zbuild-std-features=compiler-builtins-mem \
-            --features=h3-eint-runtime-probe -- \
+            --features="h3-eint-runtime-probe,${{ matrix.nmi_trigger.feature }}" -- \
             -C link-arg=-T -C link-arg=linkers/armv7.ld \
             -C link-arg=-z -C link-arg=max-page-size=0x1000 \
             --emit link=build/armv7/kernel.elf
@@ -211,9 +224,10 @@ jobs:
             --disable-werror
           ninja -C build qemu-system-arm
 
-      - name: Boot Redox on H3 and inject PA, PG and PL events at runtime
+      - name: Boot Redox on H3 and inject PA, PG, PL and NMI events at runtime
         working-directory: kernel
         env:
+          H3_NMI_TRIGGER: ${{ matrix.nmi_trigger.name }}
           H3_EINT_SERIAL_LOG: ${{ github.workspace }}/kernel/build/h3-eint-runtime-serial.log
           H3_EINT_QEMU_STDERR_LOG: ${{ github.workspace }}/kernel/build/h3-eint-runtime-qemu.stderr
         run: |
