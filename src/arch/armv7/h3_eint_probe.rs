@@ -10,10 +10,9 @@ use core::sync::atomic::{AtomicU32, Ordering};
 use fdt::properties::PHandle;
 
 use crate::{
-    arch::armv7::device::irqchip,
     cpu_set::LogicalCpuId,
     dtb::{
-        irqchip::{self, InterruptHandler, IrqCell, IRQ_CHIP},
+        irqchip::{InterruptHandler, IRQ_CHIP},
         Fdt,
     },
     scheme::irq::{register_irq, set_reserved},
