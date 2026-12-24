@@ -258,7 +258,7 @@ def main() -> None:
             "-no-reboot",
             "-no-shutdown",
             # One-shot hardware race: PA5 rises inside the PA0 W1C MMIO write.
-            "-global", "allwinner-h3-pio.inject-pa5-on-w1c=true",
+            "-global", "allwinner-h3-pio.inject-pa5-on-w1c=on",
             "-sd", str(sd_image),
         ]
 
