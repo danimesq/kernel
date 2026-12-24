@@ -225,6 +225,9 @@ impl IrqScheme {
                         .irq_configure(ic_idx, addr.as_slice())
                         .or(Err(Error::new(EINVAL)))?;
                     set_reserved(cpu_id, irq_number, true);
+                    // A live phandle IRQ owns the hardware line until its
+                    // descriptor closes. Configure first, then unmask it.
+                    unsafe { IRQ_CHIP.irq_enable(irq_number as u32) };
                     Some(IrqReservation {
                         cpu_id,
                         index: irq_number,
@@ -473,6 +476,8 @@ impl crate::scheme::KernelScheme for IrqScheme {
             ..
         } = handle
         {
+            // Stop new deliveries before making this VIRQ reservable again.
+            unsafe { IRQ_CHIP.irq_disable(reservation.index as u32) };
             set_reserved(reservation.cpu_id, reservation.index, false);
         }
         Ok(())
