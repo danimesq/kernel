@@ -277,11 +277,16 @@ static void aw_h3_pio_write(void *opaque, hwaddr offset, uint64_t value,
              * Deterministic race injection for the live-kernel acceptance
              * test: raise PA5 after the guest has snapshotted PA0 but while
              * its W1C transaction for PA0 is still being acknowledged.
-             * The new bit must survive and be found by the PIO driver's
-             * next bounded scan pass.
+             * Require PA5 to be muxed as EINT with rising-edge mode first:
+             * the kernel also W1C-clears PA0 during irq_init(), before this
+             * test pin is configured, and that initialization must not spend
+             * the one-shot hook.
+             * The new bit must survive and be found by the next scan pass.
              */
             if (!s->rtc && s->inject_pa5_on_w1c && bank == 0 &&
-                ((uint32_t)value & (1u << 0))) {
+                ((uint32_t)value & (1u << 0)) &&
+                aw_h3_pio_pin_is_eint(s, 0, 5) &&
+                aw_h3_pio_irq_mode(s, 0, 5) == 0) {
                 s->inject_pa5_on_w1c = false;
                 aw_h3_pio_set_input(s, 0, 0, 5, 0);
                 aw_h3_pio_set_input(s, 0, 0, 5, 1);
