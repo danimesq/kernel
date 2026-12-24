@@ -35,6 +35,7 @@ typedef struct AwH3PioState {
 
     uint32_t regs[AW_H3_PIO_REGS_NUM];
     bool rtc;
+    bool inject_pa5_on_w1c;
 } AwH3PioState;
 
 static unsigned int aw_h3_pio_bank_count(const AwH3PioState *s)
@@ -271,6 +272,21 @@ static void aw_h3_pio_write(void *opaque, hwaddr offset, uint64_t value,
             bank_offset == AW_H3_PIO_IRQ_STATUS_OFFSET) {
             /* Interrupt status is write-one-to-clear. */
             s->regs[offset / 4] &= ~(uint32_t)value;
+
+            /*
+             * Deterministic race injection for the live-kernel acceptance
+             * test: raise PA5 after the guest has snapshotted PA0 but while
+             * its W1C transaction for PA0 is still being acknowledged.
+             * The new bit must survive and be found by the PIO driver's
+             * next bounded scan pass.
+             */
+            if (!s->rtc && s->inject_pa5_on_w1c && bank == 0 &&
+                ((uint32_t)value & BIT(0))) {
+                s->inject_pa5_on_w1c = false;
+                aw_h3_pio_set_input(s, 0, 0, 5, 0);
+                aw_h3_pio_set_input(s, 0, 0, 5, 1);
+            }
+
             aw_h3_pio_refresh_level_sources(s);
             return;
         }
@@ -308,6 +324,7 @@ static const VMStateDescription vmstate_aw_h3_pio = {
     .minimum_version_id = 1,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32_ARRAY(regs, AwH3PioState, AW_H3_PIO_REGS_NUM),
+        VMSTATE_BOOL(inject_pa5_on_w1c, AwH3PioState),
         VMSTATE_END_OF_LIST()
     }
 };
@@ -343,6 +360,8 @@ static void aw_h3_pio_realize(DeviceState *dev, Error **errp)
 
 static const Property aw_h3_pio_properties[] = {
     DEFINE_PROP_BOOL("rtc", AwH3PioState, rtc, false),
+    DEFINE_PROP_BOOL("inject-pa5-on-w1c", AwH3PioState,
+                     inject_pa5_on_w1c, false),
 };
 
 static void aw_h3_pio_class_init(ObjectClass *klass, const void *data)
