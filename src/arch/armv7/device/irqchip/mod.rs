@@ -77,6 +77,8 @@ pub(crate) fn acknowledge_root() -> (u32, u32, Option<usize>) {
 
 pub(crate) fn end_root(raw_iar: u32) {
     if gic::end_local(raw_iar) {
+        #[cfg(feature = "h3-eint-runtime-probe")]
+        crate::arch::armv7::h3_eint_probe::record_gic_eoi(raw_iar & 0x3ff);
         return;
     }
     unsafe {
