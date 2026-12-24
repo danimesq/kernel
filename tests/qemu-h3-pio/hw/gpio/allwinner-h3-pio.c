@@ -281,7 +281,7 @@ static void aw_h3_pio_write(void *opaque, hwaddr offset, uint64_t value,
              * next bounded scan pass.
              */
             if (!s->rtc && s->inject_pa5_on_w1c && bank == 0 &&
-                ((uint32_t)value & BIT(0))) {
+                ((uint32_t)value & (1u << 0))) {
                 s->inject_pa5_on_w1c = false;
                 aw_h3_pio_set_input(s, 0, 0, 5, 0);
                 aw_h3_pio_set_input(s, 0, 0, 5, 1);
