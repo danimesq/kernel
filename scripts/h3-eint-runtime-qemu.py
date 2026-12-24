@@ -317,20 +317,11 @@ def main() -> None:
                 f"symbol VA=0x{symbol_va:08x})"
             )
 
-            # Freeze the guest while arming inputs and explicitly arm the
-            # one-shot race hook on the main PIO instance. The QOM readback
-            # prevents a missing -global default from masquerading as a
-            # kernel dispatch failure.
+            # Freeze the guest while arming inputs. Read the one-shot race
+            # hook from the exact main PIO instance so a missing -global
+            # default cannot masquerade as a kernel dispatch failure.
             qmp.command("stop")
             pio_path = "/machine/soc/pio"
-            qmp.command(
-                "qom-set",
-                {
-                    "path": pio_path,
-                    "property": "inject-pa5-on-w1c",
-                    "value": True,
-                },
-            )
             injection_armed = qmp.command(
                 "qom-get",
                 {"path": pio_path, "property": "inject-pa5-on-w1c"},
