@@ -12,7 +12,7 @@ use fdt::properties::PHandle;
 use crate::{
     cpu_set::LogicalCpuId,
     dtb::{
-        irqchip::{register_irq, set_reserved, InterruptHandler, IRQ_CHIP},
+        irqchip::{set_reserved, try_register_irq, unregister_irq, InterruptHandler, IRQ_CHIP},
         Fdt,
     },
     sync::CleanLockToken,
@@ -100,34 +100,30 @@ fn controller_index(fdt: &Fdt<'_>, compatible: &str) -> Option<usize> {
     unsafe { IRQ_CHIP.phandle_to_ic_idx(PHandle::new(phandle)) }
 }
 
-fn reserve_eint(
+fn prepare_eint(
     ic_index: usize,
     gpio_bank: u32,
     pin: u32,
     trigger: u32,
-    counter: &'static AtomicU32,
-) -> bool {
+) -> Option<u8> {
     let specifier = [gpio_bank, pin, trigger];
-    let virq = match unsafe { IRQ_CHIP.irq_xlate(ic_index, &specifier) } {
-        Ok(virq) => virq,
-        Err(_) => return false,
-    };
-    let Ok(virq_u8) = u8::try_from(virq) else {
-        return false;
-    };
+    let virq = unsafe { IRQ_CHIP.irq_xlate(ic_index, &specifier) }.ok()?;
+    let virq_u8 = u8::try_from(virq).ok()?;
 
-    if unsafe { IRQ_CHIP.irq_configure(ic_index, &specifier) }.is_err() {
-        return false;
+    // Configure every source before registering handlers or enabling any IRQ.
+    // A later setup failure therefore cannot leave an earlier source live.
+    unsafe { IRQ_CHIP.irq_configure(ic_index, &specifier) }.ok()?;
+    Some(virq_u8)
+}
+
+fn rollback_handlers(virqs: &[u8], registered: usize) {
+    // Disable in reverse registration order before releasing each handler.
+    for virq in virqs[..registered].iter().rev().copied() {
+        set_reserved(LogicalCpuId::BSP, virq, false);
+        if !unregister_irq(u32::from(virq)) {
+            error!("H3 EINT probe: failed to roll back VIRQ {}", virq);
+        }
     }
-
-    // The descriptor handler must exist before the reservation enables the
-    // hardware source. set_reserved() is the single enable/disable path.
-    register_irq(
-        virq as u32,
-        Box::new(EintCounter { counter }),
-    );
-    set_reserved(LogicalCpuId::BSP, virq_u8, true);
-    true
 }
 
 /// Initialize after the DTB interrupt graph and all PIO controllers are ready.
@@ -178,17 +174,66 @@ pub(crate) fn init(fdt: &Fdt<'_>) {
         ),
     ];
 
+    // Phase 1: resolve and configure all four descriptors without enabling
+    // any source. Reject aliases so rollback can be exact and deterministic.
+    let mut prepared = [None; 4];
     let mut failed = false;
-    for (ic_index, gpio_bank, pin, trigger, counter, name) in tests {
-        if !reserve_eint(ic_index, gpio_bank, pin, trigger, counter) {
-            error!("H3 EINT probe: failed to reserve {}", name);
-            failed = true;
+    for (index, (ic_index, gpio_bank, pin, trigger, _, name)) in
+        tests.iter().enumerate()
+    {
+        match prepare_eint(*ic_index, *gpio_bank, *pin, *trigger) {
+            Some(virq) if !prepared[..index].contains(&Some(virq)) => {
+                prepared[index] = Some(virq);
+            }
+            Some(virq) => {
+                error!(
+                    "H3 EINT probe: {} aliases already prepared VIRQ {}",
+                    name, virq
+                );
+                failed = true;
+            }
+            None => {
+                error!("H3 EINT probe: failed to prepare {}", name);
+                failed = true;
+            }
         }
     }
 
     if failed {
         H3_EINT_PROBE_STATE.setup_errors.fetch_add(1, Ordering::Relaxed);
         return;
+    }
+
+    // Phase 2: install every handler before enabling any interrupt source.
+    let mut registered = [0u8; 4];
+    let mut registered_count = 0usize;
+    for (index, (_, _, _, _, counter, name)) in tests.iter().enumerate() {
+        let virq = prepared[index].expect("all EINTs were prepared");
+        if !try_register_irq(
+            u32::from(virq),
+            Box::new(EintCounter { counter: *counter }),
+        ) {
+            error!(
+                "H3 EINT probe: VIRQ {} for {} already has a handler or reservation",
+                virq, name
+            );
+            failed = true;
+            break;
+        }
+        registered[registered_count] = virq;
+        registered_count += 1;
+    }
+
+    if failed {
+        rollback_handlers(&registered, registered_count);
+        H3_EINT_PROBE_STATE.setup_errors.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+
+    // Phase 3: publish all reservations only after the complete handler set
+    // exists. set_reserved() is infallible and owns controller enablement.
+    for virq in registered.iter().take(registered_count).copied() {
+        set_reserved(LogicalCpuId::BSP, virq, true);
     }
 
     H3_EINT_PROBE_STATE.magic.store(PROBE_MAGIC, Ordering::Release);

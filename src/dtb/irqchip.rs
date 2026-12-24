@@ -867,19 +867,50 @@ pub fn init(fdt: &Fdt) {
     }
 }
 
-pub fn register_irq(virq: u32, handler: Box<dyn InterruptHandler>) {
+/// Register a handler only when its descriptor is both unused and unreserved.
+///
+/// Unlike the legacy logging-only wrapper, this reports failure so test probes
+/// and transactional setup paths can roll back without publishing partial state.
+pub fn try_register_irq(virq: u32, handler: Box<dyn InterruptHandler>) -> bool {
     if virq >= 1024 {
-        error!("irq {} exceed 1024!!!", virq);
-        return;
+        error!("irq {} exceeds descriptor table", virq);
+        return false;
     }
 
     unsafe {
-        if IRQ_CHIP.irq_desc[virq as usize].handler.is_some() {
-            error!("irq {} has already been registered!", virq);
-            return;
+        let descriptor = &mut IRQ_CHIP.irq_desc[virq as usize];
+        if descriptor.handler.is_some() || descriptor.basic.used {
+            return false;
         }
 
-        IRQ_CHIP.irq_desc[virq as usize].handler = Some(handler);
+        descriptor.handler = Some(handler);
+        true
+    }
+}
+
+/// Remove a handler after its descriptor has been disabled.
+///
+/// This is intentionally restricted to unreserved descriptors. Callers must
+/// disable the source first so no interrupt can race with handler removal.
+pub fn unregister_irq(virq: u32) -> bool {
+    if virq >= 1024 {
+        return false;
+    }
+
+    unsafe {
+        let descriptor = &mut IRQ_CHIP.irq_desc[virq as usize];
+        if descriptor.basic.used {
+            return false;
+        }
+
+        descriptor.handler.take().is_some()
+    }
+}
+
+/// Compatibility wrapper for existing callers that do not need rollback.
+pub fn register_irq(virq: u32, handler: Box<dyn InterruptHandler>) {
+    if !try_register_irq(virq, handler) {
+        error!("irq {} has already been registered or reserved!", virq);
     }
 }
 
