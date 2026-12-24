@@ -9,15 +9,16 @@ use core::ptr::{read_volatile, write_volatile};
 
 use crate::{
     dtb::{
-        irqchip::{
-            InterruptController, InterruptHandler, IrqCell, IrqDesc, IrqDispatch,
-        },
+        irqchip::{InterruptController, InterruptHandler, IrqCell, IrqDesc, IrqDispatch},
         sunxi_r_intc::{gic_hwirq, nmi_ctrl_value, nmi_is_edge},
         translate_mmio_address, Fdt, FdtNode,
     },
     sync::CleanLockToken,
 };
-use syscall::{error::{Error, EINVAL}, Result};
+use syscall::{
+    error::{Error, EINVAL},
+    Result,
+};
 
 const NMI_CTRL: u32 = 0x0C;
 const NMI_PENDING: u32 = 0x10;
@@ -32,8 +33,7 @@ fn read_compatible(node: &FdtNode<'_>) -> bool {
     };
     value.last() == Some(&0)
         && value.split(|byte| *byte == 0).any(|entry| {
-            entry == b"allwinner,sun8i-h3-r-intc"
-                || entry == b"allwinner,sun6i-a31-r-intc"
+            entry == b"allwinner,sun8i-h3-r-intc" || entry == b"allwinner,sun6i-a31-r-intc"
         })
 }
 
@@ -111,9 +111,7 @@ impl RIntc {
     }
 
     fn set_nmi_parent_enabled(&self, enabled: bool) -> Result<()> {
-        let hwirq = self
-            .nmi_parent_hwirq
-            .ok_or_else(|| Error::new(EINVAL))?;
+        let hwirq = self.nmi_parent_hwirq.ok_or_else(|| Error::new(EINVAL))?;
         let result = if enabled {
             super::gic::enable_local_irq(hwirq)
         } else {
@@ -128,7 +126,6 @@ impl RIntc {
 
 impl InterruptHandler for RIntc {
     fn irq_handler(&mut self, _irq: u32, _token: &mut CleanLockToken) {}
-
 }
 
 impl InterruptController for RIntc {
@@ -192,9 +189,7 @@ impl InterruptController for RIntc {
 
         // R_INTC has one locally handled child: the external NMI pad.
         let nmi_virq = *irq_idx;
-        let next_irq = nmi_virq
-            .checked_add(1)
-            .ok_or_else(|| Error::new(EINVAL))?;
+        let next_irq = nmi_virq.checked_add(1).ok_or_else(|| Error::new(EINVAL))?;
         let descriptor = irq_desc
             .get_mut(nmi_virq)
             .ok_or_else(|| Error::new(EINVAL))?;
