@@ -259,6 +259,12 @@ impl InterruptController for RIntc {
     fn irq_disable(&mut self, hwirq: u32) {
         if hwirq == 0 {
             self.nmi_enabled = false;
+            if self.nmi_level_masked {
+                // Cancel an outstanding level delivery owned by the closing
+                // descriptor. A later reservation will unmask a fresh source.
+                self.ack_nmi();
+                self.nmi_level_masked = false;
+            }
             if self.set_nmi_parent_enabled(false).is_err() {
                 warn!("R_INTC could not disable the GIC NMI parent");
             }
