@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import socket
 import subprocess
 import sys
@@ -417,6 +418,19 @@ def main() -> None:
                 stderr = qemu_stderr_path.read_text(errors="replace")
                 if process is not None and process.returncode not in (0, None):
                     print(stderr[-8000:], file=sys.stderr)
+
+            # Preserve serial evidence even when an assertion above fails.
+            serial_destination = os.environ.get("H3_EINT_SERIAL_LOG")
+            if serial_destination and serial_path.exists():
+                destination = Path(serial_destination)
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(serial_path, destination)
+
+            stderr_destination = os.environ.get("H3_EINT_QEMU_STDERR_LOG")
+            if stderr_destination and qemu_stderr_path.exists():
+                destination = Path(stderr_destination)
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(qemu_stderr_path, destination)
 
 
 if __name__ == "__main__":
