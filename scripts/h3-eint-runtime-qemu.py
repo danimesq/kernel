@@ -93,14 +93,14 @@ class QTestClient:
         self.reader = connection.makefile("r", encoding="ascii", newline="\n")
 
     def command(self, command: str) -> str:
-        self.connection.sendall((command + "\\n").encode("ascii"))
+        self.connection.sendall((command + "\n").encode("ascii"))
         return self._read_response(command)
 
     def commands(self, commands: list[str]) -> None:
         # Send independent pin transitions as one QTest input batch. QEMU's
         # server drains every complete line from the same input buffer before
         # returning to the main loop, while TCG continues to execute the CPU.
-        payload = "".join(command + "\\n" for command in commands)
+        payload = "".join(command + "\n" for command in commands)
         self.connection.sendall(payload.encode("ascii"))
         for command in commands:
             self._read_response(command)
