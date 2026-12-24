@@ -136,6 +136,7 @@ impl SunxiPio {
         let control = control_offset(bank);
         let status = status_offset(bank);
         let base = self.base;
+        let rtc = matches!(self.variant, PioVariant::Rtc);
         let (virq_map, trigger_modes, level_masked) =
             (&self.virq_map, &self.trigger_modes, &mut self.level_masked);
 
@@ -149,7 +150,11 @@ impl SunxiPio {
             || read32(base, control),
             || read32(base, status),
             |value| write32(base, control, value),
-            |mask| write32(base, status, mask),
+            |mask| {
+                write32(base, status, mask);
+                #[cfg(feature = "h3-eint-runtime-probe")]
+                crate::arch::armv7::h3_eint_probe::record_pio_w1c(rtc, bank, mask);
+            },
             |virq| dispatch.enqueue(virq as u32),
             || unsafe {
                 core::arch::asm!("dsb sy", options(nostack, preserves_flags));
@@ -187,6 +192,11 @@ impl InterruptController for SunxiPio {
             return;
         };
 
+        #[cfg(feature = "h3-eint-runtime-probe")]
+        crate::arch::armv7::h3_eint_probe::record_pio_parent(
+            matches!(self.variant, PioVariant::Rtc),
+            bank,
+        );
         self.dispatch_bank(bank, dispatch);
     }
 
