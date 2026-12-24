@@ -196,6 +196,24 @@ impl InterruptController for SunxiPio {
         let bank = self.variant.parent_bank(parent_interrupt);
         if let Some(bank) = bank {
             self.parent_virqs[bank] = Some(parent_virq);
+
+            // GICv2 initialization masks every SPI. Enable each PIO cascade
+            // parent once the R_INTC has translated/configured its SPI cell.
+            if let IrqCell::L3(0, spi, _) = parent_interrupt {
+                if let Some(parent_hwirq) = spi.checked_add(32) {
+                    if super::gic::enable_local_irq(parent_hwirq).is_err() {
+                        error!(
+                            "H3 {:?} PIO could not enable parent GIC SPI {}",
+                            self.variant, spi
+                        );
+                    }
+                } else {
+                    error!(
+                        "H3 {:?} PIO parent SPI {} overflows GIC numbering",
+                        self.variant, spi
+                    );
+                }
+            }
         } else {
             error!(
                 "H3 {:?} PIO rejected unexpected parent interrupt specifier: {:?}",
