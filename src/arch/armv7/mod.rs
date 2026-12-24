@@ -9,6 +9,8 @@ pub mod debug;
 pub mod device;
 pub mod interrupt;
 pub mod ipi;
+#[cfg(feature = "h3-eint-runtime-probe")]
+pub mod h3_eint_probe;
 pub mod misc;
 pub mod paging;
 pub mod start;

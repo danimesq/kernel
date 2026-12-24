@@ -107,6 +107,10 @@ impl RIntc {
             // IRQ_PENDING(0) is write-one-to-clear; touch only the NMI latch.
             write32(self.base, NMI_PENDING, NMI_BIT);
             dsb();
+            #[cfg(feature = "h3-eint-runtime-probe")]
+            if self.nmi_enabled {
+                crate::arch::armv7::h3_eint_probe::record_r_intc_nmi_ack();
+            }
         }
     }
 
@@ -156,6 +160,8 @@ impl InterruptController for RIntc {
                 return;
             }
             self.nmi_level_masked = true;
+            #[cfg(feature = "h3-eint-runtime-probe")]
+            crate::arch::armv7::h3_eint_probe::record_r_intc_nmi_parent_mask();
         }
 
         if !dispatch.enqueue(nmi_virq as u32) {
@@ -236,6 +242,9 @@ impl InterruptController for RIntc {
         if self.nmi_enabled {
             if self.set_nmi_parent_enabled(true).is_err() {
                 warn!("R_INTC could not unmask the GIC NMI parent after ACK");
+            } else {
+                #[cfg(feature = "h3-eint-runtime-probe")]
+                crate::arch::armv7::h3_eint_probe::record_r_intc_nmi_parent_unmask();
             }
         }
     }
