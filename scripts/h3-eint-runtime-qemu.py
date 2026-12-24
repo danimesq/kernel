@@ -147,9 +147,12 @@ class QMPClient:
             die("QMP greeting was not received")
         self.command("qmp_capabilities")
 
-    def command(self, name: str) -> None:
+    def command(self, name: str, arguments: dict | None = None):
+        request = {"execute": name}
+        if arguments is not None:
+            request["arguments"] = arguments
         self.connection.sendall(
-            (json.dumps({"execute": name}) + "\r\n").encode("utf-8")
+            (json.dumps(request) + "\r\n").encode("utf-8")
         )
         while True:
             line = self.reader.readline()
@@ -157,7 +160,7 @@ class QMPClient:
                 die(f"QEMU closed the QMP socket while running {name}")
             response = json.loads(line)
             if "return" in response:
-                return
+                return response["return"]
             if "error" in response:
                 die(f"QMP {name} failed: {response['error']}")
 
@@ -314,12 +317,63 @@ def main() -> None:
                 f"symbol VA=0x{symbol_va:08x})"
             )
 
+            # Freeze the guest while arming inputs and explicitly arm the
+            # one-shot race hook on the main PIO instance. The QOM readback
+            # prevents a missing -global default from masquerading as a
+            # kernel dispatch failure.
+            qmp.command("stop")
+            pio_path = "/machine/soc/pio"
+            qmp.command(
+                "qom-set",
+                {
+                    "path": pio_path,
+                    "property": "inject-pa5-on-w1c",
+                    "value": True,
+                },
+            )
+            injection_armed = qmp.command(
+                "qom-get",
+                {"path": pio_path, "property": "inject-pa5-on-w1c"},
+            )
+            if injection_armed is not True:
+                die(
+                    "QEMU main PIO did not arm inject-pa5-on-w1c; "
+                    f"QOM readback={injection_armed!r}"
+                )
+
             # Configure the physical pin muxes as EINT inputs. The kernel
             # configures IRQ trigger modes and owns all interrupt enables.
-            qmp.command("stop")
             qtest.write32(0x01C20800, 0x00600006)  # PA0 + PA5 = function 6
             qtest.write32(0x01C208DC, 0x00600000)  # PG13 = function 6
             qtest.write32(0x01F02C04, 0x00006000)  # PL11 = function 6
+
+            main_mux = qtest.read32(0x01C20800)
+            main_irq_cfg = qtest.read32(0x01C20A00)
+            main_irq_ctrl = qtest.read32(0x01C20A10)
+            if any(
+                ((main_mux >> shift) & 0xF) != 0x6
+                for shift in (0, 20)
+            ):
+                die(f"PA0/PA5 pinmux readback is not EINT: 0x{main_mux:08x}")
+            if any(
+                ((main_irq_cfg >> shift) & 0xF) != 0
+                for shift in (0, 20)
+            ):
+                die(
+                    "PA0/PA5 trigger readback is not rising-edge: "
+                    f"0x{main_irq_cfg:08x}"
+                )
+            if (main_irq_ctrl & 0x21) != 0x21:
+                die(
+                    "PA0/PA5 interrupt enable readback mismatch: "
+                    f"0x{main_irq_ctrl:08x}"
+                )
+            print(
+                "H3 PIO race setup: "
+                f"hook={injection_armed} mux=0x{main_mux:08x} "
+                f"irq_cfg=0x{main_irq_cfg:08x} "
+                f"irq_ctrl=0x{main_irq_ctrl:08x}"
+            )
 
             qtest.set_input("/machine/soc/pio", "PA", 0, 0)
             qtest.set_input("/machine/soc/pio", "PA", 5, 0)
