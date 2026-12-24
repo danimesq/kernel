@@ -276,9 +276,16 @@ impl InterruptController for SunxiPio {
         let bank = (hwirq / IRQ_PER_BANK) as usize;
         let pin = hwirq % IRQ_PER_BANK;
         let bit = 1u32 << pin;
-        write32(self.base, status_offset(bank), bit);
+        let level_was_masked = self.level_masked[hwirq as usize];
+        let ack_mask = crate::dtb::sunxi_pio::leaf_ack_w1c_mask(bit, level_was_masked);
 
-        if self.level_masked[hwirq as usize] {
+        // Edge-triggered status was already cleared when the event was queued.
+        // Do not W1C it again here: a new edge may have arrived meanwhile.
+        if ack_mask != 0 {
+            write32(self.base, status_offset(bank), ack_mask);
+        }
+
+        if level_was_masked {
             let control = control_offset(bank);
             let current = read32(self.base, control);
             let next = if self.enabled[hwirq as usize] {
@@ -289,8 +296,10 @@ impl InterruptController for SunxiPio {
             write32(self.base, control, next);
             self.level_masked[hwirq as usize] = false;
         }
-        unsafe {
-            core::arch::asm!("dsb sy", options(nostack, preserves_flags));
+        if ack_mask != 0 {
+            unsafe {
+                core::arch::asm!("dsb sy", options(nostack, preserves_flags));
+            }
         }
     }
 

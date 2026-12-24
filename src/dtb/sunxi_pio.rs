@@ -81,6 +81,12 @@ pub(crate) fn w1c_mask(pending: u32, queued: u32) -> u32 {
     pending & queued
 }
 
+/// A leaf ACK must not clear edge-triggered status a second time: a new edge
+/// may have arrived after dispatch already cleared the original edge.
+pub(crate) fn leaf_ack_w1c_mask(bit: u32, level_was_masked: bool) -> u32 {
+    if level_was_masked { bit } else { 0 }
+}
+
 pub(crate) fn queue_pending(
     bank: usize,
     pending: u32,
@@ -185,7 +191,8 @@ where
 #[cfg(test)]
 mod tests {
     use super::{
-        drain_pending, pending_mask, trigger_mode, PioVariant, EDGE_RISING, LEVEL_HIGH,
+        drain_pending, leaf_ack_w1c_mask, pending_mask, trigger_mode, PioVariant, EDGE_RISING,
+        LEVEL_HIGH,
     };
     use crate::dtb::irqchip::IrqCell;
     use core::cell::Cell;
@@ -378,6 +385,27 @@ mod tests {
         assert_eq!(remaining, 1);
         assert_eq!(writes.get(), 0);
         assert_eq!(status.get(), 1);
+    }
+
+    #[test]
+    fn leaf_ack_does_not_clear_a_new_edge_arriving_after_dispatch() {
+        let bit = 1 << 5;
+        let status_after_new_edge = bit;
+
+        // Edge status was already W1C-cleared during dispatch. A new edge
+        // arrives while the consumer still owns the previous event. The leaf
+        // ACK must not clear that newly latched edge.
+        let ack_mask = leaf_ack_w1c_mask(bit, false);
+        let status_after_ack = status_after_new_edge & !ack_mask;
+
+        assert_eq!(ack_mask, 0);
+        assert_eq!(status_after_ack, bit);
+    }
+
+    #[test]
+    fn leaf_ack_clears_level_status_before_unmasking() {
+        let bit = 1 << 3;
+        assert_eq!(leaf_ack_w1c_mask(bit, true), bit);
     }
 
     #[test]
