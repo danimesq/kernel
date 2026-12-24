@@ -807,10 +807,12 @@ impl IrqChipCore {
                 if ack.requested {
                     match irq_chip_list.chips.get_mut(ic_idx) {
                         Some(chip) => chip.ic.irq_eoi(hwirq),
-                        None => error!(
-                            "VIRQ {} requested ACK from missing controller {}",
-                            current_virq, ic_idx
-                        ),
+                        None => {
+                            error!(
+                                "VIRQ {} requested ACK from missing controller {}",
+                                current_virq, ic_idx
+                            );
+                        }
                     }
                 }
                 continue;
