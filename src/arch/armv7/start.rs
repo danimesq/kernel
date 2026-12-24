@@ -134,6 +134,8 @@ unsafe extern "C" fn start(args_ptr: *const KernelArgs) -> ! {
                     );
                     crate::arch::armv7::debug::early_marker(b"DEVICES INIT");
                     device::init_devicetree(&fdt);
+                    #[cfg(feature = "h3-eint-runtime-probe")]
+                    crate::arch::armv7::h3_eint_probe::init(&fdt);
                     crate::arch::armv7::debug::early_marker(b"DEVICES READY");
                 }
                 Err(error) => {
